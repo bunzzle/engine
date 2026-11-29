@@ -2482,6 +2482,58 @@ fn keyring_drops_a_shredded_batch_key_without_working_after_an_unseen_step_back(
     shredded_batch_key(Shred::EvictedUnseenSteppedBack, 1);
 }
 
+#[test]
+fn keyring_keeps_a_live_batch_key_after_a_step_back() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(50, config));
+    let clock = Rc::clone(&driver);
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(
+        &machine,
+        KeySettings {
+            tick: Duration::from_secs(10),
+            ..KeySettings::default()
+        },
+    );
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(25), async {
+            keys_listening().await;
+            let keyring = keyring_with(1, RingSettings::new(1));
+            let ring = keyring.ring();
+            ring.create(1, 1, 1).await.expect("create tenant");
+            let batch = keyring.batch(1, 1, 0, 7).await.expect("seal batch");
+            let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+            sleep(BatchSettings::default().age).await;
+            keyring.tick();
+            let cached = keyring
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("cached key");
+            assert!(Rc::ptr_eq(&cached, &batch.key));
+            drop(batch);
+
+            sleep(Duration::from_hours(24)).await;
+            assert_eq!(keys::wall_day(), wrap.day + 1);
+            clock.jump_wall_clock(-2 * 3_600_000);
+            assert_eq!(keys::wall_day(), wrap.day);
+            let opens = ring.stats().opens;
+            let live = keyring
+                .batch_key(1, 1, 0, 7, wrap)
+                .await
+                .expect("live batch key");
+            assert!(Rc::ptr_eq(&live, &cached));
+            assert_eq!(ring.stats().opens, opens + 1);
+            assert_eq!(ring.day(), keys::wall_day() + 1);
+            assert_eq!(ring.day_seen(), keys::wall_day());
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
 struct Cut(Rc<TcpStream>);
 
 impl keys::Stream for Cut {
