@@ -2561,6 +2561,175 @@ fn keyring_refuses_cached_batch_keys_after_a_naming_key_change() {
     });
 }
 
+#[test]
+fn keyring_unwraps_an_old_key_without_known_retention() {
+    use keys::proto::{Answer, Request};
+
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(52, config));
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(
+        &machine,
+        KeySettings {
+            tick: Duration::from_secs(10),
+            ..KeySettings::default()
+        },
+    );
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(97), async {
+            keys_listening().await;
+            let writer = keyring_with(3, RingSettings::new(1));
+            writer.create(1, 1).await.expect("create tenant");
+            writer.create(2, 1).await.expect("create second tenant");
+            let batch = writer.batch(1, 1, 0, 7).await.expect("seal batch");
+            let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+
+            sleep(Duration::from_hours(72)).await;
+            let settings = RingSettings {
+                tenants: 1,
+                ..RingSettings::new(1)
+            };
+            let reader = keyring_with(30, settings);
+            let ring = reader.ring();
+            ring.hello().await.expect("connect reader");
+            assert_eq!(ring.day(), wrap.day + 3);
+            assert!(ring.get(1, 1).is_none());
+            let unwraps = ring.stats().unwraps;
+            let cache = reader.batch_stats().cache;
+            let first = reader
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("unwrap old key");
+            timeout(Duration::from_secs(5), async {
+                while ring.get(1, 1).is_none() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("refresh working keys");
+            ring.open(2, 1).await.expect("evict working keys");
+            assert!(ring.get(1, 1).is_none());
+            let second = reader
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("unwrap old key again");
+            assert_eq!(ring.stats().unwraps, unwraps + 2);
+            assert_eq!(reader.batch_stats().cache, cache);
+            assert_eq!(Rc::strong_count(&first), 1);
+            assert_eq!(Rc::strong_count(&second), 1);
+            assert!(!Rc::ptr_eq(&first, &second));
+
+            ring.open(1, 1).await.expect("load tenant retention");
+            let remembered = reader
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("unwrap with known retention");
+            assert_eq!(Rc::strong_count(&remembered), 2);
+
+            sleep(Duration::from_hours(24)).await;
+            assert!(matches!(
+                ring.call(&Request::Settled { day: wrap.day }).await,
+                Ok(Answer::Done)
+            ));
+            let reader = keyring_with(30, settings);
+            assert_eq!(
+                reader.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Gone)
+            );
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+#[test]
+fn keyring_seals_after_a_failed_open_after_midnight() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(53, config));
+    let clock = Rc::clone(&driver);
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(&machine, KeySettings::default());
+    machine.block_on(0, async move {
+        timeout(Duration::from_secs(30), async {
+            keys_listening().await;
+            let stream: Rc<RefCell<Option<Rc<TcpStream>>>> = Rc::default();
+            let disconnected = Rc::new(Cell::new(false));
+            let connect: Connect = {
+                let stream = Rc::clone(&stream);
+                let disconnected = Rc::clone(&disconnected);
+                Rc::new(move || {
+                    let stream = Rc::clone(&stream);
+                    let disconnected = Rc::clone(&disconnected);
+                    Box::pin(async move {
+                        if disconnected.get() {
+                            return Err(std::io::Error::from(
+                                std::io::ErrorKind::ConnectionRefused,
+                            )
+                            .into());
+                        }
+                        let connected = Rc::new(TcpStream::connect(KEYS_AT).await?);
+                        *stream.borrow_mut() = Some(Rc::clone(&connected));
+                        Ok(KeyClient::new(Cut(connected)))
+                    })
+                })
+            };
+            let settings = RingSettings {
+                tenants: 1,
+                ..RingSettings::new(1)
+            };
+            let keyring = Keyring::new(Ring::new(connect, settings), 30, BatchSettings::default());
+            let ring = keyring.ring();
+            keyring.create(1, 1).await.expect("create tenant");
+            let batch = keyring.batch(1, 1, 0, 7).await.expect("seal batch");
+            let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+
+            clock.jump_wall_clock(DAY_MS);
+            assert_eq!(keys::wall_day(), wrap.day + 1);
+            disconnected.set(true);
+            let first = stream.borrow_mut().take().expect("first connection");
+            first.shutdown().await.expect("cut the link");
+            let stats = ring.stats();
+            let key = keyring
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("cached key during outage");
+            assert!(Rc::ptr_eq(&key, &batch.key));
+            timeout(Duration::from_secs(5), async {
+                while ring.stats().unavailable == stats.unavailable {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("open fails during outage");
+            assert_eq!(ring.stats().opens, stats.opens + 1);
+            assert_eq!(ring.get(1, 1).expect("working keys kept").seen, wrap.day);
+
+            disconnected.set(false);
+            sleep(settings.retry).await;
+            ring.hello().await.expect("server answers again");
+            keyring.create(2, 1).await.expect("evict working keys");
+            assert!(ring.get(1, 1).is_none());
+            let unwraps = ring.stats().unwraps;
+            let retained = keyring
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("cached key with remembered retention");
+            assert!(Rc::ptr_eq(&retained, &batch.key));
+            assert_eq!(ring.stats().unwraps, unwraps);
+            let sealed = keyring.batch(1, 1, 0, 8).await.expect("seal after outage");
+            assert_eq!(sealed.day, wrap.day + 1);
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Shred {
     Working,
@@ -2644,6 +2813,8 @@ fn shredded_batch_key(shred: Shred, keyring_retention: u16) {
                 let working = ring.fresh(tenant, 1).await.expect("fresh keys");
                 assert_eq!(working.day, wrap.day + 2);
                 assert_eq!(working.seen, wrap.day + 1);
+            } else if shred == Shred::Working {
+                ring.fresh(1, 1).await.expect("fresh keys");
             }
             assert!(matches!(
                 ring.call(&Request::Settled { day: wrap.day }).await,
@@ -2653,7 +2824,7 @@ fn shredded_batch_key(shred: Shred, keyring_retention: u16) {
                 ring.unwrap(1, 1, 0, 7, &wrap).await.err(),
                 Some(keys::Fault::Gone)
             );
-            if shred.stepped_back() {
+            if shred.stepped_back() || shred == Shred::Working {
                 assert_eq!(ring.day(), wrap.day + 2);
             } else {
                 assert!(ring.day() < wrap.day + 2);
