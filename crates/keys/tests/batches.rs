@@ -228,7 +228,7 @@ fn floors_stay_at_the_cache_bound_and_count_evictions() {
 }
 
 #[test]
-fn evicting_a_floor_drops_its_cached_keys_and_open_batches() {
+fn an_evicted_floor_never_serves_or_caches_an_older_day() {
     run(async {
         let mut batches = Batches::new(BatchSettings {
             cache: 4,
@@ -251,14 +251,12 @@ fn evicting_a_floor_drops_its_cached_keys_and_open_batches() {
         batches.advance(8, 1, DAY);
 
         assert_eq!(batches.stats().floors_evicted, 1);
-        assert_eq!(batches.open_count(), 0);
-        assert!(batches.cached(4, 1, 2, 79).is_none());
-        assert_eq!(Rc::strong_count(&opened.key), 1);
-        assert_eq!(Rc::strong_count(&key), 1);
+        assert!(batches.cached(4, 1, 2, 77).is_none());
         assert!(batches.cached(4, 1, 2, 78).is_none());
+        assert!(batches.cached(4, 1, 2, 79).is_some());
         batches.remember(4, 1, 2, 80, DAY - 1, Rc::clone(&key));
-        assert_eq!(Rc::strong_count(&key), 1);
         assert!(batches.cached(4, 1, 2, 80).is_none());
+        drop(opened);
 
         batches.advance(4, 1, DAY - 1);
         batches.remember(4, 1, 2, 81, DAY - 1, Rc::clone(&key));

@@ -148,6 +148,7 @@ catalog! {
     BatchCacheHits: Counter, "batch_cache_hits", "Batch key cache hits";
     BatchCacheMisses: Counter, "batch_cache_misses", "Batch key cache misses";
     BatchCacheEvicted: Counter, "batch_cache_evicted", "Batch keys evicted from the cache";
+    BatchFloorsEvicted: Counter, "batch_floors_evicted", "Tenant batch key floors evicted from the floor map";
     EventsLost: Counter, "events_lost", "Delivery events lost before they were written";
     SearchSkipped: Counter, "search_skipped", "Search entries not written";
     SearchScans: Counter, "search_scans", "Search scans run";
@@ -366,6 +367,7 @@ impl<T> Sources<'_, T> {
         set(Id::BatchCacheHits, batches.cache.hits);
         set(Id::BatchCacheMisses, batches.cache.misses);
         set(Id::BatchCacheEvicted, batches.cache.evicted);
+        set(Id::BatchFloorsEvicted, batches.floors_evicted);
     }
 }
 

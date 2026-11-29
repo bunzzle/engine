@@ -237,9 +237,8 @@ impl Batches {
         if previous == Some(oldest) {
             return;
         }
-        if let Some(((tenant, generation), floor)) = self.floors.put_with_eviction(owner, oldest) {
+        if let Some((_, floor)) = self.floors.put_with_eviction(owner, oldest) {
             self.max_evicted_floor = self.max_evicted_floor.max(floor);
-            self.drop_keys(tenant, generation);
         }
     }
 
@@ -274,10 +273,6 @@ impl Batches {
 
     pub fn forget(&mut self, tenant: u32, generation: u32) {
         self.floors.remove(&(tenant, generation));
-        self.drop_keys(tenant, generation);
-    }
-
-    fn drop_keys(&mut self, tenant: u32, generation: u32) {
         self.open
             .retain(|&(t, g, _), _| (t, g) != (tenant, generation));
         self.cache
