@@ -199,6 +199,7 @@ impl Keys for Toy {
                     keys,
                     day: TOY_DAY,
                     oldest: TOY_DAY,
+                    retention: 30,
                     today: public(TOY_DAY),
                     tomorrow: public(TOY_DAY + 1),
                     search: SearchKeys::default(),
@@ -2434,27 +2435,37 @@ fn a_search_finds_nothing_after_a_shred_with_real_keys() {
 
 #[test]
 fn keyring_drops_a_shredded_batch_key_with_working() {
-    shredded_batch_key(Shred::Working);
+    shredded_batch_key(Shred::Working, 1);
 }
 
 #[test]
 fn keyring_drops_a_shredded_batch_key_without_working() {
-    shredded_batch_key(Shred::Evicted);
+    shredded_batch_key(Shred::Evicted, 1);
+}
+
+#[test]
+fn keyring_drops_a_shredded_batch_key_at_the_tenant_retention() {
+    shredded_batch_key(Shred::Working, 30);
+}
+
+#[test]
+fn keyring_drops_a_shredded_batch_key_at_the_tenant_retention_without_working() {
+    shredded_batch_key(Shred::Evicted, 30);
 }
 
 #[test]
 fn keyring_drops_a_shredded_batch_key_after_the_clock_steps_back() {
-    shredded_batch_key(Shred::SteppedBack);
+    shredded_batch_key(Shred::SteppedBack, 1);
 }
 
 #[test]
 fn keyring_drops_a_shredded_batch_key_without_working_after_the_clock_steps_back() {
-    shredded_batch_key(Shred::EvictedSteppedBack);
+    shredded_batch_key(Shred::EvictedSteppedBack, 1);
 }
 
 #[test]
 fn keyring_drops_a_shredded_batch_key_after_the_clock_jumps_ahead_and_back() {
-    shredded_batch_key(Shred::JumpedAhead);
+    shredded_batch_key(Shred::JumpedAhead, 1);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2476,7 +2487,7 @@ impl Shred {
     }
 }
 
-fn shredded_batch_key(shred: Shred) {
+fn shredded_batch_key(shred: Shred, keyring_retention: u16) {
     use keys::proto::{Answer, Request};
 
     let config = Config {
@@ -2500,8 +2511,8 @@ fn shredded_batch_key(shred: Shred) {
                 tenants: if shred == Shred::JumpedAhead { 2 } else { 1 },
                 ..RingSettings::new(1)
             };
-            let keyring = keyring_with(1, settings);
-            keyring.create(1, 1).await.expect("create tenant");
+            let keyring = keyring_with(keyring_retention, settings);
+            keyring.ring().create(1, 1, 1).await.expect("create tenant");
             let batch = keyring.batch(1, 1, 0, 7).await.expect("seal batch");
             let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
             sleep(BatchSettings::default().age).await;

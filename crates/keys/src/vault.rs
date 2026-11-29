@@ -31,6 +31,7 @@ pub fn search_floor(oldest: u32, day: u32) -> u32 {
 pub struct Keys {
     pub day: u32,
     pub oldest: u32,
+    pub retention: u16,
     pub data: Secret<32>,
     pub version: u8,
     pub hash: Secret<16>,
@@ -353,6 +354,7 @@ impl Vault {
         Ok(Keys {
             day,
             oldest: entry.oldest,
+            retention: entry.retention,
             data: root.data_secret(generation, VERSION),
             version: VERSION,
             hash: root.hash_key(generation),
