@@ -559,13 +559,13 @@ fn keyring() -> Rc<dyn Keys> {
 }
 
 fn keyring_with(retention: u16, settings: RingSettings) -> Keyring {
+    keyring_with_batches(retention, settings, BatchSettings::default())
+}
+
+fn keyring_with_batches(retention: u16, settings: RingSettings, batches: BatchSettings) -> Keyring {
     let connect: Connect =
         Rc::new(|| Box::pin(async { Ok(KeyClient::new(TcpStream::connect(KEYS_AT).await?)) }));
-    Keyring::new(
-        Ring::new(connect, settings),
-        retention,
-        BatchSettings::default(),
-    )
+    Keyring::new(Ring::new(connect, settings), retention, batches)
 }
 
 async fn keys_listening() {
@@ -2435,6 +2435,132 @@ fn a_search_finds_nothing_after_a_shred_with_real_keys() {
         }
     });
     cluster.stop();
+}
+
+#[test]
+fn keyring_bounds_tenant_retentions() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(50, config));
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(&machine, KeySettings::default());
+    machine.block_on(0, async move {
+        timeout(Duration::from_secs(30), async {
+            keys_listening().await;
+            for (first_tenant, cache) in [(1, 2), (4, 0)] {
+                let batches = BatchSettings {
+                    cache,
+                    ..BatchSettings::default()
+                };
+                let keyring = keyring_with_batches(1, RingSettings::new(1), batches);
+                for (offset, tenant) in (first_tenant..first_tenant + 3).enumerate() {
+                    keyring.create(tenant, 1).await.expect("create tenant");
+                    let id = u64::from(tenant);
+                    let batch = keyring.batch(tenant, 1, 0, id).await.expect("seal batch");
+                    let expected = (offset + 1).min(cache);
+                    assert_eq!(keyring.retention_count(), expected);
+                    let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+                    keyring
+                        .batch_key(tenant, 1, 0, id, wrap)
+                        .await
+                        .expect("open batch");
+                    assert_eq!(keyring.retention_count(), expected);
+                }
+            }
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+#[test]
+fn keyring_refetches_batch_keys_after_retention_eviction() {
+    use keys::proto::{Answer, Request};
+
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(50, config));
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(
+        &machine,
+        KeySettings {
+            tick: Duration::from_secs(10),
+            ..KeySettings::default()
+        },
+    );
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(49), async {
+            keys_listening().await;
+            let settings = RingSettings {
+                tenants: 1,
+                ..RingSettings::new(1)
+            };
+            let batches = BatchSettings {
+                cache: 2,
+                ..BatchSettings::default()
+            };
+            let keyring = keyring_with_batches(1, settings, batches);
+            let ring = keyring.ring();
+            keyring.create(2, 1).await.expect("create other tenant");
+            let other = keyring.batch(2, 1, 0, 2).await.expect("seal other batch");
+            keyring.create(1, 1).await.expect("create tenant");
+            let batch = keyring.batch(1, 1, 0, 7).await.expect("seal batch");
+            let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+            sleep(batches.age).await;
+            keyring.tick();
+            let cached = keyring
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("cached batch key");
+            assert!(Rc::ptr_eq(&cached, &batch.key));
+            drop(batch);
+
+            assert!(ring.get(2, 1).is_none());
+            let other_wrap = Wrap::decode(&other.wrap).expect("decode other wrap");
+            let other_key = keyring
+                .batch_key(2, 1, 0, 2, other_wrap)
+                .await
+                .expect("use other tenant's retention");
+            assert!(Rc::ptr_eq(&other_key, &other.key));
+
+            keyring.create(3, 1).await.expect("create third tenant");
+            keyring.batch(3, 1, 0, 3).await.expect("seal third batch");
+            assert!(ring.get(1, 1).is_none(), "working key still present");
+            assert_eq!(Rc::strong_count(&cached), 2, "batch key was evicted");
+            let stats = ring.stats();
+            let live = keyring
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("refetch live batch key");
+            assert_eq!(ring.stats().unwraps, stats.unwraps + 1);
+            assert_eq!(ring.stats().refreshes, stats.refreshes + 1);
+            assert!(!Rc::ptr_eq(&live, &cached));
+
+            sleep(Duration::from_hours(48)).await;
+            assert!(matches!(
+                ring.call(&Request::Settled { day: wrap.day }).await,
+                Ok(Answer::Done)
+            ));
+            keyring
+                .create(4, 1)
+                .await
+                .expect("evict refreshed working key");
+            assert!(ring.get(1, 1).is_none(), "working key still present");
+            assert_eq!(Rc::strong_count(&cached), 2, "batch key was evicted");
+            let unwraps = ring.stats().unwraps;
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Gone)
+            );
+            assert_eq!(ring.stats().unwraps, unwraps + 1);
+        })
+        .await
+        .expect("keyring test timed out");
+    });
 }
 
 #[test]

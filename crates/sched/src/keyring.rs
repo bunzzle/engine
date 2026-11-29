@@ -1,10 +1,9 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use control::{Created, KeyError, KeySource, Ready};
 use crypto::{BatchKey, DkimAlg, Secret, TenantKeys, Wrap};
-use keys::{BatchSettings, BatchStats, Batches, Fault, Ring};
+use keys::{BatchSettings, BatchStats, Batches, Cache, Fault, Ring};
 
 use crate::sealing::{
     Batched, Deleted, HookSecret, Keys, Loaded, Made, Oldest, Searched, Signed, Unsealable,
@@ -17,7 +16,7 @@ const DAY_MS: u64 = 86_400_000;
 pub struct Keyring {
     ring: Ring,
     retention: u16,
-    retentions: RefCell<HashMap<(u32, u32), u16>>,
+    retentions: Option<RefCell<Cache<(u32, u32), u16>>>,
     batches: RefCell<Batches>,
     mark: Cell<Option<(u64, rt::Instant)>>,
 }
@@ -27,7 +26,7 @@ impl Keyring {
         Self {
             ring,
             retention,
-            retentions: RefCell::new(HashMap::new()),
+            retentions: (batches.cache != 0).then(|| RefCell::new(Cache::new(batches.cache))),
             batches: RefCell::new(Batches::new(batches)),
             mark: Cell::new(None),
         }
@@ -35,6 +34,12 @@ impl Keyring {
 
     pub fn batch_stats(&self) -> BatchStats {
         self.batches.borrow().stats()
+    }
+
+    pub fn retention_count(&self) -> usize {
+        self.retentions
+            .as_ref()
+            .map_or(0, |cache| cache.borrow().len())
     }
 
     pub fn ring(&self) -> &Ring {
@@ -77,9 +82,11 @@ impl Keyring {
             _ => latest_day(day, self.ring.day_seen(), wall).max(day),
         };
         let floor = if let Some(working) = self.ring.get(tenant, generation) {
-            self.retentions
-                .borrow_mut()
-                .insert((tenant, generation), working.retention);
+            if let Some(cache) = &self.retentions {
+                cache
+                    .borrow_mut()
+                    .put((tenant, generation), working.retention);
+            }
             if working.seen < wall {
                 self.ring.refresh(tenant, generation);
             }
@@ -87,7 +94,10 @@ impl Keyring {
             working
                 .oldest
                 .max(latest.saturating_sub(u32::from(working.retention)))
-        } else if let Some(retention) = self.retentions.borrow().get(&(tenant, generation)).copied()
+        } else if let Some(retention) = self
+            .retentions
+            .as_ref()
+            .and_then(|cache| cache.borrow_mut().get(&(tenant, generation)))
         {
             ring_latest.saturating_sub(u32::from(retention))
         } else {
@@ -204,7 +214,9 @@ impl Keys for Keyring {
     fn forget(&self, tenant: u32, generation: u32) {
         self.ring.forget(tenant, generation);
         self.batches.borrow_mut().forget(tenant, generation);
-        self.retentions.borrow_mut().remove(&(tenant, generation));
+        if let Some(cache) = &self.retentions {
+            cache.borrow_mut().remove(&(tenant, generation));
+        }
     }
 
     fn forgotten(&self, tenant: u32, generation: u32) -> bool {
@@ -296,10 +308,12 @@ impl Keys for Keyring {
                 self.batches.borrow_mut().clear();
                 return Err(KeyError::Failed);
             }
-            if !self.ring.forgotten(tenant, generation) {
-                self.retentions
+            if !self.ring.forgotten(tenant, generation)
+                && let Some(cache) = &self.retentions
+            {
+                cache
                     .borrow_mut()
-                    .insert((tenant, generation), working.retention);
+                    .put((tenant, generation), working.retention);
             }
             self.batches
                 .borrow_mut()
