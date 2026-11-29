@@ -255,6 +255,7 @@ fn an_evicted_floor_never_serves_or_caches_an_older_day() {
         assert!(batches.cached(4, 1, 2, 78).is_none());
         assert!(batches.cached(4, 1, 2, 79).is_some());
         batches.remember(4, 1, 2, 80, DAY - 1, Rc::clone(&key));
+        assert_eq!(Rc::strong_count(&key), 2);
         assert!(batches.cached(4, 1, 2, 80).is_none());
         drop(opened);
 
