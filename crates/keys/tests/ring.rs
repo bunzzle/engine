@@ -477,7 +477,7 @@ fn a_stuck_connection_times_out_and_the_ring_reconnects() {
 }
 
 #[test]
-fn a_changed_naming_key_fails_the_ring_for_good() {
+fn a_fresh_in_flight_when_the_ring_fails_is_failed() {
     let driver = Rc::new(SimDriver::new(4, quiet()));
     run(&driver, async {
         let _first = serve("/a", 1).await;
@@ -487,9 +487,56 @@ fn a_changed_naming_key_fails_the_ring_for_good() {
         let ring = Ring::new(connect, settings());
         assert!(ring.open(4, 1).await.is_ok());
         sleep(Duration::from_millis(200)).await;
-        assert!(ring.get(4, 1).is_some());
-        assert_eq!(ring.open(4, 2).await.err(), Some(Fault::Failed));
+        rt::timeout(Duration::from_secs(5), async {
+            let reconnecting = ring.clone();
+            let opening = spawn(async move { reconnecting.open(4, 2).await });
+            rt::yield_now().await;
+            rt::yield_now().await;
+            assert!(!ring.failed());
+            let fresh = ring.fresh(4, 3).await;
+            assert_eq!(opening.await.err(), Some(Fault::Failed));
+            assert_eq!(fresh.err(), Some(Fault::Failed));
+        })
+        .await
+        .expect("fresh timed out");
         assert!(ring.failed());
+    });
+}
+
+#[test]
+fn a_changed_naming_key_fails_the_ring_for_good() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        let _first = serve("/a", 1).await;
+        let _second = serve("/b", 3).await;
+        fake(2, hello(1).await, Fake::Closes).await;
+        let (connect, _) = hosts(&[2, 3]);
+        let ring = Ring::new(connect, settings());
+        assert!(ring.open(4, 1).await.is_ok());
+        assert!(ring.naming().is_some());
+        assert!(ring.system().is_some());
+        assert!(ring.ids().is_some());
+        sleep(Duration::from_millis(200)).await;
+        assert!(ring.get(4, 1).is_some());
+        rt::timeout(Duration::from_secs(5), async {
+            let reconnecting = ring.clone();
+            let opening = spawn(async move { reconnecting.open(4, 2).await });
+            rt::yield_now().await;
+            rt::yield_now().await;
+            assert_eq!(ring.stats().opens, 2);
+            assert!(!ring.failed());
+
+            let pending = ring.open(4, 3).await;
+            assert_eq!(opening.await.err(), Some(Fault::Failed));
+            assert_eq!(ring.stats().opens, 3);
+            assert_eq!(pending.err(), Some(Fault::Failed));
+        })
+        .await
+        .expect("concurrent opens timed out");
+        assert!(ring.failed());
+        assert!(ring.naming().is_none());
+        assert!(ring.system().is_none());
+        assert!(ring.ids().is_none());
         assert!(ring.get(4, 1).is_none());
         assert_eq!(ring.open(4, 1).await.err(), Some(Fault::Failed));
         sleep(Duration::from_secs(10)).await;
@@ -513,9 +560,15 @@ fn a_changed_id_key_fails_the_ring_for_good() {
         let working = ring.open(4, 1).await.expect("open");
         assert_eq!(working.keys.return_key().expose(), &[0x52; 16]);
         assert_eq!(working.keys.hash_key().expose(), &[6; 16]);
+        assert!(ring.naming().is_some());
+        assert!(ring.system().is_some());
+        assert!(ring.ids().is_some());
         sleep(Duration::from_millis(200)).await;
         assert_eq!(ring.open(4, 2).await.err(), Some(Fault::Failed));
         assert!(ring.failed());
+        assert!(ring.naming().is_none());
+        assert!(ring.system().is_none());
+        assert!(ring.ids().is_none());
         assert_eq!(ring.stats().failed, 1);
     });
 }

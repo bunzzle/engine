@@ -262,6 +262,9 @@ impl Ring {
     }
 
     pub fn naming(&self) -> Option<[u8; 16]> {
+        if self.failed() {
+            return None;
+        }
         self.inner
             .naming
             .borrow()
@@ -270,6 +273,9 @@ impl Ring {
     }
 
     pub fn system(&self) -> Option<TenantKeys> {
+        if self.failed() {
+            return None;
+        }
         self.inner
             .naming
             .borrow()
@@ -278,6 +284,9 @@ impl Ring {
     }
 
     pub fn ids(&self) -> Option<Secret<16>> {
+        if self.failed() {
+            return None;
+        }
         self.inner
             .naming
             .borrow()
@@ -386,11 +395,11 @@ impl Ring {
             let ring = self.clone();
             rt::spawn(async move {
                 let mut result = ring.fetch(tenant, generation).await;
-                if ring.forgotten(tenant, generation) {
+                if ring.failed() {
+                    result = Err(Fault::Failed);
+                } else if ring.forgotten(tenant, generation) {
                     result = Err(Fault::Gone);
-                } else if let Ok(working) = &result
-                    && !ring.failed()
-                {
+                } else if let Ok(working) = &result {
                     ring.inner.tenants.borrow_mut().put(key, working.clone());
                 }
                 let waiting = ring.inner.opening.borrow_mut().remove(&key);
@@ -458,12 +467,13 @@ impl Ring {
         let ring = self.clone();
         rt::spawn(async move {
             let result = ring.fetch(tenant, generation).await;
+            if ring.failed() {
+                return Err(Fault::Failed);
+            }
             if ring.forgotten(tenant, generation) {
                 return Err(Fault::Gone);
             }
-            if let Ok(working) = &result
-                && !ring.failed()
-            {
+            if let Ok(working) = &result {
                 ring.inner.tenants.borrow_mut().put(key, working.clone());
             }
             result
@@ -567,13 +577,16 @@ impl Ring {
             };
             rt::spawn(async move {
                 ring.count(|s| s.unwraps += 1);
-                let result = match ring.call(&request).await {
+                let mut result = match ring.call(&request).await {
                     Ok(Answer::Key(_)) if ring.forgotten(tenant, generation) => Err(Fault::Gone),
                     Ok(Answer::Key(secret)) => Ok(secret),
                     Ok(Answer::Refused(refused)) => Err(ring.fault(None, Some(refused))),
                     Ok(_) => Err(ring.fault(None, None)),
                     Err(error) => Err(ring.fault(Some(error), None)),
                 };
+                if ring.failed() {
+                    result = Err(Fault::Failed);
+                }
                 let waiting = ring.inner.unwrapping.borrow_mut().remove(&key);
                 for waiter in waiting.map(|(_, waiting)| waiting).unwrap_or_default() {
                     let copy = match &result {
@@ -744,16 +757,16 @@ impl Ring {
                     hook,
                     version,
                 };
-                let result = match ring.checked(&request).await {
+                let mut result = match ring.checked(&request).await {
                     Ok(Answer::Key(secret)) => ring
                         .hook_live(tenant, generation, hook)
                         .map(|()| Arc::new(secret)),
                     Ok(_) => Err(ring.fault(None, None)),
                     Err(fault) => Err(fault),
                 };
-                if let Ok(secret) = &result
-                    && !ring.failed()
-                {
+                if ring.failed() {
+                    result = Err(Fault::Failed);
+                } else if let Ok(secret) = &result {
                     ring.inner.hooks.borrow_mut().put(key, Arc::clone(secret));
                 }
                 let waiting = ring.inner.hooking.borrow_mut().remove(&key);

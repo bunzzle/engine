@@ -78,6 +78,8 @@ impl Reports {
             };
             let ids = Ids::new(&secret).map_err(|_| reply::TEMPORARY)?;
             let _ = self.ids.set(ids);
+        } else if node.ids().is_none() {
+            return Err(reply::TEMPORARY);
         }
         self.ids.get().ok_or(reply::TEMPORARY)
     }
