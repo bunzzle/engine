@@ -2634,6 +2634,11 @@ fn keyring_unwraps_an_old_key_without_known_retention() {
                 ring.call(&Request::Settled { day: wrap.day }).await,
                 Ok(Answer::Done)
             ));
+            assert_eq!(
+                reader.batch_key(1, 1, 0, 7, wrap.clone()).await.err(),
+                Some(Unsealable::Gone)
+            );
+            assert_eq!(Rc::strong_count(&remembered), 1);
             let reader = keyring_with(30, settings);
             assert_eq!(
                 reader.batch_key(1, 1, 0, 7, wrap).await.err(),
