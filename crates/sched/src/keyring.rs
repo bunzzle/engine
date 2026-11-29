@@ -256,6 +256,10 @@ impl Keys for Keyring {
                 .sealing(tenant, generation)
                 .await
                 .map_err(key_error)?;
+            if self.ring.failed() {
+                self.batches.borrow_mut().clear();
+                return Err(KeyError::Failed);
+            }
             self.batches
                 .borrow_mut()
                 .seal(&working, shard, first, rt::now())

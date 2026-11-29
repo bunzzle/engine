@@ -2520,6 +2520,8 @@ fn keyring_refuses_cached_batch_keys_after_a_naming_key_change() {
             assert!(Rc::ptr_eq(&key, &batch.key));
             drop(batch);
             assert_eq!(Rc::strong_count(&key), 2);
+            let open = keyring.batch(1, 1, 1, 9).await.expect("seal open batch");
+            assert_eq!(Rc::strong_count(&open), 2);
 
             let stream = first.borrow().clone().expect("first connection");
             stream.shutdown().await.expect("cut the link");
@@ -2530,6 +2532,13 @@ fn keyring_refuses_cached_batch_keys_after_a_naming_key_change() {
                 sleep(Duration::from_millis(100)).await;
             }
             assert!(keyring.ring().failed());
+            keyring.tick();
+            assert_eq!(Rc::strong_count(&key), 1);
+            assert_eq!(Rc::strong_count(&open), 1);
+            assert_eq!(
+                keyring.batch(1, 1, 1, 10).await.err(),
+                Some(KeyError::Failed)
+            );
             assert_eq!(
                 keyring.batch_key(1, 1, 0, 7, wrap.clone()).await.err(),
                 Some(Unsealable::Failed)

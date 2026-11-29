@@ -247,7 +247,6 @@ impl Batches {
     }
 
     pub fn clear(&mut self) {
-        self.floors.clear();
         self.open.clear();
         self.cache.clear();
     }
