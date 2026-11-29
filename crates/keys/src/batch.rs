@@ -44,6 +44,7 @@ pub struct BatchStats {
     pub aged: u64,
     pub day: u64,
     pub mismatched: u64,
+    pub floors_evicted: u64,
     pub cache: CacheStats,
 }
 
@@ -64,7 +65,8 @@ struct Cached {
 pub struct Batches {
     settings: BatchSettings,
     next_sweep: Option<Instant>,
-    floors: HashMap<(u32, u32), u32>,
+    floors: Cache<(u32, u32), u32>,
+    max_evicted_floor: u32,
     open: HashMap<(u32, u32, u16), Opened>,
     cache: Cache<(u16, u64), Cached>,
     stats: BatchStats,
@@ -75,7 +77,8 @@ impl Batches {
         Self {
             settings,
             next_sweep: None,
-            floors: HashMap::new(),
+            floors: Cache::new(settings.cache),
+            max_evicted_floor: 0,
             open: HashMap::new(),
             cache: Cache::new(settings.cache),
             stats: BatchStats::default(),
@@ -85,12 +88,17 @@ impl Batches {
     pub fn stats(&self) -> BatchStats {
         BatchStats {
             cache: self.cache.stats(),
+            floors_evicted: self.floors.stats().evicted,
             ..self.stats
         }
     }
 
     pub fn open_count(&self) -> usize {
         self.open.len()
+    }
+
+    pub fn floor_count(&self) -> usize {
+        self.floors.len()
     }
 
     pub fn seal(
@@ -145,14 +153,16 @@ impl Batches {
             working.day,
             Rc::clone(&batch.key),
         );
-        self.open.insert(
-            slot,
-            Opened {
-                batch: Rc::clone(&batch),
-                seals: 1,
-                since: now,
-            },
-        );
+        if self.settings.cache != 0 {
+            self.open.insert(
+                slot,
+                Opened {
+                    batch: Rc::clone(&batch),
+                    seals: 1,
+                    since: now,
+                },
+            );
+        }
         self.stats.created += 1;
         Ok(batch)
     }
@@ -164,18 +174,18 @@ impl Batches {
         shard: u16,
         id: u64,
     ) -> Option<Rc<BatchKey>> {
+        let floor = self.floor(tenant, generation);
         if let Some(opened) = self.open.get(&(tenant, generation, shard))
             && opened.batch.id == id
         {
-            return (opened.batch.day >= self.floor(tenant, generation))
-                .then(|| Rc::clone(&opened.batch.key));
+            return (opened.batch.day >= floor).then(|| Rc::clone(&opened.batch.key));
         }
         let found = self.cache.get(&(shard, id))?;
         if (found.tenant, found.generation) != (tenant, generation) {
             self.stats.mismatched += 1;
             return None;
         }
-        if found.day < self.floor(tenant, generation) {
+        if found.day < floor {
             self.cache.remove(&(shard, id));
             return None;
         }
@@ -197,7 +207,7 @@ impl Batches {
             self.stats.mismatched += 1;
             return;
         }
-        if day < self.floor(tenant, generation) {
+        if self.settings.cache == 0 || day < self.floor(tenant, generation) {
             return;
         }
         self.cache.put(
@@ -211,15 +221,26 @@ impl Batches {
         );
     }
 
-    fn floor(&self, tenant: u32, generation: u32) -> u32 {
-        self.floors.get(&(tenant, generation)).copied().unwrap_or(0)
+    fn floor(&mut self, tenant: u32, generation: u32) -> u32 {
+        self.floors
+            .get(&(tenant, generation))
+            .unwrap_or(self.max_evicted_floor)
     }
 
     pub fn advance(&mut self, tenant: u32, generation: u32, oldest: u32) {
-        if oldest <= self.floor(tenant, generation) {
+        if self.settings.cache == 0 {
             return;
         }
-        self.floors.insert((tenant, generation), oldest);
+        let owner = (tenant, generation);
+        let previous = self.floors.get(&owner);
+        let oldest = oldest.max(previous.unwrap_or(self.max_evicted_floor));
+        if previous == Some(oldest) {
+            return;
+        }
+        if let Some(((tenant, generation), floor)) = self.floors.put_with_eviction(owner, oldest) {
+            self.max_evicted_floor = self.max_evicted_floor.max(floor);
+            self.drop_keys(tenant, generation);
+        }
     }
 
     pub fn sweep(&mut self, now: Instant) {
@@ -253,6 +274,10 @@ impl Batches {
 
     pub fn forget(&mut self, tenant: u32, generation: u32) {
         self.floors.remove(&(tenant, generation));
+        self.drop_keys(tenant, generation);
+    }
+
+    fn drop_keys(&mut self, tenant: u32, generation: u32) {
         self.open
             .retain(|&(t, g, _), _| (t, g) != (tenant, generation));
         self.cache

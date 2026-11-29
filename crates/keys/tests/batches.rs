@@ -210,3 +210,98 @@ fn an_open_batch_below_the_floor_is_not_served() {
         drop(batch);
     });
 }
+
+#[test]
+fn floors_stay_at_the_cache_bound_and_count_evictions() {
+    let mut batches = Batches::new(BatchSettings {
+        cache: 4,
+        ..BatchSettings::default()
+    });
+    for tenant in 1u32..=8 {
+        batches.advance(tenant, 1, DAY);
+        assert_eq!(batches.floor_count(), tenant.min(4) as usize);
+        assert_eq!(
+            batches.stats().floors_evicted,
+            u64::from(tenant.saturating_sub(4))
+        );
+    }
+}
+
+#[test]
+fn evicting_a_floor_drops_its_cached_keys_and_open_batches() {
+    run(async {
+        let mut batches = Batches::new(BatchSettings {
+            cache: 4,
+            ..BatchSettings::default()
+        });
+        let mut previous_day = working(4, 1, DAY - 1);
+        previous_day.oldest = DAY - 1;
+        let opened = batches.seal(&previous_day, 2, 77, now()).expect("seal");
+        let key = Rc::new(BatchKey::new(&secret(4, DAY)));
+        batches.remember(4, 1, 2, 78, DAY - 1, Rc::clone(&key));
+        batches.remember(4, 1, 2, 79, DAY, Rc::clone(&key));
+        batches.advance(4, 1, DAY);
+        assert!(batches.cached(4, 1, 2, 77).is_none());
+        assert_eq!(Rc::strong_count(&key), 3);
+
+        for tenant in 5..8 {
+            batches.advance(tenant, 1, DAY);
+            batches.advance(tenant, 1, DAY);
+        }
+        batches.advance(8, 1, DAY);
+
+        assert_eq!(batches.stats().floors_evicted, 1);
+        assert_eq!(batches.open_count(), 0);
+        assert!(batches.cached(4, 1, 2, 79).is_none());
+        assert_eq!(Rc::strong_count(&opened.key), 1);
+        assert_eq!(Rc::strong_count(&key), 1);
+        assert!(batches.cached(4, 1, 2, 78).is_none());
+        batches.remember(4, 1, 2, 80, DAY - 1, Rc::clone(&key));
+        assert_eq!(Rc::strong_count(&key), 1);
+        assert!(batches.cached(4, 1, 2, 80).is_none());
+
+        batches.advance(4, 1, DAY - 1);
+        batches.remember(4, 1, 2, 81, DAY - 1, Rc::clone(&key));
+        assert!(batches.cached(4, 1, 2, 81).is_none());
+        batches.advance(4, 1, DAY);
+        batches.remember(4, 1, 2, 82, DAY - 1, Rc::clone(&key));
+        batches.remember(4, 1, 2, 83, DAY, Rc::clone(&key));
+        assert!(batches.cached(4, 1, 2, 82).is_none());
+        assert!(batches.cached(4, 1, 2, 83).is_some());
+    });
+}
+
+#[test]
+fn a_recent_floor_keeps_its_cached_keys() {
+    let mut batches = Batches::new(BatchSettings {
+        cache: 4,
+        ..BatchSettings::default()
+    });
+    for owner in [(4, 2), (4, 1), (5, 1), (6, 1)] {
+        batches.advance(owner.0, owner.1, DAY);
+    }
+    let key = Rc::new(BatchKey::new(&secret(4, DAY)));
+    batches.remember(4, 2, 2, 77, DAY, Rc::clone(&key));
+    batches.advance(7, 1, DAY + 1);
+
+    assert_eq!(batches.stats().floors_evicted, 1);
+    assert!(batches.cached(4, 2, 2, 77).is_some());
+}
+
+#[test]
+fn a_zero_cache_bound_keeps_no_floors_or_keys() {
+    run(async {
+        let mut batches = Batches::new(BatchSettings {
+            cache: 0,
+            ..BatchSettings::default()
+        });
+        let batch = batches
+            .seal(&working(4, 1, DAY), 2, 77, now())
+            .expect("seal");
+        assert_eq!(batches.floor_count(), 0);
+        assert_eq!(batches.open_count(), 0);
+        assert!(batches.cached(4, 1, 2, 77).is_none());
+        batches.remember(4, 1, 2, 77, DAY, Rc::clone(&batch.key));
+        assert!(batches.cached(4, 1, 2, 77).is_none());
+    });
+}
