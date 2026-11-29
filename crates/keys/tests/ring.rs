@@ -1,8 +1,11 @@
 use std::cell::Cell;
+use std::future::poll_fn;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
@@ -16,6 +19,7 @@ use rt::sim::{Config, SimDriver};
 use rt::{Buf, Runtime, TcpListener, TcpStream, sleep, spawn};
 
 const DAY: u32 = 20_833;
+const RETENTION_DELAY: Duration = Duration::from_secs(5);
 
 fn at(host: u8) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::new(10, 0, 0, host), 7000))
@@ -97,6 +101,7 @@ enum Fake {
     Silent,
     Closes,
     Answers(u32, u8),
+    DelaysRetention,
 }
 
 async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u32>> {
@@ -131,26 +136,34 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                                     system_hash: Secret::new([4; 16]),
                                 }
                             }
-                            Ok(Request::Open { .. }) if mode != Fake::Silent => Answer::Keys {
-                                day: DAY,
-                                oldest: match mode {
-                                    Fake::Answers(oldest, _) => oldest,
-                                    _ => DAY,
-                                },
-                                retention: 30,
-                                version: 1,
-                                data: Secret::new([5; 32]),
-                                hash: Secret::new([6; 16]),
-                                ret: Secret::new([0x52; 16]),
-                                today: [7; 32],
-                                tomorrow: [8; 32],
-                                search: (0..match mode {
-                                    Fake::Answers(_, count) => count,
-                                    _ => 2,
-                                })
-                                    .map(|n| Secret::new([n; 16]))
-                                    .collect(),
-                            },
+                            Ok(Request::Open { .. } | Request::Create { .. })
+                                if mode != Fake::Silent =>
+                            {
+                                Answer::Keys {
+                                    day: DAY,
+                                    oldest: match mode {
+                                        Fake::Answers(oldest, _) => oldest,
+                                        _ => DAY,
+                                    },
+                                    retention: 30,
+                                    version: 1,
+                                    data: Secret::new([5; 32]),
+                                    hash: Secret::new([6; 16]),
+                                    ret: Secret::new([0x52; 16]),
+                                    today: [7; 32],
+                                    tomorrow: [8; 32],
+                                    search: (0..match mode {
+                                        Fake::Answers(_, count) => count,
+                                        _ => 2,
+                                    })
+                                        .map(|n| Secret::new([n; 16]))
+                                        .collect(),
+                                }
+                            }
+                            Ok(Request::Retention { .. }) if mode == Fake::DelaysRetention => {
+                                sleep(RETENTION_DELAY).await;
+                                Answer::Done
+                            }
                             _ => continue,
                         };
                         let mut out = Plain::with_capacity(answer.size());
@@ -500,6 +513,82 @@ fn a_fresh_in_flight_when_the_ring_fails_is_failed() {
         .await
         .expect("fresh timed out");
         assert!(ring.failed());
+    });
+}
+
+#[test]
+fn an_open_answer_queued_before_ring_failure_is_refused() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Closes,
+            )
+            .await;
+            fake(
+                3,
+                (Secret::new([3; 16]), Secret::new([2; 16])),
+                Fake::Silent,
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2, 3]).0, settings());
+            let mut pending = pin!(ring.open(4, 1));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            ring.open(4, 1).await.expect("other waiter received keys");
+            assert_eq!(ring.stats().opens, 1);
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(ring.hello().await, Err(Error::Changed));
+            assert!(ring.failed());
+
+            let refused = ring.stats().refused;
+            assert_eq!(pending.await.err(), Some(Fault::Failed));
+            assert_eq!(ring.stats().refused, refused + 1);
+        })
+        .await
+        .expect("queued open test timed out");
+    });
+}
+
+#[test]
+fn a_create_reply_from_the_old_connection_is_refused_after_ring_failure() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(10), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::DelaysRetention,
+            )
+            .await;
+            fake(
+                3,
+                (Secret::new([3; 16]), Secret::new([2; 16])),
+                Fake::Silent,
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2, 3]).0, settings());
+            ring.hello().await.expect("initial connection");
+            let started = rt::now();
+            let creating = ring.clone();
+            let creation = spawn(async move { creating.create(4, 1, 30).await });
+            assert_eq!(
+                ring.call(&Request::Hello { node: 1 }).await.err(),
+                Some(Error::Timeout)
+            );
+            assert!(!ring.failed());
+            assert_eq!(ring.hello().await, Err(Error::Changed));
+            assert!(ring.failed());
+            assert!(rt::now().saturating_duration_since(started) < RETENTION_DELAY);
+            assert_eq!(creation.await, Err(Fault::Failed));
+        })
+        .await
+        .expect("old connection test timed out");
     });
 }
 

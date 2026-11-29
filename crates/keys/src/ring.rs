@@ -358,6 +358,14 @@ impl Ring {
         Ok(())
     }
 
+    fn received<T>(&self, result: Result<T, Fault>) -> Result<T, Fault> {
+        if self.failed() {
+            self.count(|s| s.refused += 1);
+            return Err(Fault::Failed);
+        }
+        result
+    }
+
     pub fn get(&self, tenant: u32, generation: u32) -> Option<Working> {
         if self.failed() || self.forgotten(tenant, generation) {
             return None;
@@ -408,7 +416,7 @@ impl Ring {
                 }
             });
         }
-        answer.recv().await.unwrap_or(Err(Fault::Unavailable))
+        self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))
     }
 
     pub async fn call(&self, request: &Request) -> Result<Answer, Error> {
@@ -422,8 +430,8 @@ impl Ring {
             | Request::Hook { .. } => settings.deadline,
             _ => settings.slow,
         };
-        match client.call_within(request, limit).await {
-            Err(Error::Timeout) => {
+        let result = match client.call_within(request, limit).await {
+            Err(Error::Timeout) if !self.failed() => {
                 self.count(|s| s.slow += 1);
                 let hello = Request::Hello {
                     node: settings.node,
@@ -438,7 +446,11 @@ impl Ring {
                 Err(Error::Closed)
             }
             other => other,
+        };
+        if self.failed() {
+            return Err(Error::Failed);
         }
+        result
     }
 
     pub async fn sealing(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
@@ -465,7 +477,7 @@ impl Ring {
             return Err(Fault::Failed);
         }
         let ring = self.clone();
-        rt::spawn(async move {
+        let result = rt::spawn(async move {
             let result = ring.fetch(tenant, generation).await;
             if ring.failed() {
                 return Err(Fault::Failed);
@@ -478,7 +490,8 @@ impl Ring {
             }
             result
         })
-        .await
+        .await;
+        self.received(result)
     }
 
     pub fn settled(&self, day: u32) {
@@ -597,7 +610,7 @@ impl Ring {
                 }
             });
         }
-        answer.recv().await.unwrap_or(Err(Fault::Unavailable))
+        self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))
     }
 
     pub async fn create(&self, tenant: u32, generation: u32, retention: u16) -> Result<(), Fault> {
@@ -775,7 +788,7 @@ impl Ring {
                 }
             });
         }
-        answer.recv().await.unwrap_or(Err(Fault::Unavailable))
+        self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))
     }
 
     pub async fn delete(&self, tenant: u32, generation: u32) -> Result<(), Fault> {
