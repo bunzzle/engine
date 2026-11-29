@@ -12,6 +12,8 @@ use crate::sealing::{
 };
 use crate::search::DayKeys;
 
+const SHORTEST_RETENTION: u16 = 1;
+
 pub struct Keyring {
     ring: Ring,
     retention: u16,
@@ -35,6 +37,27 @@ impl Keyring {
 
     pub fn ring(&self) -> &Ring {
         &self.ring
+    }
+
+    async fn current(&self, tenant: u32, generation: u32) {
+        let stale = self
+            .ring
+            .get(tenant, generation)
+            .is_some_and(|working| working.seen < keys::wall_day());
+        if !stale {
+            return;
+        }
+        match self.ring.fresh(tenant, generation).await {
+            Ok(working) if !self.ring.forgotten(tenant, generation) => {
+                self.retentions
+                    .borrow_mut()
+                    .insert((tenant, generation), working.retention);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                self.retentions.borrow_mut().remove(&(tenant, generation));
+            }
+        }
     }
 
     fn advance(&self, tenant: u32, generation: u32) {
@@ -63,7 +86,7 @@ impl Keyring {
                 if known.is_none() {
                     self.ring.refresh(tenant, generation);
                 }
-                ring_latest.saturating_sub(u32::from(known.unwrap_or(self.retention)))
+                ring_latest.saturating_sub(u32::from(known.unwrap_or(SHORTEST_RETENTION)))
             }
         };
         self.batches.borrow_mut().advance(tenant, generation, floor);
@@ -279,6 +302,10 @@ impl Keys for Keyring {
         wrap: Wrap,
     ) -> Unwrapped<'_> {
         Box::pin(async move {
+            if self.ring.forgotten(tenant, generation) {
+                return Err(Unsealable::Gone);
+            }
+            self.current(tenant, generation).await;
             if self.ring.forgotten(tenant, generation) {
                 return Err(Unsealable::Gone);
             }
