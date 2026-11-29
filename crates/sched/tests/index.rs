@@ -2564,6 +2564,98 @@ fn keyring_refetches_batch_keys_after_retention_eviction() {
 }
 
 #[test]
+fn keyring_refuses_a_shredded_batch_key_after_its_floor_is_evicted() {
+    use keys::proto::{Answer, Request};
+
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(50, config));
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(
+        &machine,
+        KeySettings {
+            tick: Duration::from_secs(10),
+            force_after: Duration::from_hours(49),
+            ..KeySettings::default()
+        },
+    );
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(49), async {
+            keys_listening().await;
+            let settings = RingSettings {
+                tenants: 1,
+                ..RingSettings::new(1)
+            };
+            let batches = BatchSettings {
+                age: Duration::from_hours(48) + Duration::from_secs(180),
+                cache: 2,
+                ..BatchSettings::default()
+            };
+            let keyring = keyring_with_batches(1, settings, batches);
+            let ring = keyring.ring();
+            keyring.create(1, 1).await.expect("create tenant");
+            let batch = keyring.batch(1, 1, 0, 7).await.expect("seal batch");
+            let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+            assert_eq!(keyring.retention_count(), 1);
+
+            sleep(Duration::from_secs(120)).await;
+            keyring.create(2, 1).await.expect("evict working key");
+            assert!(ring.get(1, 1).is_none());
+            let unwraps = ring.stats().unwraps;
+            let cached = keyring
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("cached batch key with remembered retention");
+            assert!(Rc::ptr_eq(&cached, &batch.key));
+            assert_eq!(ring.stats().unwraps, unwraps);
+            drop(cached);
+
+            keyring.batch(2, 1, 0, 2).await.expect("seal second batch");
+            let evicted = keyring.batch_stats().floors_evicted;
+            keyring.create(3, 1).await.expect("create third tenant");
+            keyring.batch(3, 1, 0, 3).await.expect("seal third batch");
+            assert_eq!(keyring.batch_stats().floors_evicted, evicted + 1);
+            assert_eq!(keyring.retention_count(), 2);
+
+            sleep(Duration::from_hours(48)).await;
+            assert!(matches!(
+                ring.call(&Request::Settled { day: wrap.day }).await,
+                Ok(Answer::Done)
+            ));
+            assert!(ring.get(1, 1).is_none(), "working key still present");
+            assert_eq!(Rc::strong_count(&batch), 2, "open batch was evicted");
+            let stats = ring.stats();
+            let evicted = keyring.batch_stats().floors_evicted;
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Gone)
+            );
+            assert_eq!(ring.stats().unwraps, stats.unwraps + 1);
+            assert_eq!(ring.stats().refreshes, stats.refreshes);
+            assert_eq!(keyring.batch_stats().floors_evicted, evicted + 1);
+
+            for tenant in 4..=5 {
+                keyring.create(tenant, 1).await.expect("create tenant");
+                keyring
+                    .batch(tenant, 1, 0, u64::from(tenant))
+                    .await
+                    .expect("seal batch");
+            }
+            assert_eq!(keyring.batch_stats().floors_evicted, evicted + 3);
+            assert_eq!(Rc::strong_count(&batch.key), 1);
+            sleep(Duration::from_secs(120)).await;
+            keyring.tick();
+            assert_eq!(Rc::strong_count(&batch), 1, "batch was not swept");
+            assert_eq!(Rc::strong_count(&batch.key), 1, "stale key was recached");
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+#[test]
 fn keyring_drops_a_shredded_batch_key_with_working() {
     shredded_batch_key(Shred::Working, 1);
 }
