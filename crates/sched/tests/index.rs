@@ -535,15 +535,19 @@ const KEYS_DIR: &str = "/keys";
 const KEYS_AT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 7000);
 
 fn keys_up(machine: &Machine, settings: KeySettings) {
+    keys_serving(machine, KEYS_DIR, KEYS_AT, settings);
+}
+
+fn keys_serving(machine: &Machine, dir: &'static str, at: SocketAddr, settings: KeySettings) {
     drop(machine.spawn_on(0, async move {
-        let dir = Path::new(KEYS_DIR);
+        let dir = Path::new(dir);
         let vault = match Vault::open(dir).await {
             Ok(vault) => vault,
             Err(_) => Vault::init(dir, 20_000).await.expect("init"),
         };
         let audit = Audit::open(dir).await.expect("audit");
         let server = Rc::new(Server::start(vault, audit, settings));
-        let listener = TcpListener::bind(KEYS_AT, 16).await.expect("bind");
+        let listener = TcpListener::bind(at, 16).await.expect("bind");
         while let Ok((stream, _)) = listener.accept().await {
             server.serve(stream);
         }
@@ -2466,6 +2470,95 @@ fn keyring_drops_a_shredded_batch_key_without_working_after_the_clock_steps_back
 #[test]
 fn keyring_drops_a_shredded_batch_key_after_the_clock_jumps_ahead_and_back() {
     shredded_batch_key(Shred::JumpedAhead, 1);
+}
+
+struct Cut(Rc<TcpStream>);
+
+impl keys::Stream for Cut {
+    fn read(&self, buf: rt::Buf) -> impl Future<Output = (std::io::Result<usize>, rt::Buf)> {
+        self.0.read(buf)
+    }
+
+    fn write_all(&self, buf: rt::Buf) -> impl Future<Output = (std::io::Result<()>, rt::Buf)> {
+        self.0.write_all(buf)
+    }
+
+    fn shutdown(&self) -> impl Future<Output = std::io::Result<()>> {
+        self.0.shutdown()
+    }
+}
+
+#[test]
+fn keyring_refuses_cached_batch_keys_after_a_naming_key_change() {
+    const OTHER_AT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)), 7000);
+
+    let driver = Rc::new(SimDriver::new(51, Config::default()));
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(&machine, KeySettings::default());
+    keys_serving(&machine, "/other", OTHER_AT, KeySettings::default());
+    machine.block_on(0, async move {
+        timeout(Duration::from_secs(600), async {
+            keys_listening().await;
+            let first: Rc<RefCell<Option<Rc<TcpStream>>>> = Rc::default();
+            let kept = Rc::clone(&first);
+            let connect: Connect = Rc::new(move || {
+                let kept = Rc::clone(&kept);
+                Box::pin(async move {
+                    let at = if kept.borrow().is_some() {
+                        OTHER_AT
+                    } else {
+                        KEYS_AT
+                    };
+                    let stream = Rc::new(TcpStream::connect(at).await?);
+                    kept.borrow_mut().get_or_insert_with(|| Rc::clone(&stream));
+                    Ok(KeyClient::new(Cut(stream)))
+                })
+            });
+            let keyring = Keyring::new(
+                Ring::new(connect, RingSettings::new(1)),
+                30,
+                BatchSettings::default(),
+            );
+            keyring.create(1, 1).await.expect("create tenant");
+            let batch = keyring.batch(1, 1, 0, 7).await.expect("seal batch");
+            let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+            sleep(BatchSettings::default().age).await;
+            keyring.tick();
+            let key = keyring
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("cached key");
+            assert!(Rc::ptr_eq(&key, &batch.key));
+            drop(batch);
+            assert_eq!(Rc::strong_count(&key), 2);
+            let open = keyring.batch(1, 1, 1, 9).await.expect("seal open batch");
+            assert_eq!(Rc::strong_count(&open), 2);
+
+            let stream = first.borrow().clone().expect("first connection");
+            stream.shutdown().await.expect("cut the link");
+            for _ in 0..100 {
+                if keyring.ring().hello().await.err() == Some(keys::Error::Failed) {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            assert!(keyring.ring().failed());
+            keyring.tick();
+            assert_eq!(Rc::strong_count(&key), 1);
+            assert_eq!(Rc::strong_count(&open), 1);
+            assert_eq!(
+                keyring.batch(1, 1, 1, 10).await.err(),
+                Some(KeyError::Failed)
+            );
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap.clone()).await.err(),
+                Some(Unsealable::Failed)
+            );
+            assert_eq!(Rc::strong_count(&key), 1);
+        })
+        .await
+        .expect("finishes");
+    });
 }
 
 #[derive(Clone, Copy, PartialEq)]

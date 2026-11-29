@@ -246,6 +246,11 @@ impl Batches {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.open.clear();
+        self.cache.clear();
+    }
+
     pub fn forget(&mut self, tenant: u32, generation: u32) {
         self.floors.remove(&(tenant, generation));
         self.open

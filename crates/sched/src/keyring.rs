@@ -60,6 +60,14 @@ impl Keyring {
         }
     }
 
+    fn refuse_failed(&self) -> Result<(), Unsealable> {
+        if self.ring.failed() {
+            self.batches.borrow_mut().clear();
+            return Err(Unsealable::Failed);
+        }
+        Ok(())
+    }
+
     fn advance(&self, tenant: u32, generation: u32) {
         let wall = keys::wall_day();
         let day = self.ring.day();
@@ -183,6 +191,10 @@ impl Keys for Keyring {
     }
 
     fn tick(&self) {
+        if self.ring.failed() {
+            self.batches.borrow_mut().clear();
+            return;
+        }
         self.batches.borrow_mut().sweep(rt::now());
     }
 
@@ -281,6 +293,10 @@ impl Keys for Keyring {
                 .sealing(tenant, generation)
                 .await
                 .map_err(key_error)?;
+            if self.ring.failed() {
+                self.batches.borrow_mut().clear();
+                return Err(KeyError::Failed);
+            }
             if !self.ring.forgotten(tenant, generation) {
                 self.retentions
                     .borrow_mut()
@@ -305,10 +321,12 @@ impl Keys for Keyring {
             if self.ring.forgotten(tenant, generation) {
                 return Err(Unsealable::Gone);
             }
+            self.refuse_failed()?;
             self.current(tenant, generation).await;
             if self.ring.forgotten(tenant, generation) {
                 return Err(Unsealable::Gone);
             }
+            self.refuse_failed()?;
             self.advance(tenant, generation);
             if let Some(key) = self
                 .batches
@@ -325,6 +343,7 @@ impl Keys for Keyring {
             if self.ring.forgotten(tenant, generation) {
                 return Err(Unsealable::Gone);
             }
+            self.refuse_failed()?;
             self.advance(tenant, generation);
             let mut batches = self.batches.borrow_mut();
             if let Some(key) = batches.cached(tenant, generation, shard, id) {
