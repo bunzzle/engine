@@ -2472,6 +2472,16 @@ fn keyring_drops_a_shredded_batch_key_after_the_clock_jumps_ahead_and_back() {
     shredded_batch_key(Shred::JumpedAhead, 1);
 }
 
+#[test]
+fn keyring_drops_a_shredded_batch_key_after_an_unseen_step_back() {
+    shredded_batch_key(Shred::UnseenSteppedBack, 1);
+}
+
+#[test]
+fn keyring_drops_a_shredded_batch_key_without_working_after_an_unseen_step_back() {
+    shredded_batch_key(Shred::EvictedUnseenSteppedBack, 1);
+}
+
 struct Cut(Rc<TcpStream>);
 
 impl keys::Stream for Cut {
@@ -2743,16 +2753,28 @@ enum Shred {
     Evicted,
     SteppedBack,
     EvictedSteppedBack,
+    UnseenSteppedBack,
+    EvictedUnseenSteppedBack,
     JumpedAhead,
 }
 
 impl Shred {
     fn evicted(self) -> bool {
-        matches!(self, Self::Evicted | Self::EvictedSteppedBack)
+        matches!(
+            self,
+            Self::Evicted | Self::EvictedSteppedBack | Self::EvictedUnseenSteppedBack
+        )
     }
 
     fn stepped_back(self) -> bool {
         matches!(self, Self::SteppedBack | Self::EvictedSteppedBack)
+    }
+
+    fn unseen(self) -> bool {
+        matches!(
+            self,
+            Self::UnseenSteppedBack | Self::EvictedUnseenSteppedBack
+        )
     }
 }
 
@@ -2820,6 +2842,9 @@ fn shredded_batch_key(shred: Shred, keyring_retention: u16) {
                 let working = ring.fresh(tenant, 1).await.expect("fresh keys");
                 assert_eq!(working.day, wrap.day + 2);
                 assert_eq!(working.seen, wrap.day + 1);
+            } else if shred.unseen() {
+                clock.jump_wall_clock(-2 * 3_600_000);
+                assert_eq!(keys::wall_day(), wrap.day + 1);
             } else if shred == Shred::Working {
                 ring.fresh(1, 1).await.expect("fresh keys");
             }
