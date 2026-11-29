@@ -13,7 +13,7 @@ use crypto::{BatchKey, DkimAlg, Plain, Secret, Wrap, seal_batch};
 use keys::proto::{Answer, Frames, Request};
 use keys::{
     Audit, BatchSettings, Batches, Client, Connect, EVENT_DAYS, Error, Fault, Ring, RingSettings,
-    Server, Settings, Vault,
+    Server, Settings, Vault, wall_day,
 };
 use rt::sim::{Config, SimDriver};
 use rt::{Buf, Runtime, TcpListener, TcpStream, sleep, spawn};
@@ -96,12 +96,13 @@ fn settings() -> RingSettings {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum Fake {
     Silent,
     Closes,
     Answers(u32, u8),
     DelaysRetention,
+    CrossesMidnight(Rc<SimDriver>),
 }
 
 async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u32>> {
@@ -113,6 +114,7 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
         while let Ok((stream, _)) = listener.accept().await {
             let keys = Rc::clone(&keys);
             let closed = Rc::clone(&counted);
+            let mode = mode.clone();
             spawn(async move {
                 let mut frames = Frames::default();
                 let mut greeted = false;
@@ -137,14 +139,20 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                                 }
                             }
                             Ok(Request::Open { .. } | Request::Create { .. })
-                                if mode != Fake::Silent =>
+                                if !matches!(mode, Fake::Silent) =>
                             {
+                                let (day, oldest, count) = match &mode {
+                                    Fake::Answers(oldest, count) => (DAY, *oldest, *count),
+                                    Fake::CrossesMidnight(driver) => {
+                                        assert_eq!(wall_day(), DAY);
+                                        driver.jump_wall_clock(10_000);
+                                        (DAY + 1, DAY + 1, 2)
+                                    }
+                                    _ => (DAY, DAY, 2),
+                                };
                                 Answer::Keys {
-                                    day: DAY,
-                                    oldest: match mode {
-                                        Fake::Answers(oldest, _) => oldest,
-                                        _ => DAY,
-                                    },
+                                    day,
+                                    oldest,
                                     retention: 30,
                                     version: 1,
                                     data: Secret::new([5; 32]),
@@ -152,20 +160,17 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                                     ret: Secret::new([0x52; 16]),
                                     today: [7; 32],
                                     tomorrow: [8; 32],
-                                    search: (0..match mode {
-                                        Fake::Answers(_, count) => count,
-                                        _ => 2,
-                                    })
-                                        .map(|n| Secret::new([n; 16]))
-                                        .collect(),
+                                    search: (0..count).map(|n| Secret::new([n; 16])).collect(),
                                 }
                             }
-                            Ok(Request::Retention { .. }) if mode == Fake::DelaysRetention => {
+                            Ok(Request::Retention { .. })
+                                if matches!(mode, Fake::DelaysRetention) =>
+                            {
                                 sleep(RETENTION_DELAY).await;
                                 Answer::Done
                             }
                             Ok(Request::Hook { .. } | Request::Unwrap { .. })
-                                if mode == Fake::Closes =>
+                                if matches!(mode, Fake::Closes) =>
                             {
                                 Answer::Key(Secret::new([9; 32]))
                             }
@@ -176,7 +181,7 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                         let (written, _) = stream.write_all(Buf::from_slice(&out)).await;
                         written.expect("write");
                         if matches!(answer, Answer::Keys { .. } | Answer::Key(_))
-                            && mode == Fake::Closes
+                            && matches!(mode, Fake::Closes)
                         {
                             drop(stream.shutdown().await);
                         }
@@ -887,6 +892,30 @@ fn a_cancelled_open_leaves_the_ring_usable() {
 }
 
 const DAY_MS: i64 = 86_400_000;
+
+#[test]
+fn sealing_labels_with_the_vault_day_when_the_answer_crosses_midnight() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY + 1) * DAY_MS as u64 - 5_000;
+    let driver = Rc::new(SimDriver::new(12, config));
+    let jumps = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_secs(2), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::CrossesMidnight(jumps),
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            let working = ring.sealing(4, 1).await.expect("sealing");
+            assert_eq!(wall_day(), DAY + 1);
+            assert_eq!(working.day, DAY + 1);
+        })
+        .await
+        .expect("sealing timed out");
+    });
+}
 
 #[test]
 fn sealing_steps_one_day_and_refetches_keys_more_than_a_day_old() {
