@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -12,11 +12,14 @@ use crate::sealing::{
 };
 use crate::search::DayKeys;
 
+const DAY_MS: u64 = 86_400_000;
+
 pub struct Keyring {
     ring: Ring,
     retention: u16,
     retentions: RefCell<HashMap<(u32, u32), u16>>,
     batches: RefCell<Batches>,
+    mark: Cell<Option<(u64, rt::Instant)>>,
 }
 
 impl Keyring {
@@ -26,6 +29,7 @@ impl Keyring {
             retention,
             retentions: RefCell::new(HashMap::new()),
             batches: RefCell::new(Batches::new(batches)),
+            mark: Cell::new(None),
         }
     }
 
@@ -35,6 +39,26 @@ impl Keyring {
 
     pub fn ring(&self) -> &Ring {
         &self.ring
+    }
+
+    fn high_ms(&self) -> u64 {
+        let now = rt::now();
+        let wall = rt::wall_ms();
+        let high = match self.mark.get() {
+            Some((ms, at)) => {
+                let elapsed = u64::try_from(now.saturating_duration_since(at).as_millis())
+                    .unwrap_or(u64::MAX);
+                ms.saturating_add(elapsed).max(wall)
+            }
+            None => wall,
+        };
+        self.mark.set(Some((high, now)));
+        high
+    }
+
+    fn stepped_back(&self) -> bool {
+        let high_day = u32::try_from(self.high_ms() / DAY_MS).unwrap_or(u32::MAX);
+        high_day > keys::wall_day()
     }
 
     fn refuse_failed(&self) -> Result<(), Unsealable> {
@@ -165,6 +189,7 @@ impl Keys for Keyring {
     }
 
     fn tick(&self) {
+        self.high_ms();
         if self.ring.failed() {
             self.batches.borrow_mut().clear();
             return;
@@ -296,7 +321,20 @@ impl Keys for Keyring {
                 return Err(Unsealable::Gone);
             }
             self.refuse_failed()?;
-            let cacheable = self.advance(tenant, generation);
+            let mut cacheable = true;
+            if self.stepped_back() {
+                match self.ring.fresh(tenant, generation).await {
+                    Ok(_) => {
+                        self.mark.set(Some((rt::wall_ms(), rt::now())));
+                        if self.ring.forgotten(tenant, generation) {
+                            return Err(Unsealable::Gone);
+                        }
+                        self.refuse_failed()?;
+                    }
+                    Err(_) => cacheable = false,
+                }
+            }
+            let cacheable = cacheable && self.advance(tenant, generation);
             if cacheable
                 && let Some(key) = self
                     .batches
@@ -314,7 +352,7 @@ impl Keys for Keyring {
                 return Err(Unsealable::Gone);
             }
             self.refuse_failed()?;
-            if !cacheable || !self.advance(tenant, generation) {
+            if self.stepped_back() || !cacheable || !self.advance(tenant, generation) {
                 return Ok(Rc::new(BatchKey::new(&secret)));
             }
             let mut batches = self.batches.borrow_mut();
