@@ -56,6 +56,11 @@ impl Keyring {
         high
     }
 
+    fn stepped_back(&self) -> bool {
+        let high_day = u32::try_from(self.high_ms() / DAY_MS).unwrap_or(u32::MAX);
+        high_day > keys::wall_day()
+    }
+
     fn refuse_failed(&self) -> Result<(), Unsealable> {
         if self.ring.failed() {
             self.batches.borrow_mut().clear();
@@ -316,9 +321,8 @@ impl Keys for Keyring {
                 return Err(Unsealable::Gone);
             }
             self.refuse_failed()?;
-            let high_day = u32::try_from(self.high_ms() / DAY_MS).unwrap_or(u32::MAX);
             let mut cacheable = true;
-            if high_day > keys::wall_day() {
+            if self.stepped_back() {
                 match self.ring.fresh(tenant, generation).await {
                     Ok(_) => {
                         self.mark.set(Some((rt::wall_ms(), rt::now())));
@@ -348,7 +352,7 @@ impl Keys for Keyring {
                 return Err(Unsealable::Gone);
             }
             self.refuse_failed()?;
-            if !cacheable || !self.advance(tenant, generation) {
+            if self.stepped_back() || !cacheable || !self.advance(tenant, generation) {
                 return Ok(Rc::new(BatchKey::new(&secret)));
             }
             let mut batches = self.batches.borrow_mut();

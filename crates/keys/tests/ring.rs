@@ -226,6 +226,43 @@ fn tenant_keys_open_once_on_first_use_and_stay_cached() {
 }
 
 #[test]
+fn fresh_never_joins_an_open_in_flight() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let _server = serve("/a", 1).await;
+            let ring = Ring::new(
+                hosts(&[1]).0,
+                RingSettings {
+                    tenants: 1,
+                    ..settings()
+                },
+            );
+            ring.create(4, 1, 30).await.expect("create");
+            ring.fresh(4, 1).await.expect("refresh cached keys");
+            ring.create(5, 1, 30).await.expect("evict cached keys");
+            assert!(ring.get(4, 1).is_none());
+
+            let opens = ring.stats().opens;
+            let opening = {
+                let ring = ring.clone();
+                spawn(async move { ring.open(4, 1).await })
+            };
+            rt::yield_now().await;
+            rt::yield_now().await;
+            assert_eq!(ring.stats().opens - opens, 1);
+            assert!(ring.get(4, 1).is_none());
+
+            ring.fresh(4, 1).await.expect("independent fresh open");
+            opening.await.expect("original open");
+            assert_eq!(ring.stats().opens - opens, 2);
+        })
+        .await
+        .expect("fresh open test timed out");
+    });
+}
+
+#[test]
 fn create_sets_retention_adopts_a_retry_and_refuses_another_generation() {
     let driver = Rc::new(SimDriver::new(8, quiet()));
     run(&driver, {

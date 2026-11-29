@@ -449,11 +449,22 @@ impl Ring {
 
     pub async fn fresh(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
         self.live(tenant, generation)?;
-        self.inner
-            .tenants
-            .borrow_mut()
-            .remove(&(tenant, generation));
-        self.open(tenant, generation).await
+        let key = (tenant, generation);
+        self.inner.tenants.borrow_mut().remove(&key);
+        if self.failed() {
+            self.count(|s| s.refused += 1);
+            return Err(Fault::Failed);
+        }
+        let result = self.fetch(tenant, generation).await;
+        if self.forgotten(tenant, generation) {
+            return Err(Fault::Gone);
+        }
+        if let Ok(working) = &result
+            && !self.failed()
+        {
+            self.inner.tenants.borrow_mut().put(key, working.clone());
+        }
+        result
     }
 
     pub fn settled(&self, day: u32) {
