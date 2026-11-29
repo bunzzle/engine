@@ -2709,6 +2709,8 @@ fn keyring_seals_after_a_failed_open_after_midnight() {
             .expect("open fails during outage");
             assert_eq!(ring.stats().opens, stats.opens + 1);
             assert_eq!(ring.get(1, 1).expect("working keys kept").seen, wrap.day);
+            let offline = keyring.batch(1, 1, 0, 8).await.expect("seal during outage");
+            assert_eq!(offline.day, wrap.day + 1);
 
             disconnected.set(false);
             sleep(settings.retry).await;
@@ -2722,7 +2724,7 @@ fn keyring_seals_after_a_failed_open_after_midnight() {
                 .expect("cached key with remembered retention");
             assert!(Rc::ptr_eq(&retained, &batch.key));
             assert_eq!(ring.stats().unwraps, unwraps);
-            let sealed = keyring.batch(1, 1, 0, 8).await.expect("seal after outage");
+            let sealed = keyring.batch(1, 1, 0, 9).await.expect("seal after outage");
             assert_eq!(sealed.day, wrap.day + 1);
         })
         .await
