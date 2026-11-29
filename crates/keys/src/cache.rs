@@ -65,17 +65,21 @@ impl<K: Copy + Eq + Hash, V: Clone> Cache<K, V> {
     }
 
     pub fn put(&mut self, key: K, value: V) {
+        self.put_with_eviction(key, value);
+    }
+
+    pub(crate) fn put_with_eviction(&mut self, key: K, value: V) -> Option<(K, V)> {
         if let Some(&at) = self.index.get(&key) {
             if let Some(slot) = self.slots[at].as_mut() {
                 slot.value = value;
             }
-            return;
+            return None;
         }
-        let at = if let Some(at) = self.free.pop() {
-            at
+        let (at, evicted) = if let Some(at) = self.free.pop() {
+            (at, None)
         } else if self.slots.len() < self.capacity {
             self.slots.push(None);
-            self.slots.len() - 1
+            (self.slots.len() - 1, None)
         } else {
             self.evict()
         };
@@ -85,6 +89,7 @@ impl<K: Copy + Eq + Hash, V: Clone> Cache<K, V> {
             value,
             used: false,
         });
+        evicted
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
@@ -114,7 +119,7 @@ impl<K: Copy + Eq + Hash, V: Clone> Cache<K, V> {
         self.hand = 0;
     }
 
-    fn evict(&mut self) -> usize {
+    fn evict(&mut self) -> (usize, Option<(K, V)>) {
         loop {
             let at = self.hand;
             self.hand = (self.hand + 1) % self.slots.len();
@@ -124,9 +129,9 @@ impl<K: Copy + Eq + Hash, V: Clone> Cache<K, V> {
                     let slot = self.slots[at].take().expect("slot present");
                     self.index.remove(&slot.key);
                     self.stats.evicted += 1;
-                    return at;
+                    return (at, Some((slot.key, slot.value)));
                 }
-                None => return at,
+                None => return (at, None),
             }
         }
     }

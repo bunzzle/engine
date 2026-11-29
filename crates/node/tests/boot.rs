@@ -614,6 +614,7 @@ fn key_ring_metrics_count_the_first_key_server_connect() {
             "# TYPE bunzzle_keys_days_behind gauge\n",
             "# TYPE bunzzle_keys_tenant_cache_hits_total counter\n",
             "# TYPE bunzzle_batch_cache_evicted_total counter\n",
+            "# TYPE bunzzle_batch_floors_evicted_total counter\n",
         ] {
             assert!(text.contains(family), "{family}");
         }
