@@ -262,6 +262,9 @@ impl Ring {
     }
 
     pub fn naming(&self) -> Option<[u8; 16]> {
+        if self.failed() {
+            return None;
+        }
         self.inner
             .naming
             .borrow()
@@ -270,6 +273,9 @@ impl Ring {
     }
 
     pub fn system(&self) -> Option<TenantKeys> {
+        if self.failed() {
+            return None;
+        }
         self.inner
             .naming
             .borrow()
@@ -278,6 +284,9 @@ impl Ring {
     }
 
     pub fn ids(&self) -> Option<Secret<16>> {
+        if self.failed() {
+            return None;
+        }
         self.inner
             .naming
             .borrow()
@@ -349,6 +358,14 @@ impl Ring {
         Ok(())
     }
 
+    fn received<T>(&self, result: Result<T, Fault>) -> Result<T, Fault> {
+        if self.failed() {
+            self.count(|s| s.refused += 1);
+            return Err(Fault::Failed);
+        }
+        result
+    }
+
     pub fn get(&self, tenant: u32, generation: u32) -> Option<Working> {
         if self.failed() || self.forgotten(tenant, generation) {
             return None;
@@ -386,11 +403,11 @@ impl Ring {
             let ring = self.clone();
             rt::spawn(async move {
                 let mut result = ring.fetch(tenant, generation).await;
-                if ring.forgotten(tenant, generation) {
+                if ring.failed() {
+                    result = Err(Fault::Failed);
+                } else if ring.forgotten(tenant, generation) {
                     result = Err(Fault::Gone);
-                } else if let Ok(working) = &result
-                    && !ring.failed()
-                {
+                } else if let Ok(working) = &result {
                     ring.inner.tenants.borrow_mut().put(key, working.clone());
                 }
                 let waiting = ring.inner.opening.borrow_mut().remove(&key);
@@ -399,7 +416,7 @@ impl Ring {
                 }
             });
         }
-        answer.recv().await.unwrap_or(Err(Fault::Unavailable))
+        self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))
     }
 
     pub async fn call(&self, request: &Request) -> Result<Answer, Error> {
@@ -413,8 +430,8 @@ impl Ring {
             | Request::Hook { .. } => settings.deadline,
             _ => settings.slow,
         };
-        match client.call_within(request, limit).await {
-            Err(Error::Timeout) => {
+        let result = match client.call_within(request, limit).await {
+            Err(Error::Timeout) if !self.failed() => {
                 self.count(|s| s.slow += 1);
                 let hello = Request::Hello {
                     node: settings.node,
@@ -429,7 +446,11 @@ impl Ring {
                 Err(Error::Closed)
             }
             other => other,
+        };
+        if self.failed() {
+            return Err(Error::Failed);
         }
+        result
     }
 
     pub async fn sealing(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
@@ -456,19 +477,21 @@ impl Ring {
             return Err(Fault::Failed);
         }
         let ring = self.clone();
-        rt::spawn(async move {
+        let result = rt::spawn(async move {
             let result = ring.fetch(tenant, generation).await;
+            if ring.failed() {
+                return Err(Fault::Failed);
+            }
             if ring.forgotten(tenant, generation) {
                 return Err(Fault::Gone);
             }
-            if let Ok(working) = &result
-                && !ring.failed()
-            {
+            if let Ok(working) = &result {
                 ring.inner.tenants.borrow_mut().put(key, working.clone());
             }
             result
         })
-        .await
+        .await;
+        self.received(result)
     }
 
     pub fn settled(&self, day: u32) {
@@ -567,13 +590,16 @@ impl Ring {
             };
             rt::spawn(async move {
                 ring.count(|s| s.unwraps += 1);
-                let result = match ring.call(&request).await {
+                let mut result = match ring.call(&request).await {
                     Ok(Answer::Key(_)) if ring.forgotten(tenant, generation) => Err(Fault::Gone),
                     Ok(Answer::Key(secret)) => Ok(secret),
                     Ok(Answer::Refused(refused)) => Err(ring.fault(None, Some(refused))),
                     Ok(_) => Err(ring.fault(None, None)),
                     Err(error) => Err(ring.fault(Some(error), None)),
                 };
+                if ring.failed() {
+                    result = Err(Fault::Failed);
+                }
                 let waiting = ring.inner.unwrapping.borrow_mut().remove(&key);
                 for waiter in waiting.map(|(_, waiting)| waiting).unwrap_or_default() {
                     let copy = match &result {
@@ -584,7 +610,7 @@ impl Ring {
                 }
             });
         }
-        answer.recv().await.unwrap_or(Err(Fault::Unavailable))
+        self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))
     }
 
     pub async fn create(&self, tenant: u32, generation: u32, retention: u16) -> Result<(), Fault> {
@@ -744,16 +770,16 @@ impl Ring {
                     hook,
                     version,
                 };
-                let result = match ring.checked(&request).await {
+                let mut result = match ring.checked(&request).await {
                     Ok(Answer::Key(secret)) => ring
                         .hook_live(tenant, generation, hook)
                         .map(|()| Arc::new(secret)),
                     Ok(_) => Err(ring.fault(None, None)),
                     Err(fault) => Err(fault),
                 };
-                if let Ok(secret) = &result
-                    && !ring.failed()
-                {
+                if ring.failed() {
+                    result = Err(Fault::Failed);
+                } else if let Ok(secret) = &result {
                     ring.inner.hooks.borrow_mut().put(key, Arc::clone(secret));
                 }
                 let waiting = ring.inner.hooking.borrow_mut().remove(&key);
@@ -762,7 +788,7 @@ impl Ring {
                 }
             });
         }
-        answer.recv().await.unwrap_or(Err(Fault::Unavailable))
+        self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))
     }
 
     pub async fn delete(&self, tenant: u32, generation: u32) -> Result<(), Fault> {
