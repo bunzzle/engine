@@ -53,6 +53,7 @@ pub struct Working {
     pub keys: TenantKeys,
     pub day: u32,
     pub oldest: u32,
+    pub retention: u16,
     pub today: [u8; 32],
     pub tomorrow: [u8; 32],
     pub search: SearchKeys,
@@ -579,7 +580,7 @@ impl Ring {
             retention,
         };
         let asked = wall_day();
-        let working = self.answered(tenant, generation, asked, self.call(&request).await)?;
+        let mut working = self.answered(tenant, generation, asked, self.call(&request).await)?;
         let request = Request::Retention {
             tenant,
             generation,
@@ -593,6 +594,7 @@ impl Ring {
         }
         self.live(tenant, generation)?;
         if !self.failed() {
+            working.retention = retention;
             self.inner
                 .tenants
                 .borrow_mut()
@@ -789,6 +791,7 @@ impl Ring {
             Ok(Answer::Keys {
                 day,
                 oldest,
+                retention,
                 version,
                 data,
                 hash,
@@ -808,6 +811,7 @@ impl Ring {
                     keys: TenantKeys::new(tenant, generation, &data, version, hash, ret),
                     day,
                     oldest,
+                    retention,
                     today,
                     tomorrow,
                     search: SearchKeys::new(day.saturating_add(1), search),

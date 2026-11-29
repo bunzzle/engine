@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use control::{Created, KeyError, KeySource, Ready};
@@ -14,6 +15,7 @@ use crate::search::DayKeys;
 pub struct Keyring {
     ring: Ring,
     retention: u16,
+    retentions: RefCell<HashMap<(u32, u32), u16>>,
     batches: RefCell<Batches>,
 }
 
@@ -22,6 +24,7 @@ impl Keyring {
         Self {
             ring,
             retention,
+            retentions: RefCell::new(HashMap::new()),
             batches: RefCell::new(Batches::new(batches)),
         }
     }
@@ -42,26 +45,33 @@ impl Keyring {
         Ok(())
     }
 
-    fn advance(&self, tenant: u32, generation: u32) {
+    fn advance(&self, tenant: u32, generation: u32) -> bool {
         let wall = keys::wall_day();
-        let retention = u32::from(self.retention);
         let day = self.ring.day();
         let ring_latest = match day {
             0 => 0,
             _ => latest_day(day, self.ring.day_seen(), wall).max(day),
         };
-        let floor = match self.ring.get(tenant, generation) {
-            Some(working) => {
-                if working.seen < wall {
-                    self.ring.refresh(tenant, generation);
-                }
-                let latest = latest_day(working.day, working.seen, wall).max(ring_latest);
-                working.oldest.max(latest.saturating_sub(retention))
+        let floor = if let Some(working) = self.ring.get(tenant, generation) {
+            self.retentions
+                .borrow_mut()
+                .insert((tenant, generation), working.retention);
+            if working.seen < wall {
+                self.ring.refresh(tenant, generation);
             }
-            None if day == 0 => return,
-            None => ring_latest.saturating_sub(retention),
+            let latest = latest_day(working.day, working.seen, wall).max(ring_latest);
+            working
+                .oldest
+                .max(latest.saturating_sub(u32::from(working.retention)))
+        } else if let Some(retention) = self.retentions.borrow().get(&(tenant, generation)).copied()
+        {
+            ring_latest.saturating_sub(u32::from(retention))
+        } else {
+            self.ring.refresh(tenant, generation);
+            return false;
         };
         self.batches.borrow_mut().advance(tenant, generation, floor);
+        true
     }
 }
 
@@ -169,6 +179,7 @@ impl Keys for Keyring {
     fn forget(&self, tenant: u32, generation: u32) {
         self.ring.forget(tenant, generation);
         self.batches.borrow_mut().forget(tenant, generation);
+        self.retentions.borrow_mut().remove(&(tenant, generation));
     }
 
     fn forgotten(&self, tenant: u32, generation: u32) -> bool {
@@ -260,6 +271,11 @@ impl Keys for Keyring {
                 self.batches.borrow_mut().clear();
                 return Err(KeyError::Failed);
             }
+            if !self.ring.forgotten(tenant, generation) {
+                self.retentions
+                    .borrow_mut()
+                    .insert((tenant, generation), working.retention);
+            }
             self.batches
                 .borrow_mut()
                 .seal(&working, shard, first, rt::now())
@@ -280,11 +296,12 @@ impl Keys for Keyring {
                 return Err(Unsealable::Gone);
             }
             self.refuse_failed()?;
-            self.advance(tenant, generation);
-            if let Some(key) = self
-                .batches
-                .borrow_mut()
-                .cached(tenant, generation, shard, id)
+            let cacheable = self.advance(tenant, generation);
+            if cacheable
+                && let Some(key) = self
+                    .batches
+                    .borrow_mut()
+                    .cached(tenant, generation, shard, id)
             {
                 return Ok(key);
             }
@@ -297,7 +314,9 @@ impl Keys for Keyring {
                 return Err(Unsealable::Gone);
             }
             self.refuse_failed()?;
-            self.advance(tenant, generation);
+            if !cacheable || !self.advance(tenant, generation) {
+                return Ok(Rc::new(BatchKey::new(&secret)));
+            }
             let mut batches = self.batches.borrow_mut();
             if let Some(key) = batches.cached(tenant, generation, shard, id) {
                 return Ok(key);

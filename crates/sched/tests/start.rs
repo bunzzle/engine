@@ -180,6 +180,7 @@ impl Keys for Toy {
                     keys,
                     day: TOY_DAY,
                     oldest: TOY_DAY,
+                    retention: 30,
                     today: public(TOY_DAY),
                     tomorrow: public(TOY_DAY + 1),
                     search: SearchKeys::default(),

@@ -25,6 +25,7 @@ fn working(tenant: u32, generation: u32, day: u32) -> Working {
         keys: TenantKeys::derive(tenant, generation, &root, 1),
         day,
         oldest: DAY,
+        retention: 30,
         today: day_public(&secret(tenant, day)).expect("public"),
         tomorrow: day_public(&secret(tenant, day + 1)).expect("public"),
         search: SearchKeys::default(),

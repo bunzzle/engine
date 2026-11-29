@@ -137,6 +137,7 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                                     Fake::Answers(oldest, _) => oldest,
                                     _ => DAY,
                                 },
+                                retention: 30,
                                 version: 1,
                                 data: Secret::new([5; 32]),
                                 hash: Secret::new([6; 16]),
@@ -249,6 +250,26 @@ fn create_sets_retention_adopts_a_retry_and_refuses_another_generation() {
             let text = String::from_utf8(audit.to_vec()).expect("text");
             assert_eq!(text.matches(" retention 4 1 ").count(), 2, "{text}");
         }
+    });
+}
+
+#[test]
+fn create_retry_updates_cached_retention() {
+    let driver = Rc::new(SimDriver::new(8, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let _server = serve("/a", 1).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            ring.create(4, 1, 30).await.expect("create");
+            assert_eq!(ring.get(4, 1).expect("cached").retention, 30);
+            ring.create(4, 1, 7).await.expect("create retry");
+            assert_eq!(ring.get(4, 1).expect("cached").retention, 7);
+            let fresh = ring.fresh(4, 1).await.expect("fresh");
+            assert_eq!(fresh.retention, 7);
+            assert_eq!(fresh.next_day().retention, 7);
+        })
+        .await
+        .expect("retention test timed out");
     });
 }
 

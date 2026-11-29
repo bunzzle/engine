@@ -6,7 +6,7 @@ pub const MAX_FRAME: usize = 4096;
 use crate::SEARCH_KEYS;
 const _: () = assert!(SEARCH_KEYS <= u8::MAX as usize);
 const _: () = assert!(HEAD + KEYS_BODY + 16 * SEARCH_KEYS <= MAX_FRAME);
-const KEYS_BODY: usize = 138;
+const KEYS_BODY: usize = 140;
 const HEAD: usize = 9;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +81,7 @@ pub enum Answer {
     Keys {
         day: u32,
         oldest: u32,
+        retention: u16,
         version: u8,
         data: Secret<32>,
         hash: Secret<16>,
@@ -437,6 +438,7 @@ impl Answer {
             Self::Keys {
                 day,
                 oldest,
+                retention,
                 version,
                 data,
                 hash,
@@ -446,10 +448,15 @@ impl Answer {
                 search,
             } => {
                 let count = [u8::try_from(search.len()).expect("few search keys")];
-                let (day, oldest) = (day.to_le_bytes(), oldest.to_le_bytes());
+                let (day, oldest, retention) = (
+                    day.to_le_bytes(),
+                    oldest.to_le_bytes(),
+                    retention.to_le_bytes(),
+                );
                 let mut body: Vec<&[u8]> = vec![
                     &day,
                     &oldest,
+                    &retention,
                     std::slice::from_ref(version),
                     data.expose(),
                     hash.expose(),
@@ -492,6 +499,7 @@ impl Answer {
             0x82 => Self::Keys {
                 day: r.u32()?,
                 oldest: r.u32()?,
+                retention: r.u16()?,
                 version: r.u8()?,
                 data: r.secret()?,
                 hash: r.secret()?,
@@ -683,6 +691,7 @@ mod tests {
             Answer::Keys {
                 day: 1,
                 oldest: 8,
+                retention: 7,
                 version: 1,
                 data: Secret::new([3; 32]),
                 hash: Secret::new([4; 16]),
@@ -694,6 +703,7 @@ mod tests {
             Answer::Keys {
                 day: 9,
                 oldest: 2,
+                retention: 7,
                 version: 1,
                 data: Secret::new([3; 32]),
                 hash: Secret::new([4; 16]),
@@ -731,6 +741,7 @@ mod tests {
         let answer = Answer::Keys {
             day: 9,
             oldest: 1,
+            retention: 7,
             version: 1,
             data: Secret::new([3; 32]),
             hash: Secret::new([4; 16]),

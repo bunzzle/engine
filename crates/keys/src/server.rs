@@ -195,6 +195,7 @@ fn keys_answer(keys: Keys) -> Answer {
     Answer::Keys {
         day: keys.day,
         oldest: keys.oldest,
+        retention: keys.retention,
         version: keys.version,
         data: keys.data,
         hash: keys.hash,
