@@ -455,16 +455,20 @@ impl Ring {
             self.count(|s| s.refused += 1);
             return Err(Fault::Failed);
         }
-        let result = self.fetch(tenant, generation).await;
-        if self.forgotten(tenant, generation) {
-            return Err(Fault::Gone);
-        }
-        if let Ok(working) = &result
-            && !self.failed()
-        {
-            self.inner.tenants.borrow_mut().put(key, working.clone());
-        }
-        result
+        let ring = self.clone();
+        rt::spawn(async move {
+            let result = ring.fetch(tenant, generation).await;
+            if ring.forgotten(tenant, generation) {
+                return Err(Fault::Gone);
+            }
+            if let Ok(working) = &result
+                && !ring.failed()
+            {
+                ring.inner.tenants.borrow_mut().put(key, working.clone());
+            }
+            result
+        })
+        .await
     }
 
     pub fn settled(&self, day: u32) {
