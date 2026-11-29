@@ -263,6 +263,55 @@ fn fresh_never_joins_an_open_in_flight() {
 }
 
 #[test]
+fn a_dropped_fresh_still_caches_its_answer() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let _server = serve("/a", 1).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            ring.create(4, 1, 30).await.expect("create");
+            ring.open(4, 1).await.expect("open");
+            let opens = ring.stats().opens;
+            let cut = rt::timeout(Duration::from_micros(1), ring.fresh(4, 1)).await;
+            assert!(cut.is_err(), "fresh finished before the cut");
+            assert!(ring.get(4, 1).is_none());
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(ring.stats().opens - opens, 1);
+            assert!(ring.get(4, 1).is_some(), "dropped fresh left no working");
+            ring.open(4, 1).await.expect("open");
+            assert_eq!(ring.stats().opens - opens, 1, "open refetched");
+        })
+        .await
+        .expect("fresh test timed out");
+    });
+}
+
+#[test]
+fn a_tenant_forgotten_during_fresh_is_gone_and_not_cached() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let _server = serve("/a", 1).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            ring.create(4, 1, 30).await.expect("create");
+            let task = {
+                let ring = ring.clone();
+                spawn(async move { ring.fresh(4, 1).await })
+            };
+            rt::yield_now().await;
+            rt::yield_now().await;
+            ring.forget(4, 1);
+            assert_eq!(task.await.err(), Some(Fault::Gone));
+            assert!(ring.get(4, 1).is_none());
+            sleep(Duration::from_millis(200)).await;
+            assert!(ring.get(4, 1).is_none());
+        })
+        .await
+        .expect("fresh test timed out");
+    });
+}
+
+#[test]
 fn create_sets_retention_adopts_a_retry_and_refuses_another_generation() {
     let driver = Rc::new(SimDriver::new(8, quiet()));
     run(&driver, {
