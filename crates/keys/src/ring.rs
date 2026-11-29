@@ -304,7 +304,7 @@ impl Ring {
     }
 
     pub async fn hello(&self) -> Result<(), Error> {
-        self.client().await.map(drop)
+        self.client(true).await.map(drop)
     }
 
     pub fn forget(&self, tenant: u32, generation: u32) {
@@ -402,7 +402,7 @@ impl Ring {
         if first {
             let ring = self.clone();
             rt::spawn(async move {
-                let mut result = ring.fetch(tenant, generation).await;
+                let mut result = ring.fetch(tenant, generation, false).await;
                 if ring.failed() {
                     result = Err(Fault::Failed);
                 } else if ring.forgotten(tenant, generation) {
@@ -420,7 +420,11 @@ impl Ring {
     }
 
     pub async fn call(&self, request: &Request) -> Result<Answer, Error> {
-        let client = self.client().await?;
+        self.request(request, true).await
+    }
+
+    async fn request(&self, request: &Request, count_refusal: bool) -> Result<Answer, Error> {
+        let client = self.client(count_refusal).await?;
         let settings = self.inner.settings;
         let limit = match request {
             Request::Hello { .. }
@@ -448,6 +452,9 @@ impl Ring {
             other => other,
         };
         if self.failed() {
+            if count_refusal {
+                self.count(|s| s.refused += 1);
+            }
             return Err(Error::Failed);
         }
         result
@@ -478,7 +485,7 @@ impl Ring {
         }
         let ring = self.clone();
         let result = rt::spawn(async move {
-            let result = ring.fetch(tenant, generation).await;
+            let result = ring.fetch(tenant, generation, false).await;
             if ring.failed() {
                 return Err(Fault::Failed);
             }
@@ -532,7 +539,7 @@ impl Ring {
         self.count(|s| s.refreshes += 1);
         let ring = self.clone();
         rt::spawn(async move {
-            match ring.fetch(tenant, generation).await {
+            match ring.fetch(tenant, generation, true).await {
                 Ok(working) if !ring.failed() && !ring.forgotten(tenant, generation) => ring
                     .inner
                     .tenants
@@ -590,7 +597,7 @@ impl Ring {
             };
             rt::spawn(async move {
                 ring.count(|s| s.unwraps += 1);
-                let mut result = match ring.call(&request).await {
+                let mut result = match ring.request(&request, false).await {
                     Ok(Answer::Key(_)) if ring.forgotten(tenant, generation) => Err(Fault::Gone),
                     Ok(Answer::Key(secret)) => Ok(secret),
                     Ok(Answer::Refused(refused)) => Err(ring.fault(None, Some(refused))),
@@ -700,7 +707,7 @@ impl Ring {
             };
             rt::spawn(async move {
                 ring.count(|s| s.loads += 1);
-                let result = match ring.checked(&request).await {
+                let result = match ring.checked_request(&request, false).await {
                     Ok(Answer::Done) => Ok(()),
                     Ok(_) => Err(ring.fault(None, None)),
                     Err(fault) => Err(fault),
@@ -711,7 +718,11 @@ impl Ring {
                 }
             });
         }
-        answer.recv().await.unwrap_or(Err(Fault::Unavailable))
+        let result = answer.recv().await.unwrap_or(Err(Fault::Unavailable));
+        if self.failed() && result == Err(Fault::Failed) {
+            self.count(|s| s.refused += 1);
+        }
+        result
     }
 
     pub async fn sign(
@@ -770,7 +781,7 @@ impl Ring {
                     hook,
                     version,
                 };
-                let mut result = match ring.checked(&request).await {
+                let mut result = match ring.checked_request(&request, false).await {
                     Ok(Answer::Key(secret)) => ring
                         .hook_live(tenant, generation, hook)
                         .map(|()| Arc::new(secret)),
@@ -803,21 +814,38 @@ impl Ring {
     }
 
     async fn checked(&self, request: &Request) -> Result<Answer, Fault> {
+        self.checked_request(request, true).await
+    }
+
+    async fn checked_request(
+        &self,
+        request: &Request,
+        count_refusal: bool,
+    ) -> Result<Answer, Fault> {
         if self.failed() {
-            self.count(|s| s.refused += 1);
+            if count_refusal {
+                self.count(|s| s.refused += 1);
+            }
             return Err(Fault::Failed);
         }
-        match self.call(request).await {
+        match self.request(request, count_refusal).await {
             Ok(Answer::Refused(refused)) => Err(self.fault(None, Some(refused))),
             Ok(answer) => Ok(answer),
             Err(error) => Err(self.fault(Some(error), None)),
         }
     }
 
-    async fn fetch(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
+    async fn fetch(
+        &self,
+        tenant: u32,
+        generation: u32,
+        count_refusal: bool,
+    ) -> Result<Working, Fault> {
         self.count(|s| s.opens += 1);
         let asked = wall_day();
-        let answer = self.call(&Request::Open { tenant, generation }).await;
+        let answer = self
+            .request(&Request::Open { tenant, generation }, count_refusal)
+            .await;
         self.answered(tenant, generation, asked, answer)
     }
 
@@ -887,9 +915,11 @@ impl Ring {
         fault
     }
 
-    async fn client(&self) -> Result<Rc<Client>, Error> {
+    async fn client(&self, count_refusal: bool) -> Result<Rc<Client>, Error> {
         if self.failed() {
-            self.count(|s| s.refused += 1);
+            if count_refusal {
+                self.count(|s| s.refused += 1);
+            }
             return Err(Error::Failed);
         }
         let pause = match &*self.inner.link.borrow() {
