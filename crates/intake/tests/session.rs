@@ -188,6 +188,7 @@ fn verified(header: &[u8], body: &[u8; 32], publics: &BTreeMap<String, Vec<u8>>)
 struct Cluster {
     seen: Rc<Seen>,
     keys: Rc<RefCell<Vec<SocketAddr>>>,
+    replacement_vault: Rc<RefCell<Option<KeyServer>>>,
     machine: Machine,
     nodes: Vec<Node<Idle>>,
     runnings: Vec<Running>,
@@ -204,6 +205,7 @@ impl Cluster {
         let Self {
             seen: _,
             keys: _,
+            replacement_vault: _,
             machine,
             nodes,
             runnings,
@@ -256,7 +258,10 @@ fn settings() -> Settings {
     }
 }
 
-fn keys_up(machine: &Machine) -> Rc<RefCell<Vec<SocketAddr>>> {
+fn keys_up(
+    machine: &Machine,
+    replacement: Rc<RefCell<Option<KeyServer>>>,
+) -> Rc<RefCell<Vec<SocketAddr>>> {
     let peers = Rc::new(RefCell::new(Vec::new()));
     let seen = Rc::clone(&peers);
     drop(machine.spawn_on(0, async move {
@@ -266,11 +271,15 @@ fn keys_up(machine: &Machine) -> Rc<RefCell<Vec<SocketAddr>>> {
             Err(_) => Vault::init(dir, KEY_START_DAY).await.expect("init"),
         };
         let audit = Audit::open(dir).await.expect("audit");
-        let server = Rc::new(KeyServer::start(vault, audit, KeySettings::default()));
+        let server = KeyServer::start(vault, audit, KeySettings::default());
         let listener = TcpListener::bind(KEYS_AT, 16).await.expect("bind");
         while let Ok((stream, peer)) = listener.accept().await {
             seen.borrow_mut().push(peer);
-            server.serve(stream);
+            replacement
+                .borrow()
+                .as_ref()
+                .unwrap_or(&server)
+                .serve(stream);
         }
     }));
     peers
@@ -309,7 +318,8 @@ fn started_with_key_settings(
         .ok()?
         .ok()?;
     let committer = machine.spawn_on(0, booted.committer.run());
-    let keys = keys_up(&machine);
+    let replacement_vault = Rc::default();
+    let keys = keys_up(&machine, Rc::clone(&replacement_vault));
     let seen = Rc::new(Seen::default());
     let meshes = Arc::new(Meshes::new(cores));
     let mut tasks = Vec::new();
@@ -346,6 +356,7 @@ fn started_with_key_settings(
     Some(Cluster {
         seen,
         keys,
+        replacement_vault,
         machine,
         nodes,
         runnings,
@@ -1843,6 +1854,54 @@ fn mx_accepts_a_duplicate_report() {
 fn mx_accepts_a_plain_body_without_storing() {
     let events = mx_report_events(&[b"Subject: Message\r\n\r\nPlain text.\r\n"]);
     assert_eq!(events[0], [] as [EventRead; 0]);
+}
+
+#[test]
+fn mx_refuses_a_report_when_cached_ids_outlive_the_ring() {
+    let seed = 0;
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let cluster = started(&driver, 2).expect("start");
+    let nodes = cluster.nodes.clone();
+    let peers = Rc::clone(&cluster.keys);
+    let replacement = Rc::clone(&cluster.replacement_vault);
+    cluster.run(async move {
+        timeout(Duration::from_secs(60), async {
+            prepare(&nodes).await;
+            enable_report_domain(&nodes, 1, "example.org").await;
+            let node = control_of(&nodes);
+            let keys = node.load_keys(1, 1).await.expect("keys");
+            let token = Token::sign(&keys, 0, public_id(node, node.spool().node())).text();
+            let (listener, _) = listen_mx(node, seed, MX, LOADS).await;
+            let tls = client_config(simulated(seed + 100));
+            let mut smtp = Smtp::connect(MX, &tls).await;
+            assert!(smtp.command("EHLO relay.test").await.starts_with("250 "));
+            let replies = smtp
+                .transaction("", &[&format!("b{token}@bounce.example.org")])
+                .await;
+            assert!(replies.iter().all(|r| r.starts_with("250 ")), "{replies:?}");
+
+            let dir = Path::new("/replacement-vault");
+            let vault = Vault::init(dir, KEY_START_DAY)
+                .await
+                .expect("replacement vault");
+            let audit = Audit::open(dir).await.expect("replacement audit");
+            replacement.replace(Some(KeyServer::start(vault, audit, KeySettings::default())));
+            for peer in peers.borrow().iter() {
+                driver.reset_connection(*peer);
+            }
+            while node.ids().is_some() {
+                let _ = node.load_keys(1, 2).await;
+                sleep(Duration::from_millis(100)).await;
+            }
+
+            let reply = smtp.data(b"Subject: Report\r\n\r\nPlain text.\r\n").await;
+            assert_eq!(reply, "451 4.3.0 Temporary failure");
+            listener.close().await;
+        })
+        .await
+        .expect("MX cached ids test timed out");
+    });
+    cluster.stop();
 }
 
 #[test]
