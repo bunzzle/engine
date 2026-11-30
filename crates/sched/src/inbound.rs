@@ -229,17 +229,22 @@ impl Reports {
             .ok_or(Refusal::Tenant)
     }
 
+    fn check_forgotten(&self, inbound: &Inbound) -> Result<(), Refusal> {
+        let keys = &self.inner.parts.keys;
+        if keys.forgotten(inbound.tenant, inbound.generation) {
+            return Err(Refusal::Tenant);
+        }
+        Ok(())
+    }
+
     async fn process(&self, inbound: &Inbound) -> Result<Outcome, Refusal> {
         self.holds(inbound.tenant, inbound.generation)?;
         let now = self.inner.parts.clock.now();
         let today = u32::try_from(now / DAY).map_err(|_| Refusal::Failed)?;
-        let days = self
-            .inner
-            .parts
-            .keys
-            .search(inbound.tenant, inbound.generation)
-            .await
-            .map_err(|_| Refusal::Keys)?;
+        let keys = &self.inner.parts.keys;
+        let days = keys.search(inbound.tenant, inbound.generation).await;
+        self.check_forgotten(inbound)?;
+        let days = days.map_err(|_| Refusal::Keys)?;
         if days.get(today).is_none() {
             return Err(Refusal::Failed);
         }
@@ -256,7 +261,9 @@ impl Reports {
                 else {
                     continue;
                 };
-                match self.find(inbound, &query, &days).await? {
+                let found = self.find(inbound, &query, &days).await?;
+                self.check_forgotten(inbound)?;
+                match found {
                     Some(Found::Matched(matched)) => {
                         self.write(inbound, block, matched).await?;
                         written += 1;
@@ -271,7 +278,9 @@ impl Reports {
             }
             let query = Query::new(Field::Message, &inbound.message.bytes(), &[], from, to)
                 .ok_or(Refusal::Failed)?;
-            match self.find(inbound, &query, &days).await? {
+            let found = self.find(inbound, &query, &days).await?;
+            self.check_forgotten(inbound)?;
+            match found {
                 Some(Found::Matched(matched)) => {
                     let Some(block) = selected(inbound, &matched) else {
                         return Ok(Outcome::Unmatched);
@@ -389,18 +398,13 @@ impl Reports {
     ) -> Result<(), Refusal> {
         self.holds(inbound.tenant, inbound.generation)?;
         let keys = &self.inner.parts.keys;
-        let check_forgotten = || {
-            if keys.forgotten(inbound.tenant, inbound.generation) {
-                return Err(Refusal::Tenant);
-            }
-            Ok(())
-        };
         let ours = std::str::from_utf8(&matched.address)
             .ok()
             .and_then(normalize);
         let theirs = block.address.as_deref().and_then(normalize);
         let suppression = if inbound.recipient != crypto::ANY && ours.is_some() && ours == theirs {
             let address = ours.as_deref().expect("checked");
+            self.check_forgotten(inbound)?;
             match inbound.kind {
                 ReportKind::Bounce if suppresses(block.status) => {
                     self.inner
@@ -421,7 +425,7 @@ impl Reports {
         } else {
             Ok(())
         };
-        check_forgotten()?;
+        self.check_forgotten(inbound)?;
         suppression?;
         let now = self.inner.parts.clock.now();
         let body = Body {
@@ -445,7 +449,7 @@ impl Reports {
         let decoded = Event::decode(&event.record.entry.value).ok_or(Refusal::Failed)?;
         let partition = decoded.partition();
         let days = keys.search(inbound.tenant, inbound.generation).await;
-        check_forgotten()?;
+        self.check_forgotten(inbound)?;
         let days = days.map_err(|_| Refusal::Keys)?;
         let key = days.get(partition).ok_or(Refusal::Failed)?;
         event.search = search::records(inbound.tenant, &decoded, &body.address, key).to_vec();

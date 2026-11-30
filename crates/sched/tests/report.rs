@@ -4,8 +4,8 @@ use std::time::Duration;
 use rt::sim::{Config, SimDriver};
 use rt::{sleep, spawn, timeout};
 use sched::{
-    EventKind, Inbound, KIND_EVENT, KIND_SEARCH, Keys, Node, Reason, Refusal, ReportBlock,
-    ReportKind, ReportOutcome,
+    EventKind, Inbound, KIND_EVENT, KIND_SEARCH, KIND_SUPPRESS, Keys, Node, Reason, Refusal,
+    ReportBlock, ReportKind, ReportOutcome,
 };
 use spool::MessageId;
 
@@ -107,7 +107,16 @@ async fn record_count(node: &Node<Idle>, kind: u8) -> usize {
 }
 
 #[test]
+fn a_bounce_writes_no_records_when_the_tenant_is_forgotten_during_the_first_search() {
+    bounce_forgotten_during_search(1, None);
+}
+
+#[test]
 fn a_bounce_writes_no_records_when_the_tenant_is_forgotten_during_search() {
+    bounce_forgotten_during_search(2, Some(Reason::Bounce));
+}
+
+fn bounce_forgotten_during_search(search: u32, expected_suppression: Option<Reason>) {
     let seed = 101;
     let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
     let keys = Rc::new(ForgetfulToy::default());
@@ -123,17 +132,24 @@ fn a_bounce_writes_no_records_when_the_tenant_is_forgotten_during_search() {
             let events = record_count(node, KIND_EVENT).await;
             let searches = record_count(node, KIND_SEARCH).await;
             assert!(events > 0 && searches > 0);
+            assert_eq!(record_count(node, KIND_SUPPRESS).await, 0);
 
             let report = inbound(
                 id,
                 ReportKind::Bounce,
                 vec![block(address, (5, 1, 1), "550 mailbox gone")],
             );
-            keys.forget_on_search(2);
+            keys.forget_on_search(search);
             assert_eq!(node.report(report).await, Err(Refusal::Tenant));
             assert!(keys.forgotten(1, 1));
             assert_eq!(record_count(node, KIND_EVENT).await, events);
             assert_eq!(record_count(node, KIND_SEARCH).await, searches);
+            let suppression = node.suppressions().get(1, address).await.expect("get");
+            assert_eq!(suppression.map(|entry| entry.reason), expected_suppression);
+            assert_eq!(
+                record_count(node, KIND_SUPPRESS).await,
+                usize::from(expected_suppression.is_some())
+            );
         })
         .await
         .expect("forgotten tenant report test in time");

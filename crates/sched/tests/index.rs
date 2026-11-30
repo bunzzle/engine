@@ -1635,12 +1635,14 @@ async fn listed_with_head(
     let body = if chained {
         let mut sealer = sealing.body_chunks().expect("chunk sealer");
         let mut first = b"first\r\n".to_vec();
-        let mut last = b"last\r\n".to_vec();
+        let mut second = b"second\r\n".to_vec();
+        let mut last = vec![b'x'; store::MAX_SECTOR_SIZE as usize];
         sealer.seal(&mut first).expect("seal first chunk");
+        sealer.seal(&mut second).expect("seal second chunk");
         sealer.seal_last(&mut last);
         Body::Chain(
             node.spool()
-                .body(id, 1, &[first, last])
+                .body(id, 1, &[first, second, last])
                 .await
                 .expect("chain"),
         )
@@ -2107,12 +2109,12 @@ impl Keys for ForgetfulToy {
             }
             let remaining = self.searches_until_forget.get();
             self.searches_until_forget.set(remaining.saturating_sub(1));
-            let result = self.toy.search(tenant, generation).await;
             if remaining == 1 {
                 sleep(Duration::from_millis(1)).await;
                 self.forget(tenant, generation);
+                return Err(KeyError::Unknown);
             }
-            result
+            self.toy.search(tenant, generation).await
         })
     }
 
@@ -2151,16 +2153,10 @@ pub(crate) fn started_with_forgetful_keys(
     driver: &Rc<SimDriver>,
     keys: Rc<ForgetfulToy>,
 ) -> Cluster {
-    try_started_with(
-        driver,
-        1,
-        0,
-        None,
-        false,
-        &settings_named(NAMING),
-        move || keys.clone(),
-    )
-    .expect("start")
+    let mut settings = settings_named(NAMING);
+    settings.spool.read = store::MAX_SECTOR_SIZE;
+    settings.spool.body = 2 * u64::from(settings.spool.read);
+    try_started_with(driver, 1, 0, None, false, &settings, move || keys.clone()).expect("start")
 }
 
 #[test]
@@ -2279,12 +2275,25 @@ fn a_prepared_chain_refuses_to_open_for_a_forgotten_tenant() {
             panic!("prepare chained message");
         };
         assert!(!prepared.forgotten());
-        keys.forget(1, prepared.opener.generation());
-        assert!(prepared.forgotten());
+        let generation = prepared.opener.generation();
         let sched::Body::Chain(body) = &mut prepared.body else {
             panic!("expected chained message");
         };
-        assert!(matches!(body.next().await, Err(Unsealable::Gone)));
+        assert_eq!(
+            body.next().await.expect("first chunk"),
+            Some(b"first\r\n".to_vec())
+        );
+        let mut next = pin!(body.next());
+        poll_fn(|cx| {
+            assert!(
+                next.as_mut().poll(cx).is_pending(),
+                "lookahead read must wait"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        keys.forget(1, generation);
+        assert!(matches!(next.await, Err(Unsealable::Gone)));
     });
 }
 
