@@ -719,6 +719,40 @@ fn an_unwrap_answer_queued_before_ring_failure_is_refused() {
 }
 
 #[test]
+fn an_unwrap_answer_queued_before_tenant_forget_is_refused() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let ring = closing_ring().await;
+            let wrap = Wrap {
+                day: DAY,
+                shard: 2,
+                generation: 1,
+                enc: [0; 32],
+                sealed: [0; 32 + crypto::TAG],
+            };
+            let mut pending = pin!(ring.unwrap(4, 1, 2, 77, &wrap));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            ring.unwrap(4, 1, 2, 77, &wrap)
+                .await
+                .expect("other waiter received key");
+            assert_eq!(ring.stats().unwraps, 1);
+            ring.forget(4, 1);
+
+            let gone = ring.stats().gone;
+            assert_eq!(pending.await.err(), Some(Fault::Gone));
+            assert_eq!(ring.stats().gone, gone + 1);
+        })
+        .await
+        .expect("queued unwrap test timed out");
+    });
+}
+
+#[test]
 fn a_fresh_answer_queued_before_ring_failure_is_refused() {
     let driver = Rc::new(SimDriver::new(4, quiet()));
     run(&driver, async {
@@ -749,6 +783,31 @@ fn a_fresh_answer_queued_before_ring_failure_is_refused() {
             assert_eq!(ring.stats().refused, refused + 1);
             assert_eq!(late.await.err(), Some(Fault::Failed));
             assert_eq!(ring.stats().refused, refused + 2);
+        })
+        .await
+        .expect("queued fresh test timed out");
+    });
+}
+
+#[test]
+fn a_fresh_answer_queued_before_tenant_forget_is_refused() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let ring = closing_ring().await;
+            let mut pending = pin!(ring.fresh(4, 1));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            sleep(Duration::from_millis(200)).await;
+            ring.get(4, 1).expect("fresh worker cached its answer");
+            ring.forget(4, 1);
+
+            let gone = ring.stats().gone;
+            assert_eq!(pending.await.err(), Some(Fault::Gone));
+            assert_eq!(ring.stats().gone, gone + 1);
         })
         .await
         .expect("queued fresh test timed out");
