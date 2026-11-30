@@ -183,6 +183,9 @@ impl Keys for Keyring {
                 .sealing(tenant, generation)
                 .await
                 .map_err(key_error)?;
+            if self.ring.forgotten(tenant, generation) {
+                return Err(KeyError::Unknown);
+            }
             let wall = keys::wall_day();
             Ok(DayKeys::new(
                 working
