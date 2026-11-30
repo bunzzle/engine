@@ -28,21 +28,33 @@ pub enum Body {
 pub struct Plain {
     chunks: Chunks,
     opener: ChunkOpener,
+    keys: Rc<dyn Keys>,
+    tenant: u32,
+    generation: u32,
     ahead: Option<Vec<u8>>,
     started: bool,
 }
 
 impl Plain {
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, Unsealable> {
-        if !self.started {
+        let current = if self.started {
+            Ok(self.ahead.take())
+        } else {
             self.started = true;
-            self.ahead = self.chunks.next().await.map_err(|_| Unsealable::Bad)?;
+            self.chunks.next().await
+        };
+        if self.keys.forgotten(self.tenant, self.generation) {
+            return Err(Unsealable::Gone);
         }
-        let Some(mut current) = self.ahead.take() else {
+        let Some(mut current) = current.map_err(|_| Unsealable::Bad)? else {
             self.opener.finish().map_err(|_| Unsealable::Bad)?;
             return Ok(None);
         };
-        self.ahead = self.chunks.next().await.map_err(|_| Unsealable::Bad)?;
+        let ahead = self.chunks.next().await;
+        if self.keys.forgotten(self.tenant, self.generation) {
+            return Err(Unsealable::Gone);
+        }
+        self.ahead = ahead.map_err(|_| Unsealable::Bad)?;
         let last = self.ahead.is_none();
         let len = self
             .opener
@@ -60,12 +72,18 @@ pub struct Prepared {
     header: Vec<u8>,
     pub body: Body,
     pub opener: Opener,
+    keys: Rc<dyn Keys>,
+    tenant: u32,
     _pins: Pinned,
 }
 
 impl Prepared {
     pub fn header(&self) -> &[u8] {
         &self.header
+    }
+
+    pub fn forgotten(&self) -> bool {
+        self.keys.forgotten(self.tenant, self.opener.generation())
     }
 }
 
@@ -247,6 +265,12 @@ async fn prepare(
     let generation = Wrap::decode(&read.wrap)
         .map_err(|_| unopened(Unsealable::Bad, 0))?
         .generation;
+    let check_forgotten = || {
+        if keys.forgotten(stored.tenant, generation) {
+            return Err(unopened(Unsealable::Gone, generation));
+        }
+        Ok(())
+    };
     let opener = opener(
         keys,
         stored.tenant,
@@ -281,7 +305,9 @@ async fn prepare(
             let Ok(digest) = dkim::digest(&fields, at) else {
                 return Err(Fault::Format(opener));
             };
-            let signature = match sign(table, keys, stored.tenant, *key, digest).await {
+            let signature = sign(table, keys, stored.tenant, *key, digest).await;
+            check_forgotten()?;
+            let signature = match signature {
                 Ok(signature) => signature,
                 Err(Refusal::Signer) => return Err(Fault::Signer(opener)),
                 Err(_) => return Err(Fault::Keys),
@@ -295,7 +321,9 @@ async fn prepare(
         cache.borrow_mut().put(stored.id, Rc::clone(&signed));
         signed
     };
-    rewrite_sender(signing, stored, generation, &mut envelope, &recipients).await?;
+    let rewritten = rewrite_sender(signing, stored, generation, &mut envelope, &recipients).await;
+    check_forgotten()?;
+    rewritten?;
     for (key, _) in &envelope.signatures {
         match signer(&table.borrow(), stored.tenant, *key, |_| ()) {
             Ok(()) => {}
@@ -311,27 +339,38 @@ async fn prepare(
     for field in &fields[count + 1..] {
         header.extend_from_slice(field.raw());
     }
-    let body = match read.body {
-        Source::Inline(sealed) => Body::Inline(
-            opener
-                .inline_body(&sealed)
-                .map_err(|fault| unopened(fault, generation))?,
-        ),
-        Source::Chain(chunks) => Body::Chain(Plain {
-            chunks,
-            opener: opener.body_chunks(),
-            ahead: None,
-            started: false,
-        }),
-    };
+    let body = open_body(&signing.keys, stored.tenant, &opener, read.body)
+        .map_err(|fault| unopened(fault, generation))?;
     Ok(Prepared {
         envelope,
         recipients,
         header,
         body,
         opener,
+        keys: signing.keys.clone(),
+        tenant: stored.tenant,
         _pins: read.pins,
     })
+}
+
+fn open_body(
+    keys: &Rc<dyn Keys>,
+    tenant: u32,
+    opener: &Opener,
+    source: Source,
+) -> Result<Body, Unsealable> {
+    match source {
+        Source::Inline(sealed) => opener.inline_body(&sealed).map(Body::Inline),
+        Source::Chain(chunks) => Ok(Body::Chain(Plain {
+            chunks,
+            opener: opener.body_chunks(),
+            keys: keys.clone(),
+            tenant,
+            generation: opener.generation(),
+            ahead: None,
+            started: false,
+        })),
+    }
 }
 
 async fn rewrite_sender(
