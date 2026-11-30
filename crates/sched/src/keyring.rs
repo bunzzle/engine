@@ -36,6 +36,15 @@ impl Keyring {
         self.batches.borrow().stats()
     }
 
+    pub fn batch_counts(&self) -> (usize, usize, usize) {
+        let batches = self.batches.borrow();
+        (
+            batches.open_count(),
+            batches.floor_count(),
+            batches.cached_count(),
+        )
+    }
+
     pub fn retention_count(&self) -> usize {
         self.retentions
             .as_ref()

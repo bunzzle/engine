@@ -101,6 +101,10 @@ impl Batches {
         self.floors.len()
     }
 
+    pub fn cached_count(&self) -> usize {
+        self.cache.len()
+    }
+
     pub fn seal(
         &mut self,
         working: &Working,
