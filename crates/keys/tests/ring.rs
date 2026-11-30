@@ -36,9 +36,13 @@ fn run<T: 'static>(driver: &Rc<SimDriver>, future: impl Future<Output = T> + 'st
 }
 
 async fn serve(dir: &str, host: u8) -> Rc<Server> {
+    serve_with_settings(dir, host, Settings::default()).await
+}
+
+async fn serve_with_settings(dir: &str, host: u8, settings: Settings) -> Rc<Server> {
     let vault = Vault::init(Path::new(dir), DAY).await.expect("init");
     let audit = Audit::open(Path::new(dir)).await.expect("audit");
-    let server = Rc::new(Server::start(vault, audit, Settings::default()));
+    let server = Rc::new(Server::start(vault, audit, settings));
     let listener = TcpListener::bind(at(host), 16).await.expect("bind");
     let accepting = Rc::clone(&server);
     spawn(async move {
@@ -997,6 +1001,75 @@ fn search_keys_are_cached_and_evicted_by_the_ring_itself() {
         assert_eq!(ring.stats().search_evicted, 2);
         ring.get(4, 1).expect("cached");
         assert_eq!(ring.stats().search_evicted, 2);
+    });
+}
+
+#[test]
+fn cached_search_keys_are_kept_until_force_time_then_evicted() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(13, config));
+    run(&driver, async {
+        rt::timeout(Duration::from_hours(52), async {
+            let force_after = Duration::from_hours(2);
+            let tick = Duration::from_mins(15);
+            let server = serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    force_after,
+                    tick,
+                    ..Settings::default()
+                },
+            )
+            .await;
+            let client = Client::new(TcpStream::connect(at(1)).await.expect("connect"));
+            let create = Request::Create {
+                tenant: 4,
+                generation: 1,
+                retention: 1,
+            };
+            assert!(matches!(
+                client.call(&create).await.expect("create"),
+                Answer::Keys { .. }
+            ));
+            client.close();
+            let ring = Ring::new(
+                hosts(&[1]).0,
+                RingSettings {
+                    force_after,
+                    ..settings()
+                },
+            );
+
+            let before_force = force_after
+                .checked_sub(2 * tick)
+                .expect("force delay exceeds two ticks");
+            sleep(Duration::from_hours(48) + before_force).await;
+            assert_eq!(wall_day(), DAY + 2);
+            assert_eq!(server.stats().days, 2);
+            assert_eq!(server.stats().forced, 0);
+            ring.open(4, 1).await.expect("open");
+            let kept = ring.open(4, 1).await.expect("cached open");
+            assert_eq!(kept.search.days(), DAY..DAY + 4);
+            assert!(kept.search_key(DAY, wall_day()).is_some());
+            assert_eq!(ring.stats().search_evicted, 0);
+
+            sleep(2 * tick).await;
+            assert_eq!(wall_day(), DAY + 2);
+            assert_eq!(server.stats().forced, 1);
+            let evicted = ring.sealing(4, 1).await.expect("cached sealing");
+            assert_eq!(evicted.search.days(), DAY + 1..DAY + 4);
+            assert!(evicted.search_key(DAY, wall_day()).is_none());
+            assert!(evicted.search_key(DAY + 1, wall_day()).is_some());
+            let cached = ring.get(4, 1).expect("cached");
+            assert_eq!(cached.search.days(), evicted.search.days());
+            assert_eq!(ring.stats().opens, 1);
+            assert_eq!(ring.stats().refreshes, 0);
+            assert_eq!(ring.stats().search_evicted, 1);
+        })
+        .await
+        .expect("force shred test timed out");
     });
 }
 

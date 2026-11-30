@@ -30,6 +30,7 @@ pub struct RingSettings {
     pub slow: Duration,
     pub retry: Duration,
     pub retry_max: Duration,
+    pub force_after: Duration,
     pub tenants: usize,
     pub hooks: usize,
 }
@@ -42,6 +43,7 @@ impl RingSettings {
             slow: Duration::from_secs(30),
             retry: Duration::from_millis(100),
             retry_max: Duration::from_secs(5),
+            force_after: Duration::from_hours(6),
             tenants: 65_536,
             hooks: 4096,
         }
@@ -117,7 +119,17 @@ impl Working {
 }
 
 pub fn wall_day() -> u32 {
-    u32::try_from(rt::wall_ms() / DAY_MS).unwrap_or(u32::MAX)
+    day_at(rt::wall_ms())
+}
+
+fn day_at(wall_ms: u64) -> u32 {
+    u32::try_from(wall_ms / DAY_MS).unwrap_or(u32::MAX)
+}
+
+fn cached_search_floor(oldest: u32, retention: u16, wall_ms: u64, force_after: Duration) -> u32 {
+    let force_ms = u64::try_from(force_after.as_millis()).unwrap_or(u64::MAX);
+    let forced_day = day_at(wall_ms.saturating_sub(force_ms));
+    search_floor(oldest, day_at(wall_ms)).max(forced_day.saturating_sub(u32::from(retention)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,7 +384,12 @@ impl Ring {
         }
         let mut tenants = self.inner.tenants.borrow_mut();
         let mut working = tenants.get(&(tenant, generation))?;
-        let floor = search_floor(working.oldest, wall_day());
+        let floor = cached_search_floor(
+            working.oldest,
+            working.retention,
+            rt::wall_ms(),
+            self.inner.settings.force_after,
+        );
         if working.search.days().start < floor && !working.search.days().is_empty() {
             working.search = working.search.kept_from(floor);
             tenants.put((tenant, generation), working.clone());
