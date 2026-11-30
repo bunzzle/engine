@@ -276,12 +276,13 @@ impl Opener {
         self.generation
     }
 
-    pub async fn searching(mut self, keys: &dyn Keys) -> Self {
-        self.search = keys
-            .search(self.tenant, self.generation)
-            .await
-            .unwrap_or_default();
-        self
+    pub async fn searching(mut self, keys: &dyn Keys) -> Result<Self, Unsealable> {
+        let search = keys.search(self.tenant, self.generation).await;
+        if keys.forgotten(self.tenant, self.generation) {
+            return Err(Unsealable::Gone);
+        }
+        self.search = search.unwrap_or_default();
+        Ok(self)
     }
 
     pub fn head(&self, sealed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Unsealable> {

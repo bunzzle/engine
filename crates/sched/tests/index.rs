@@ -1954,7 +1954,8 @@ fn events_carry_search_entries_under_their_day_key() {
             .await
             .expect("opener")
             .searching(&Toy::default())
-            .await;
+            .await
+            .expect("search keys");
         let body = EventBody {
             kind: EventKind::Failed,
             time: 3 * DAY + 5,
@@ -1985,6 +1986,82 @@ fn events_carry_search_entries_under_their_day_key() {
         let later = node.spool().stamp(shard).expect("stamp");
         let alone = opener.event(1, later, &far).expect("event");
         assert_eq!(alone.search, []);
+    });
+    cluster.stop();
+}
+
+#[derive(Default)]
+struct ForgetDuringSearch {
+    toy: Toy,
+    forgotten: Cell<Option<(u32, u32)>>,
+}
+
+impl KeySource for ForgetDuringSearch {
+    fn get(&self, tenant: u32, generation: u32) -> Option<TenantKeys> {
+        self.toy.get(tenant, generation)
+    }
+
+    fn create(&self, tenant: u32, generation: u32) -> Created<'_> {
+        self.toy.create(tenant, generation)
+    }
+
+    fn ready(&self, tenant: u32, generation: u32) -> Ready<'_> {
+        self.toy.ready(tenant, generation)
+    }
+}
+
+impl Keys for ForgetDuringSearch {
+    fn forget(&self, tenant: u32, generation: u32) {
+        self.forgotten.set(Some((tenant, generation)));
+    }
+
+    fn forgotten(&self, tenant: u32, generation: u32) -> bool {
+        self.forgotten.get() == Some((tenant, generation))
+    }
+
+    fn search(&self, tenant: u32, generation: u32) -> Searched<'_> {
+        Box::pin(async move {
+            self.forget(tenant, generation);
+            Err(KeyError::Unknown)
+        })
+    }
+
+    fn batch(&self, tenant: u32, generation: u32, shard: u16, first: u64) -> Batched<'_> {
+        self.toy.batch(tenant, generation, shard, first)
+    }
+
+    fn batch_key(
+        &self,
+        tenant: u32,
+        generation: u32,
+        shard: u16,
+        id: u64,
+        wrap: Wrap,
+    ) -> Unwrapped<'_> {
+        self.toy.batch_key(tenant, generation, shard, id, wrap)
+    }
+}
+
+#[test]
+fn an_opener_for_a_tenant_forgotten_while_searching_is_refused() {
+    let driver = Rc::new(SimDriver::with_disk(47, Config::default(), created(47)));
+    let cluster = started(&driver, 2);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(30), async {
+            ready(&nodes).await;
+            let node = &nodes[0];
+            let shard = owned_shard(node).await;
+            let sealed = seal_one(node, shard, 0).await;
+            let opener = node
+                .opener(1, 1, sealed.id, &sealed.clear, &sealed.wrap)
+                .await
+                .expect("opener");
+            let result = opener.searching(&ForgetDuringSearch::default()).await;
+            assert!(matches!(result, Err(Unsealable::Gone)));
+        })
+        .await
+        .expect("search test in time");
     });
     cluster.stop();
 }
