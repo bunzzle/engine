@@ -3230,6 +3230,49 @@ fn keyring_seals_after_a_failed_open_after_midnight() {
     });
 }
 
+#[test]
+fn keyring_refuses_a_batch_for_a_tenant_forgotten_while_sealing() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(54, config));
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(&machine, KeySettings::default());
+    machine.block_on(0, async move {
+        timeout(Duration::from_secs(30), async {
+            keys_listening().await;
+            let settings = RingSettings {
+                tenants: 1,
+                ..RingSettings::new(1)
+            };
+            let keyring = Rc::new(keyring_with(30, settings));
+            keyring.create(1, 1).await.expect("create tenant");
+            keyring.create(2, 1).await.expect("evict working keys");
+            assert!(keyring.ring().get(1, 1).is_none());
+            let opens = keyring.ring().stats().opens;
+            let forgetting = {
+                let keyring = Rc::clone(&keyring);
+                spawn(async move {
+                    keyring.ring().open(1, 1).await.expect("open tenant");
+                    keyring.forget(1, 1);
+                })
+            };
+            let sealing = {
+                let keyring = Rc::clone(&keyring);
+                spawn(async move { keyring.batch(1, 1, 0, 7).await.err() })
+            };
+            forgetting.await;
+            assert_eq!(sealing.await, Some(KeyError::Unknown));
+            assert_eq!(keyring.ring().stats().opens, opens + 1);
+            assert_eq!(keyring.batch_stats().created, 0);
+            assert_eq!(keyring.retention_count(), 0);
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Shred {
     Working,

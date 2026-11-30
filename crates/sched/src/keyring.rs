@@ -308,9 +308,10 @@ impl Keys for Keyring {
                 self.batches.borrow_mut().clear();
                 return Err(KeyError::Failed);
             }
-            if !self.ring.forgotten(tenant, generation)
-                && let Some(cache) = &self.retentions
-            {
+            if self.ring.forgotten(tenant, generation) {
+                return Err(KeyError::Unknown);
+            }
+            if let Some(cache) = &self.retentions {
                 cache
                     .borrow_mut()
                     .put((tenant, generation), working.retention);
