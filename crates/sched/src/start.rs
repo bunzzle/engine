@@ -894,9 +894,9 @@ fn start_config(
         }
         if let control::Note::Remove(removal) = &note
             && removal.kind == control::KIND_HOOK
-            && let Some(tenant) = table.borrow().hook_owner(removal.id)
+            && let Some(hook) = table.borrow().hook_by_id(removal.id)
         {
-            keys.forget_hook(tenant, removal.id);
+            keys.forget_hook(hook.tenant, hook.generation, removal.id);
         }
         let now = clock.now();
         tracking.borrow_mut().change(&note, &table.borrow(), now);

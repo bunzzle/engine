@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -197,7 +197,7 @@ struct Inner {
     tenants: RefCell<Cache<(u32, u32), Working>>,
     hooks: RefCell<Cache<HookKey, Arc<Secret<32>>>>,
     hooking: RefCell<HashMap<HookKey, HookWaiters>>,
-    hooks_gone: RefCell<HashSet<(u32, u32)>>,
+    hooks_gone: RefCell<HashMap<(u32, u32), u32>>,
     opening: RefCell<HashMap<(u32, u32), Waiters>>,
     unwrapping: RefCell<HashMap<(u32, u32, u16, u64), Unwrapping>>,
     loading: RefCell<HashMap<(u32, u32, u32), Loading>>,
@@ -249,7 +249,7 @@ impl Ring {
                 tenants: RefCell::new(Cache::new(settings.tenants)),
                 hooks: RefCell::new(Cache::new(settings.hooks)),
                 hooking: RefCell::new(HashMap::new()),
-                hooks_gone: RefCell::new(HashSet::new()),
+                hooks_gone: RefCell::new(HashMap::new()),
                 opening: RefCell::new(HashMap::new()),
                 unwrapping: RefCell::new(HashMap::new()),
                 loading: RefCell::new(HashMap::new()),
@@ -335,11 +335,13 @@ impl Ring {
         self.inner
             .hooks_gone
             .borrow_mut()
-            .retain(|gone| gone.0 != tenant);
+            .retain(|id, removed| id.0 != tenant || *removed > generation);
     }
 
-    pub fn forget_hook(&self, tenant: u32, hook: u32) {
-        self.inner.hooks_gone.borrow_mut().insert((tenant, hook));
+    pub fn forget_hook(&self, tenant: u32, generation: u32, hook: u32) {
+        let mut gone = self.inner.hooks_gone.borrow_mut();
+        let through = gone.entry((tenant, hook)).or_insert(generation);
+        *through = (*through).max(generation);
         self.inner
             .hooks
             .borrow_mut()
@@ -348,7 +350,7 @@ impl Ring {
 
     fn hook_live(&self, tenant: u32, generation: u32, hook: u32) -> Result<(), Fault> {
         self.live(tenant, generation)?;
-        if self.inner.hooks_gone.borrow().contains(&(tenant, hook)) {
+        if self.inner.hooks_gone.borrow().contains_key(&(tenant, hook)) {
             self.count(|s| s.gone += 1);
             return Err(Fault::Gone);
         }

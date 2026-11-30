@@ -102,8 +102,9 @@ impl<T: Transport + 'static> Node<T> {
         rt::spawn(async move {
             let mut held = node.hold()?;
             let hook = node.hook(tenant, id)?;
+            let generation = hook.generation;
             let removal = held.writer().remove(&Object::Hook(hook)).await?;
-            node.keys().forget_hook(tenant, id);
+            node.keys().forget_hook(tenant, generation, id);
             node.note(control::Note::Remove(removal));
             drop(held);
             node.send(&control::Note::Remove(removal));

@@ -655,6 +655,61 @@ fn a_hook_secret_answer_queued_before_hook_forget_is_refused() {
     check_hook_secret_forgotten_after_answer(true);
 }
 
+#[test]
+fn forgetting_an_older_tenant_generation_keeps_a_removed_hook_gone() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let _server = serve("/a", 1).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            ring.create(4, 2, 30).await.expect("create");
+            let mut pending = pin!(ring.hook_secret(4, 2, 1, 1));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            ring.hook_secret(4, 2, 1, 1)
+                .await
+                .expect("other waiter received secret");
+            assert_eq!(ring.stats().hook_secrets, 1);
+            assert_eq!(ring.stats().held_hooks, 1);
+
+            ring.forget_hook(4, 2, 1);
+            ring.forget(4, 1);
+
+            assert_eq!(pending.await.err(), Some(Fault::Gone));
+            assert_eq!(ring.hook_secret(4, 2, 1, 1).await.err(), Some(Fault::Gone));
+            assert_eq!(ring.stats().held_hooks, 0);
+            assert_eq!(ring.stats().hook_secrets, 1);
+        })
+        .await
+        .expect("queued hook secret test timed out");
+    });
+}
+
+#[test]
+fn forgetting_the_removed_hooks_generation_clears_it() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let _server = serve("/a", 1).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            ring.create(4, 3, 30).await.expect("create");
+            ring.forget_hook(4, 2, 1);
+            ring.forget_hook(4, 1, 1);
+            ring.forget(4, 1);
+            assert_eq!(ring.hook_secret(4, 3, 1, 1).await.err(), Some(Fault::Gone));
+
+            ring.forget(4, 2);
+            assert_eq!(ring.hook_secret(4, 2, 1, 1).await.err(), Some(Fault::Gone));
+            ring.hook_secret(4, 3, 1, 1).await.expect("secret");
+        })
+        .await
+        .expect("forget hook test timed out");
+    });
+}
+
 fn check_hook_secret_forgotten_after_answer(hook_only: bool) {
     let driver = Rc::new(SimDriver::new(4, quiet()));
     run(&driver, async move {
@@ -671,7 +726,7 @@ fn check_hook_secret_forgotten_after_answer(hook_only: bool) {
                 .expect("other waiter received secret");
             assert_eq!(ring.stats().hook_secrets, 1);
             if hook_only {
-                ring.forget_hook(4, 1);
+                ring.forget_hook(4, 1, 1);
             } else {
                 ring.forget(4, 1);
             }
@@ -1471,7 +1526,7 @@ fn hook_secrets_are_fetched_once_and_dropped_with_their_hook_or_tenant() {
         assert_eq!(ring.stats().hook_secrets, 3);
         let kept = ring.hook_secret(4, 1, 2, 1).await.expect("secret");
         assert_eq!(ring.stats().held_hooks, 4);
-        ring.forget_hook(4, 1);
+        ring.forget_hook(4, 1, 1);
         assert_eq!(ring.stats().held_hooks, 2);
         assert_eq!(ring.hook_secret(4, 1, 1, 1).await.err(), Some(Fault::Gone));
         assert_eq!(ring.hook_secret(4, 1, 1, 3).await.err(), Some(Fault::Gone));
@@ -1515,7 +1570,7 @@ fn hook_secret_fetches_are_shared_and_a_hook_deleted_meanwhile_is_gone() {
         let asking = ring.clone();
         let fetch = spawn(async move { asking.hook_secret(4, 1, 2, 1).await });
         sleep(Duration::from_micros(1)).await;
-        ring.forget_hook(4, 2);
+        ring.forget_hook(4, 1, 2);
         assert_eq!(fetch.await.err(), Some(Fault::Gone));
         assert_eq!(ring.stats().hook_secrets, 2);
         assert_eq!(ring.stats().held_hooks, 1);
