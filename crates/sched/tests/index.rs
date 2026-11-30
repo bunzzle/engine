@@ -3265,7 +3265,7 @@ fn keyring_refuses_a_batch_for_a_tenant_forgotten_while_sealing() {
             forgetting.await;
             assert_eq!(sealing.await, Some(KeyError::Unknown));
             assert_eq!(keyring.ring().stats().opens, opens + 1);
-            assert_eq!(keyring.ring().stats().gone, 0);
+            assert_eq!(keyring.ring().stats().gone, 1);
             assert_eq!(keyring.batch_stats().created, 0);
             assert_eq!(keyring.batch_counts(), (0, 0, 0));
             assert_eq!(keyring.retention_count(), 0);
@@ -3310,7 +3310,7 @@ fn keyring_refuses_search_keys_for_a_tenant_forgotten_while_sealing() {
             forgetting.await;
             assert_eq!(searching.await, Some(KeyError::Unknown));
             assert_eq!(keyring.ring().stats().opens, opens + 1);
-            assert_eq!(keyring.ring().stats().gone, 0);
+            assert_eq!(keyring.ring().stats().gone, 1);
             assert_eq!(keyring.retention_count(), 0);
         })
         .await
