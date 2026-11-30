@@ -11,6 +11,7 @@ use rt::{Instant, Sender};
 
 use crate::cache::{Cache, CacheStats};
 use crate::proto::{Answer, Request};
+use crate::server::FORCE_AFTER;
 use crate::{Client, Error, search_floor};
 
 pub type Connecting = Pin<Box<dyn Future<Output = Result<Client, Error>>>>;
@@ -43,7 +44,7 @@ impl RingSettings {
             slow: Duration::from_secs(30),
             retry: Duration::from_millis(100),
             retry_max: Duration::from_secs(5),
-            force_after: Duration::from_hours(6),
+            force_after: FORCE_AFTER,
             tenants: 65_536,
             hooks: 4096,
         }

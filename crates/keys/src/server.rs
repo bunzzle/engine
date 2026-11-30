@@ -15,6 +15,7 @@ use crate::signers::{Done, Job, Signers};
 use crate::{Clock, Error, Keys, Step, VERSION, Vault};
 
 const DAY_MS: u64 = 86_400_000;
+pub(crate) const FORCE_AFTER: Duration = Duration::from_hours(6);
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 const IN_FLIGHT: usize = 1_024;
 const DKIM_KEYS: usize = 4_096;
@@ -75,7 +76,7 @@ impl Default for Settings {
                 burst: 50_000,
             },
             pace: Duration::from_secs(1),
-            force_after: Duration::from_hours(6),
+            force_after: FORCE_AFTER,
             tick: Duration::from_millis(100),
             signers: 0,
         }
