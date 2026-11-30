@@ -1416,7 +1416,11 @@ impl<D: Dns, L: Local> Transport for Deliver<D, L> {
                     (o.answer, o.reply.as_slice())
                 });
                 let found = address_of(&prepared.recipients, c.recipient);
-                let bounced = bounced(found, outcome, prepared.opener.generation());
+                let bounced = if forgotten {
+                    None
+                } else {
+                    bounced(found, outcome, prepared.opener.generation())
+                };
                 let (event, reply) = if forgotten {
                     (None, Vec::new())
                 } else {

@@ -533,13 +533,11 @@ fn delivery_does_not_seal_after_tenant_is_forgotten() {
         assert_eq!(accepted.bounced, None);
         let gone = answers.iter().find(|a| a.recipient == 1).expect("gone");
         assert_eq!(gone.answer, Answer::Failed);
-        assert_eq!(
-            gone.bounced,
-            Some(Bounced {
-                generation: 1,
-                address: "gone@example.com".into(),
-            })
-        );
+        let expected = (!forget).then(|| Bounced {
+            generation: 1,
+            address: "gone@example.com".into(),
+        });
+        assert_eq!(gone.bounced, expected);
         for answer in answers {
             assert_eq!(answer.event.is_none(), forget);
             assert_eq!(answer.reply.is_empty(), forget);
