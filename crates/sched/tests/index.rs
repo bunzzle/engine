@@ -28,12 +28,12 @@ use sched::{
     Answer, Answered, Attempt, Batched, Begun, Call, CallStats, Clock, Cursor, DAY, DayKeys,
     Deliver, Draft, EVENT_DAYS, EVENT_SHAPE, EVENT_VALUE, Envelope, Event, EventBody, EventKind,
     Fault, Found, Hash, HookChange, HookStats, KIND_EVENT, KIND_REQUEST, KIND_SEARCH,
-    KIND_SUPPRESS, Keyring, Keys, MAX_HOOKS, MAX_REPLY, Made, Meshes, Node, Outcome, Parts,
-    ROTATION_MS, ReadError, Reason, Recipient, Refusal, Restore, Ret, Running, SEARCH_VALUE, SHAPE,
-    SearchField, SearchQuery, Searched, Sending, Settings, Signed, Suppression, Ticket, Transport,
-    Unsealable, Unwrapped, drop_cursor, encode_slice, event_record, event_sealed, event_sequence,
-    normalize, punycode, read_cursor, retain, retain_event, retain_request, retain_search,
-    retired_events, search_event_key, search_hash, search_key, write_cursor,
+    KIND_SUPPRESS, Keyring, Keys, MAX_HOOKS, MAX_REPLY, Made, Meshes, Node, Outcome, Outgoing,
+    Parts, ROTATION_MS, ReadError, Reason, Recipient, Refusal, Restore, Ret, Running, SEARCH_VALUE,
+    SHAPE, SearchField, SearchQuery, Searched, Sending, Settings, Signed, Suppression, Ticket,
+    Transport, Unsealable, Unwrapped, drop_cursor, encode_slice, event_record, event_sealed,
+    event_sequence, normalize, punycode, read_cursor, retain, retain_event, retain_request,
+    retain_search, retired_events, search_event_key, search_hash, search_key, write_cursor,
 };
 use spool::{Body, Head, HeadClear, Message, MessageId, SLICE, Slice, Stamp};
 use store::{Client, Committer, DataFile, IndexStamp, Options, SLOT_SIZE, Setup, Tiering, boot};
@@ -247,6 +247,12 @@ thread_local! {
     static UNWRAP_DOWN: Cell<bool> = const { Cell::new(false) };
     static LISTED: RefCell<BTreeMap<[u8; 16], Vec<String>>> = const { RefCell::new(BTreeMap::new()) };
     static RETURN_PROBE: RefCell<Option<ReturnProbe>> = const { RefCell::new(None) };
+    static OUTGOING: Cell<Option<OutgoingProbe>> = const { Cell::new(None) };
+}
+
+struct OutgoingProbe {
+    outgoing: Rc<Cell<Option<Outgoing>>>,
+    ready: rt::Sender<()>,
 }
 
 type Given = (MessageId, u32, u16, EventKind);
@@ -376,8 +382,13 @@ async fn answer(attempt: Attempt) -> Vec<Answered> {
 }
 
 impl Transport for Idle {
-    fn send(&self, attempt: Attempt) -> impl Future<Output = Vec<Answered>> {
-        answer(attempt)
+    async fn send(&self, attempt: Attempt) -> Vec<Answered> {
+        if let Some(observe) = OUTGOING.take() {
+            observe.outgoing.set(Some(attempt.outgoing));
+            observe.ready.send(()).expect("outgoing observer");
+            return Vec::new();
+        }
+        answer(attempt).await
     }
 
     fn restore(&self, restore: Restore) -> impl Future<Output = ()> {
@@ -586,6 +597,32 @@ fn try_started(
     real_keys: bool,
     settings: &Settings,
 ) -> Option<Cluster> {
+    try_started_with(
+        driver,
+        cores,
+        behind,
+        tuning,
+        real_keys,
+        settings,
+        move || {
+            if real_keys {
+                keyring()
+            } else {
+                Rc::new(Toy::default())
+            }
+        },
+    )
+}
+
+fn try_started_with(
+    driver: &Rc<SimDriver>,
+    cores: u16,
+    behind: u64,
+    tuning: Option<(u64, usize)>,
+    real_keys: bool,
+    settings: &Settings,
+    make_keys: impl Fn() -> Rc<dyn Keys> + Clone + 'static,
+) -> Option<Cluster> {
     let machine = Machine::new(Rc::clone(driver), usize::from(cores) + 1, Stalls::default());
     let setup = Setup {
         cores,
@@ -609,6 +646,7 @@ fn try_started(
         let index = start.index();
         let links = meshes.take(index).expect("links");
         let settings = settings.clone();
+        let make_keys = make_keys.clone();
         tasks.push(machine.spawn_on(usize::from(index) + 1, async move {
             let mut core = timeout(Duration::from_secs(60), start.open())
                 .await
@@ -623,13 +661,8 @@ fn try_started(
                     ..Tiering::default()
                 });
             }
-            let keys: Rc<dyn Keys> = if real_keys {
-                keyring()
-            } else {
-                Rc::new(Toy::default())
-            };
             let parts = Parts {
-                keys,
+                keys: make_keys(),
                 transport: Idle,
                 clock: Clock::at(rt::wall_ms().saturating_sub(behind), rt::now()),
             };
@@ -1559,8 +1592,16 @@ pub(crate) async fn accept_listed(
     addresses: &[&str],
     expiry: u64,
 ) -> (MessageId, [u8; spool::WRAP]) {
-    let (draft, message) =
-        listed_with_head(node, shard, addresses, expiry, &[1; 10], b"Subject: hi\r\n").await;
+    let (draft, message) = listed_with_head(
+        node,
+        shard,
+        addresses,
+        expiry,
+        &[1; 10],
+        b"Subject: hi\r\n",
+        false,
+    )
+    .await;
     let (id, wrap) = (message.id, message.head.wrap);
     node.accept(draft, message).await.expect("accept");
     (id, wrap)
@@ -1573,6 +1614,7 @@ async fn listed_with_head(
     expiry: u64,
     envelope: &[u8],
     headers: &[u8],
+    chained: bool,
 ) -> (Draft, Message) {
     let mut draft = node.draft(1, None).expect("draft");
     for address in addresses {
@@ -1589,7 +1631,24 @@ async fn listed_with_head(
     let head = sealing
         .head(clear, expiry, envelope, headers)
         .expect("head");
-    let body = sealing.inline_body(&[1; 30]).expect("body");
+    let id = sealing.id();
+    let body = if chained {
+        let mut sealer = sealing.body_chunks().expect("chunk sealer");
+        let mut first = b"first\r\n".to_vec();
+        let mut second = b"second\r\n".to_vec();
+        let mut last = vec![b'x'; store::MAX_SECTOR_SIZE as usize];
+        sealer.seal(&mut first).expect("seal first chunk");
+        sealer.seal(&mut second).expect("seal second chunk");
+        sealer.seal_last(&mut last);
+        Body::Chain(
+            node.spool()
+                .body(id, 1, &[first, second, last])
+                .await
+                .expect("chain"),
+        )
+    } else {
+        sealing.inline_body(&[1; 30]).expect("body")
+    };
     let listed: Vec<Recipient> = addresses
         .iter()
         .map(|a| Recipient {
@@ -1602,7 +1661,6 @@ async fn listed_with_head(
     let slice = sealing
         .slice(0, draft.queues().to_vec(), &plain)
         .expect("slice");
-    let id = sealing.id();
     let message = Message {
         id,
         tenant: 1,
@@ -1616,6 +1674,22 @@ async fn listed_with_head(
 }
 
 const RETURN_SENDER: &str = "sender@news.example.org";
+
+fn pending_headers(alg: DkimAlg, domain: &str, selector: &str, from: &[u8]) -> Vec<u8> {
+    let signature = dkim::unsigned(
+        &dkim::Template {
+            alg,
+            domain,
+            selector,
+            time: 1,
+            expiry: 2,
+        },
+        &dkim::parse(from).expect("from"),
+        &[0; 32],
+    )
+    .expect("unsigned signature");
+    [b"Received: by test\r\n".as_slice(), &signature, from].concat()
+}
 
 fn prepared_return(return_path: bool, addresses: &'static [&'static str]) -> PreparedReturn {
     prepared_return_with_outage(return_path, "example.org", addresses, None)
@@ -1689,24 +1763,19 @@ fn prepared_return_with_outage(
             }
             .encode()
             .expect("envelope");
-            let received = b"Received: by test\r\n";
-            let signature = dkim::unsigned(
-                &dkim::Template {
-                    alg,
-                    domain: &name,
-                    selector,
-                    time: 1,
-                    expiry: 2,
-                },
-                &dkim::parse(&from).expect("from"),
-                &[0; 32],
-            )
-            .expect("unsigned signature");
-            let headers = [received.as_slice(), &signature, &from].concat();
+            let headers = pending_headers(alg, &name, selector, &from);
             let shard = owned_shard(node).await;
             answering(&nodes);
-            let (draft, message) =
-                listed_with_head(node, shard, addresses, u64::MAX / 2, &envelope, &headers).await;
+            let (draft, message) = listed_with_head(
+                node,
+                shard,
+                addresses,
+                u64::MAX / 2,
+                &envelope,
+                &headers,
+                false,
+            )
+            .await;
             let id = message.id;
             if key_outage.is_some() {
                 HOOK_KEYS_DOWN.set(true);
@@ -1991,12 +2060,25 @@ fn events_carry_search_entries_under_their_day_key() {
 }
 
 #[derive(Default)]
-struct ForgetDuringSearch {
+pub(crate) struct ForgetfulToy {
     toy: Toy,
     forgotten: Cell<Option<(u32, u32)>>,
+    forget_during: Option<ForgetDuring>,
+    searches_until_forget: Cell<u32>,
 }
 
-impl KeySource for ForgetDuringSearch {
+enum ForgetDuring {
+    Search,
+    Sign,
+}
+
+impl ForgetfulToy {
+    pub(crate) fn forget_on_search(&self, nth: u32) {
+        self.searches_until_forget.set(nth);
+    }
+}
+
+impl KeySource for ForgetfulToy {
     fn get(&self, tenant: u32, generation: u32) -> Option<TenantKeys> {
         self.toy.get(tenant, generation)
     }
@@ -2010,7 +2092,7 @@ impl KeySource for ForgetDuringSearch {
     }
 }
 
-impl Keys for ForgetDuringSearch {
+impl Keys for ForgetfulToy {
     fn forget(&self, tenant: u32, generation: u32) {
         self.forgotten.set(Some((tenant, generation)));
     }
@@ -2021,8 +2103,33 @@ impl Keys for ForgetDuringSearch {
 
     fn search(&self, tenant: u32, generation: u32) -> Searched<'_> {
         Box::pin(async move {
-            self.forget(tenant, generation);
-            Err(KeyError::Unknown)
+            if matches!(self.forget_during, Some(ForgetDuring::Search)) {
+                self.forget(tenant, generation);
+                return Err(KeyError::Unknown);
+            }
+            let remaining = self.searches_until_forget.get();
+            self.searches_until_forget.set(remaining.saturating_sub(1));
+            if remaining == 1 {
+                sleep(Duration::from_millis(1)).await;
+                self.forget(tenant, generation);
+                return Err(KeyError::Unknown);
+            }
+            self.toy.search(tenant, generation).await
+        })
+    }
+
+    fn dkim_new(&self, _: u32, _: u32, _: u32, _: DkimAlg) -> Made<'_> {
+        Box::pin(async { Ok((vec![1; 32], vec![2; 16])) })
+    }
+
+    fn sign(&self, tenant: u32, generation: u32, _: u32, _: DkimAlg, _: [u8; 32]) -> Signed<'_> {
+        Box::pin(async move {
+            if matches!(self.forget_during, Some(ForgetDuring::Sign)) {
+                sleep(Duration::from_millis(1)).await;
+                self.forget(tenant, generation);
+                return Err(KeyError::Failed);
+            }
+            Ok(vec![3; 64])
         })
     }
 
@@ -2042,6 +2149,40 @@ impl Keys for ForgetDuringSearch {
     }
 }
 
+pub(crate) fn started_with_forgetful_keys(
+    driver: &Rc<SimDriver>,
+    keys: Rc<ForgetfulToy>,
+) -> Cluster {
+    let mut settings = settings_named(NAMING);
+    settings.spool.read = store::MAX_SECTOR_SIZE;
+    settings.spool.body = 2 * u64::from(settings.spool.read);
+    try_started_with(driver, 1, 0, None, false, &settings, move || keys.clone()).expect("start")
+}
+
+#[test]
+fn sealing_is_live_until_its_tenant_is_forgotten() {
+    let seed = 48;
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let keys = Rc::new(ForgetfulToy::default());
+    let cluster = started_with_forgetful_keys(&driver, keys.clone());
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(30), async {
+            ready(&nodes).await;
+            let node = &nodes[0];
+            let shard = owned_shard(node).await;
+            let mut draft = node.draft(1, None).expect("draft");
+            let sealing = node.sealing(&mut draft, shard).await.expect("sealing");
+            assert_eq!(node.live(&sealing), Ok(()));
+            keys.forget(sealing.tenant(), sealing.generation());
+            assert_eq!(node.live(&sealing), Err(Refusal::Tenant));
+        })
+        .await
+        .expect("sealing test in time");
+    });
+    cluster.stop();
+}
+
 #[test]
 fn an_opener_for_a_tenant_forgotten_while_searching_is_refused() {
     let driver = Rc::new(SimDriver::with_disk(47, Config::default(), created(47)));
@@ -2057,13 +2198,120 @@ fn an_opener_for_a_tenant_forgotten_while_searching_is_refused() {
                 .opener(1, 1, sealed.id, &sealed.clear, &sealed.wrap)
                 .await
                 .expect("opener");
-            let result = opener.searching(&ForgetDuringSearch::default()).await;
+            let keys = ForgetfulToy {
+                forget_during: Some(ForgetDuring::Search),
+                ..ForgetfulToy::default()
+            };
+            let result = opener.searching(&keys).await;
             assert!(matches!(result, Err(Unsealable::Gone)));
         })
         .await
         .expect("search test in time");
     });
     cluster.stop();
+}
+
+fn test_held_keys(
+    forget_during: Option<ForgetDuring>,
+    test: impl AsyncFnOnce(Rc<ForgetfulToy>, Outgoing) + 'static,
+) {
+    let driver = Rc::new(SimDriver::with_disk(47, Config::default(), created(47)));
+    let keys = Rc::new(ForgetfulToy {
+        forget_during,
+        ..ForgetfulToy::default()
+    });
+    let cluster = started_with_forgetful_keys(&driver, keys.clone());
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(30), async move {
+            ready(&nodes).await;
+            let node = &nodes[0];
+            let alg = DkimAlg::Ed25519Sha256;
+            let domain = "example.org";
+            let selector = "s1";
+            let key = node.dkim_new(1, alg, domain, selector).await.expect("dkim");
+            let envelope = Envelope {
+                sender: "sender@example.org".to_owned(),
+                signatures: vec![(key.id, alg)],
+                ..Envelope::default()
+            }
+            .encode()
+            .expect("envelope");
+            let headers = pending_headers(alg, domain, selector, b"From: sender@example.org\r\n");
+            let shard = owned_shard(node).await;
+            let (draft, message) = listed_with_head(
+                node,
+                shard,
+                &["one@example.net"],
+                u64::MAX / 2,
+                &envelope,
+                &headers,
+                true,
+            )
+            .await;
+            let id = message.id;
+            let outgoing = Rc::new(Cell::new(None));
+            let (ready, mut observed) = rt::channel();
+            OUTGOING.set(Some(OutgoingProbe {
+                outgoing: outgoing.clone(),
+                ready,
+            }));
+            node.accept(draft, message).await.expect("accept");
+            observed.recv().await.expect("outgoing");
+            let outgoing = outgoing.take().expect("outgoing");
+            assert_eq!(outgoing.stored.id, id);
+            test(keys, outgoing).await;
+        })
+        .await
+        .expect("held keys test in time");
+    });
+    cluster.stop();
+}
+
+#[test]
+fn a_prepared_chain_refuses_to_open_for_a_forgotten_tenant() {
+    test_held_keys(None, async |keys, outgoing| {
+        let Ok(mut prepared) = outgoing.prepare().await else {
+            panic!("prepare chained message");
+        };
+        assert!(!prepared.forgotten());
+        let generation = prepared.opener.generation();
+        let sched::Body::Chain(body) = &mut prepared.body else {
+            panic!("expected chained message");
+        };
+        assert_eq!(
+            body.next().await.expect("first chunk"),
+            Some(b"first\r\n".to_vec())
+        );
+        let mut next = pin!(body.next());
+        poll_fn(|cx| {
+            assert!(
+                next.as_mut().poll(cx).is_pending(),
+                "lookahead read must wait"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        keys.forget(1, generation);
+        assert!(matches!(next.await, Err(Unsealable::Gone)));
+    });
+}
+
+#[test]
+fn prepare_refuses_a_tenant_forgotten_while_signing() {
+    test_held_keys(Some(ForgetDuring::Sign), async |keys, outgoing| {
+        let day = outgoing.stored.clear.day;
+        let result = outgoing.prepare().await;
+        assert!(keys.forgotten(1, 1));
+        assert!(matches!(
+            result,
+            Err(Fault::Unopened {
+                fault: Unsealable::Gone,
+                generation: 1,
+                day: gone_day,
+            }) if gone_day == day
+        ));
+    });
 }
 
 #[test]

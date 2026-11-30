@@ -95,6 +95,7 @@ pub struct Script {
     pub mail: Rc<RefCell<&'static str>>,
     pub rcpt: Rc<dyn Fn(&str) -> String>,
     pub done: &'static str,
+    pub before_done: Rc<dyn Fn()>,
     pub stalls: Rc<Cell<u32>>,
 }
 
@@ -114,6 +115,7 @@ impl Script {
             mail: Rc::new(RefCell::new("250 2.1.0 ok")),
             rcpt: Rc::new(|_| "250 2.1.5 ok".to_owned()),
             done: "250 2.0.0 queued",
+            before_done: Rc::new(|| {}),
             stalls: Rc::default(),
         }
     }
@@ -324,6 +326,7 @@ async fn session(io: TcpStream, script: Script, seen: Rc<RefCell<Seen>>, accepto
                     sleep(Duration::from_secs(100_000)).await;
                     return;
                 }
+                (script.before_done)();
                 io.write(script.done).await;
             }
             "RSET" => io.write("250 2.0.0 ok").await,

@@ -1406,6 +1406,7 @@ impl<D: Dns, L: Local> Transport for Deliver<D, L> {
             size,
         };
         let outcomes = self.deliver(&destination, message).await;
+        let forgotten = prepared.forgotten();
         let time = wall_ms();
         claimed
             .iter()
@@ -1415,26 +1416,35 @@ impl<D: Dns, L: Local> Transport for Deliver<D, L> {
                     (o.answer, o.reply.as_slice())
                 });
                 let found = address_of(&prepared.recipients, c.recipient);
-                let bounced = bounced(found, outcome, prepared.opener.generation());
-                let address = found.map(|a| a.as_bytes().to_vec()).unwrap_or_default();
-                let event = EventKind::of(answer).and_then(|kind| {
-                    let body = EventBody {
-                        kind,
-                        time,
-                        address,
-                        reply: reply.to_vec(),
-                        attempts: c.attempts.saturating_add(1),
-                        class: c.class,
-                    };
-                    prepared.opener.event(c.recipient, c.stamp, &body).ok()
-                });
+                let bounced = if forgotten {
+                    None
+                } else {
+                    bounced(found, outcome, prepared.opener.generation())
+                };
+                let (event, reply) = if forgotten {
+                    (None, Vec::new())
+                } else {
+                    let event = EventKind::of(answer).and_then(|kind| {
+                        let body = EventBody {
+                            kind,
+                            time,
+                            address: found.map(|a| a.as_bytes().to_vec()).unwrap_or_default(),
+                            reply: reply.to_vec(),
+                            attempts: c.attempts.saturating_add(1),
+                            class: c.class,
+                        };
+                        prepared.opener.event(c.recipient, c.stamp, &body).ok()
+                    });
+                    let reply = prepared
+                        .opener
+                        .seal_reply(c.recipient, c.stamp, reply)
+                        .unwrap_or_default();
+                    (event, reply)
+                };
                 Answered {
                     recipient: c.recipient,
                     answer,
-                    reply: prepared
-                        .opener
-                        .seal_reply(c.recipient, c.stamp, reply)
-                        .unwrap_or_default(),
+                    reply,
                     event,
                     bounced,
                 }

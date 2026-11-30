@@ -10,18 +10,21 @@ use std::task::Poll;
 use std::time::Duration;
 
 use common::{Script, Seen, Zone, policy, policy_server, serve, serve_policy};
-use control::Leases;
+use control::{Created, KeyError, KeySource, Leases, Object, Pool, Ready, State, Tenant};
+use crypto::{BatchKey, DkimAlg, Secret, TenantKeys, Wrap, day_public, open_batch, seal_batch};
 use deliver::{
     Applied, Applies, Cidr, Deliver, Detail, EightBit, Local, Message, Outcome, OwnStats, Remote,
     ResultType, Settings, Site, Taken, Warmup, limits,
 };
 use dns::{Found, Name, Record, Type};
 use rt::sim::{Config, SimDriver};
-use rt::{Mesh, Runtime, now, sleep, spawn};
+use rt::{Mesh, Runtime, Sender, channel, now, sleep, spawn, timeout};
 use sched::{
-    Answer, Body, Destination, Done, Envelope, Kind, Recipient, Records as Saving, Reported,
-    Required, Restore, Saved, Transport,
+    Answer, Answered, Attempt, Batched, Body, Bounced, Destination, Done, Envelope, Keys, Kind,
+    Made, Node, Recipient, Records as Saving, Reported, Required, Restore, Saved, Signed,
+    Transport, Unsealable, Unwrapped, encode_slice,
 };
+use store::{DataFile, Options, SLOT_SIZE, Setup, boot};
 use tls::{Connector, simulated};
 
 const EGRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
@@ -281,6 +284,265 @@ fn reply(outcome: &Outcome) -> String {
 
 fn commands(seen: &Rc<RefCell<Seen>>) -> Vec<String> {
     seen.borrow().commands.clone()
+}
+
+#[derive(Default)]
+struct DeliveryKeys(Cell<Option<(u32, u32)>>);
+
+impl KeySource for DeliveryKeys {
+    fn get(&self, tenant: u32, generation: u32) -> Option<TenantKeys> {
+        (!self.forgotten(tenant, generation)).then(|| {
+            let root = crypto::Tenant::new(&Secret::new([7; 32]));
+            TenantKeys::derive(tenant, generation, &root, 1)
+        })
+    }
+
+    fn create(&self, _: u32, _: u32) -> Created<'_> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn ready(&self, tenant: u32, generation: u32) -> Ready<'_> {
+        Box::pin(async move { self.get(tenant, generation).ok_or(KeyError::Unknown) })
+    }
+}
+
+impl Keys for DeliveryKeys {
+    fn forget(&self, tenant: u32, generation: u32) {
+        self.0.set(Some((tenant, generation)));
+    }
+
+    fn forgotten(&self, tenant: u32, generation: u32) -> bool {
+        self.0.get() == Some((tenant, generation))
+    }
+
+    fn dkim_new(&self, _: u32, _: u32, _: u32, _: DkimAlg) -> Made<'_> {
+        Box::pin(async { Ok((vec![1; 32], vec![2; 16])) })
+    }
+
+    fn sign(&self, _: u32, _: u32, _: u32, _: DkimAlg, _: [u8; 32]) -> Signed<'_> {
+        Box::pin(async { Ok(vec![3; 64]) })
+    }
+
+    fn batch(&self, tenant: u32, generation: u32, shard: u16, id: u64) -> Batched<'_> {
+        Box::pin(async move {
+            let day = u32::try_from(rt::wall_ms() / 86_400_000).expect("day");
+            let public = day_public(&Secret::new([8; 32])).expect("day public key");
+            let secret = Secret::new([9; 32]);
+            let wrap = seal_batch(&public, tenant, generation, day, shard, id, &secret)
+                .expect("wrap batch");
+            Ok(Rc::new(keys::Batch {
+                id,
+                tenant,
+                generation,
+                day,
+                shard,
+                wrap: wrap.encode(),
+                key: Rc::new(BatchKey::new(&secret)),
+            }))
+        })
+    }
+
+    fn batch_key(&self, tenant: u32, _: u32, _: u16, id: u64, wrap: Wrap) -> Unwrapped<'_> {
+        Box::pin(async move {
+            let secret = open_batch(&Secret::new([8; 32]), tenant, id, &wrap)
+                .map_err(|_| Unsealable::Bad)?;
+            Ok(Rc::new(BatchKey::new(&secret)))
+        })
+    }
+}
+
+struct ObservedDelivery {
+    deliver: Deliver<Zone, Owns>,
+    answers: Sender<Vec<Answered>>,
+}
+
+impl Transport for ObservedDelivery {
+    async fn send(&self, attempt: Attempt) -> Vec<Answered> {
+        let answers = self.deliver.send(attempt).await;
+        self.answers.send(answers.clone()).expect("observer");
+        answers
+    }
+}
+
+async fn enqueue_delivery(node: &Node<ObservedDelivery>) {
+    node.write(Object::Pool(Pool {
+        id: 1,
+        addresses: vec![(EGRESS, 1)],
+    }))
+    .await
+    .expect("pool");
+    node.write(Object::Tenant(Tenant {
+        id: 1,
+        generation: 1,
+        state: State::Active,
+        default_pool: 1,
+        pools: vec![1],
+        limits: control::Limits::default(),
+    }))
+    .await
+    .expect("tenant");
+
+    let alg = DkimAlg::Ed25519Sha256;
+    let domain = "sender.example";
+    let selector = "s1";
+    let key = node.dkim_new(1, alg, domain, selector).await.expect("dkim");
+    let envelope = Envelope {
+        signatures: vec![(key.id, alg)],
+        ..envelope()
+    }
+    .encode()
+    .expect("envelope");
+    let from = b"From: sender@sender.example\r\n";
+    let signature = dkim::unsigned(
+        &dkim::Template {
+            alg,
+            domain,
+            selector,
+            time: 1,
+            expiry: 2,
+        },
+        &dkim::parse(from).expect("from"),
+        &[0; 32],
+    )
+    .expect("unsigned signature");
+    let headers = [b"Received: by test\r\n".as_slice(), &signature, from].concat();
+
+    let mut draft = node.draft(1, None).expect("draft");
+    let mut recipients = Vec::new();
+    for address in ["a@example.com", "gone@example.com"] {
+        node.recipient(&mut draft, address)
+            .await
+            .expect("recipient");
+        recipients.push(Recipient {
+            address: address.into(),
+            ..Recipient::default()
+        });
+    }
+    let mut sealing = node.sealing(&mut draft, 1).await.expect("sealing");
+    let clear = spool::HeadClear {
+        recipients: 2,
+        accepted: rt::wall_ms(),
+        body_size: 7,
+        ..spool::HeadClear::default()
+    };
+    let head = sealing
+        .head(clear, clear.accepted + 60_000, &envelope, &headers)
+        .expect("head");
+    let body = sealing.inline_body(b"hello\r\n").expect("body");
+    let plain = encode_slice(&recipients).expect("encode recipients");
+    let slice = sealing
+        .slice(0, draft.queues().to_vec(), &plain)
+        .expect("seal recipients");
+    let message = spool::Message {
+        id: sealing.id(),
+        tenant: 1,
+        head,
+        body,
+        slices: vec![slice],
+    };
+    node.accept(draft, message).await.expect("accept");
+}
+
+#[test]
+fn delivery_does_not_seal_after_tenant_is_forgotten() {
+    for forget in [false, true] {
+        let answers = run(async move {
+            timeout(Duration::from_secs(30), async move {
+                let keys = Rc::new(DeliveryKeys::default());
+                let mut script = Script::new(&["PIPELINING"]);
+                script.rcpt = Rc::new(|address| {
+                    if address == "gone@example.com" {
+                        "550 5.1.1 no such user".into()
+                    } else {
+                        "250 2.1.5 ok".into()
+                    }
+                });
+                if forget {
+                    let keys = Rc::clone(&keys);
+                    script.before_done = Rc::new(move || keys.forget(1, 1));
+                }
+                let seen = serve(MX1, script);
+                let options = Options {
+                    journal_size: 8 * SLOT_SIZE,
+                    region_size: 8 * SLOT_SIZE,
+                    region_count: 96,
+                    shards: 8,
+                };
+                let path = "/data/store";
+                DataFile::create(path, &options)
+                    .await
+                    .expect("create store");
+                let setup = Setup {
+                    cores: 1,
+                    credits: 4,
+                    reserve: 4,
+                    flush: 1,
+                };
+                let booted = boot(path, setup).await.expect("boot store");
+                let committer = spawn(booted.committer.run());
+                drop(booted.client);
+                let core = booted.starts.into_iter().next().expect("core");
+                let core = core.open().await.expect("open core");
+                let node_settings = sched::Settings {
+                    node: 3,
+                    spool: spool::Limits {
+                        recipients: 100,
+                        inline: 2048,
+                        body: 64 * 1024,
+                        read: 1024 * 1024,
+                    },
+                    naming: control::Naming {
+                        key: [7; 16],
+                        shards: options.shards,
+                        cache: 16,
+                    },
+                    sched: sched::Config::new(options.shards),
+                    budget: usize::try_from(options.region_size / 2).expect("budget"),
+                    watched: Vec::new(),
+                };
+                let (answers, mut observed) = channel();
+                let parts = sched::Parts {
+                    keys: keys.clone(),
+                    transport: ObservedDelivery {
+                        deliver: deliverer(zone(), settings()),
+                        answers,
+                    },
+                    clock: sched::Clock::at(rt::wall_ms(), now()),
+                };
+                let links = sched::Meshes::new(1).take(0).expect("links");
+                let (node, running) = Node::start(core, links, node_settings, parts)
+                    .await
+                    .expect("start node");
+                enqueue_delivery(&node).await;
+                let answers = observed.recv().await.expect("delivery answers");
+                assert_eq!(seen.borrow().bodies.len(), 1);
+                assert_eq!(keys.forgotten(1, 1), forget);
+                node.close();
+                drop(running.stop().await);
+                drop(node);
+                drop(committer.await);
+                answers
+            })
+            .await
+            .expect("delivery test in time")
+        });
+
+        assert_eq!(answers.len(), 2);
+        let accepted = answers.iter().find(|a| a.recipient == 0).expect("accepted");
+        assert_eq!(accepted.answer, Answer::Delivered);
+        assert_eq!(accepted.bounced, None);
+        let gone = answers.iter().find(|a| a.recipient == 1).expect("gone");
+        assert_eq!(gone.answer, Answer::Failed);
+        let expected = (!forget).then(|| Bounced {
+            generation: 1,
+            address: "gone@example.com".into(),
+        });
+        assert_eq!(gone.bounced, expected);
+        for answer in answers {
+            assert_eq!(answer.event.is_none(), forget);
+            assert_eq!(answer.reply.is_empty(), forget);
+        }
+    }
 }
 
 #[test]
