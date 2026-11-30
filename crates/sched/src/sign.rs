@@ -258,7 +258,8 @@ async fn prepare(
     .await
     .map_err(|fault| unopened(fault, generation))?
     .searching(keys)
-    .await;
+    .await
+    .map_err(|fault| unopened(fault, generation))?;
     let (envelope, section) = opener
         .head(&read.head)
         .map_err(|fault| unopened(fault, generation))?;
@@ -400,7 +401,8 @@ pub(crate) async fn expiry_events(
     .await
     .map_err(|_| lost)?
     .searching(keys)
-    .await;
+    .await
+    .map_err(|_| lost)?;
     let addresses = open_recipients(&opener, &read.slices, stored.clear.recipients, &wanted)
         .map_err(|_| lost)?;
     let mut events = Vec::with_capacity(open.len());
