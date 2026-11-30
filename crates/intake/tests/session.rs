@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use aws_lc_rs::digest::{Digest, SHA256};
 use aws_lc_rs::signature::{ED25519, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
-use control::{Domain, Object, Pool, Scopes, State, Tenant, Verification};
+use control::{Domain, Grant, Object, Pool, Scopes, State, Tenant, Verification};
 use crypto::{DkimAlg, Ids, Token};
 use dkim::BodyHash;
 use intake::{
-    Config as SessionConfig, Conn, End, Guard, LOADS, Limits, Listener, Reports, data_hold, listen,
-    message_limit,
+    Config as SessionConfig, Conn, End, Envelope, Failure, Guard, LOADS, Limits, Listener, Origin,
+    Reports, Submission, data_hold, listen, message_limit,
 };
 use keys::{
     Audit, BatchSettings, Client as KeyClient, Connect, Ring, RingSettings, Server as KeyServer,
@@ -26,7 +26,7 @@ use rt::sim::{Config, Disk, Machine, SimDriver, Stalls, check};
 use rt::{JoinHandle, Mesh, Runtime, TcpListener, TcpStream, sleep, spawn, timeout};
 use sched::{
     Answer, Answered, Attempt, Body, Claimed, Clock, EventBody, EventKind, EventRead, Fault,
-    Keyring, Keys, Meshes, Node, Parts, Running, Settings, Transport,
+    Keyring, Keys, Meshes, Node, Parts, Refusal, Running, Settings, Transport,
 };
 use spool::MessageId;
 use store::{Client, Committer, DataFile, Options, SLOT_SIZE, Setup, boot};
@@ -188,6 +188,7 @@ fn verified(header: &[u8], body: &[u8; 32], publics: &BTreeMap<String, Vec<u8>>)
 struct Cluster {
     seen: Rc<Seen>,
     keys: Rc<RefCell<Vec<SocketAddr>>>,
+    keyrings: Vec<Rc<dyn Keys>>,
     replacement_vault: Rc<RefCell<Option<KeyServer>>>,
     machine: Machine,
     nodes: Vec<Node<Idle>>,
@@ -205,6 +206,7 @@ impl Cluster {
         let Self {
             seen: _,
             keys: _,
+            keyrings,
             replacement_vault: _,
             machine,
             nodes,
@@ -221,6 +223,7 @@ impl Cluster {
                     drop(running.stop().await);
                 }
                 drop(nodes);
+                drop(keyrings);
                 drop(client);
                 drop(committer.await);
             })
@@ -332,13 +335,15 @@ fn started_with_key_settings(
                 .await
                 .ok()?
                 .ok()?;
+            let keys = keyring(key_settings);
             let parts = Parts {
-                keys: keyring(key_settings),
+                keys: Rc::clone(&keys),
                 transport,
                 clock: Clock::at(rt::wall_ms(), rt::now()),
             };
             let started = Node::start(core, links, settings(), parts);
-            timeout(Duration::from_secs(60), started).await.ok()?.ok()
+            let started = timeout(Duration::from_secs(60), started).await.ok()?.ok()?;
+            Some((started, keys))
         }));
     }
     let started = machine.block_on(0, async move {
@@ -348,14 +353,16 @@ fn started_with_key_settings(
         }
         started
     });
-    let (nodes, runnings) = started
+    let (started, keyrings): (Vec<_>, Vec<_>) = started
         .into_iter()
         .collect::<Option<Vec<_>>>()?
         .into_iter()
         .unzip();
+    let (nodes, runnings) = started.into_iter().unzip();
     Some(Cluster {
         seen,
         keys,
+        keyrings,
         replacement_vault,
         machine,
         nodes,
@@ -705,6 +712,112 @@ fn stored(nodes: &[Node<Idle>]) -> BTreeSet<MessageId> {
         .iter()
         .flat_map(|n| n.spool().messages_of(1))
         .collect()
+}
+
+#[test]
+fn streamed_submission_refuses_forgotten_keys() {
+    enum Forget {
+        Never,
+        BeforePush,
+        BeforeFinish,
+        DuringFinish,
+    }
+
+    check(0..1, |seed| {
+        for forget in [
+            Forget::BeforePush,
+            Forget::BeforeFinish,
+            Forget::DuringFinish,
+            Forget::Never,
+        ] {
+            let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+            let cluster = started(&driver, 1).expect("start");
+            let nodes = cluster.nodes.clone();
+            let keys = Rc::clone(&cluster.keyrings[0]);
+            cluster.run(async move {
+                timeout(Duration::from_secs(60), async {
+                    prepare(&nodes).await;
+                    let node = &nodes[0];
+                    let grant = Grant {
+                        access: 0,
+                        tenant: 1,
+                        generation: 1,
+                        pool: 1,
+                    };
+                    let mut draft = node.draft(grant.tenant, Some(grant.pool)).expect("draft");
+                    let recipients = ["a@example.com".to_owned()];
+                    node.recipient(&mut draft, &recipients[0])
+                        .await
+                        .expect("recipient");
+                    let shard = node.spool().shards()[0];
+                    let mut submission = Submission::open(node, &mut draft, shard)
+                        .await
+                        .expect("open");
+                    let chunk = node.spool().stream_chunk();
+                    let size = node.spool().limits().inline + chunk;
+                    let body = message("ann@example.org", "", size, seed);
+                    submission
+                        .push(node, grant, &body)
+                        .await
+                        .expect("first push");
+
+                    let refused = Failure::Refused(Refusal::Tenant);
+                    if matches!(forget, Forget::BeforePush) {
+                        keys.forget(grant.tenant, grant.generation);
+                    }
+                    let line = b"more body\r\n";
+                    let more = line.repeat(chunk.div_ceil(line.len()));
+                    let pushed = submission.push(node, grant, &more).await;
+                    if matches!(forget, Forget::BeforePush) {
+                        assert_eq!(pushed, Err(refused));
+                        assert!(stored(&nodes).is_empty());
+                        return;
+                    }
+                    pushed.expect("next push");
+
+                    let origin = Origin {
+                        node: "mx.example.org",
+                        with: "ESMTPSA",
+                        lifetime: 1_000_000,
+                    };
+                    let envelope = Envelope {
+                        sender: "ann@example.org".to_owned(),
+                        smtp: true,
+                        ..Envelope::default()
+                    };
+                    if matches!(forget, Forget::BeforeFinish) {
+                        keys.forget(grant.tenant, grant.generation);
+                    }
+                    let mut finish =
+                        pin!(submission.finish(node, grant, &origin, draft, envelope, &recipients));
+                    if matches!(forget, Forget::DuringFinish) {
+                        poll_fn(|cx| {
+                            assert!(
+                                finish.as_mut().poll(cx).is_pending(),
+                                "final spool write must yield"
+                            );
+                            keys.forget(grant.tenant, grant.generation);
+                            Poll::Ready(())
+                        })
+                        .await;
+                    }
+                    let finished = finish.await;
+                    if matches!(forget, Forget::Never) {
+                        let id = finished.expect("accept");
+                        let ids = Ids::new(&node.ids().expect("ids")).expect("ids");
+                        let id = MessageId::from_bytes(ids.decode(id.as_bytes()).expect("id"));
+                        assert_eq!(stored(&nodes), BTreeSet::from([id]));
+                    } else {
+                        assert_eq!(finished, Err(refused));
+                        assert!(stored(&nodes).is_empty());
+                    }
+                })
+                .await
+                .expect("submission timed out");
+            });
+            cluster.stop();
+        }
+    });
 }
 
 #[test]

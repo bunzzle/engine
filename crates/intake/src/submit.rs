@@ -111,6 +111,7 @@ impl Submission {
         let plain = spool.stream_chunk() - TAG;
         if let Some((sealer, writer)) = self.stream.as_mut() {
             while self.pending.len() > plain {
+                node.live(&self.sealing).map_err(Failure::Refused)?;
                 let mut chunk: Vec<u8> = self.pending.drain(..plain).collect();
                 sealer.seal(&mut chunk).map_err(|_| Failure::Temporary)?;
                 writer.push(&chunk).await.map_err(|e| spool_error(&e))?;
@@ -132,6 +133,7 @@ impl Submission {
             Some(ready) => ready,
             None => ready(node, grant, self.header.section())?,
         };
+        node.live(&self.sealing).map_err(Failure::Refused)?;
         let body = match self.stream.take() {
             None => self
                 .sealing
@@ -141,6 +143,7 @@ impl Submission {
                 let mut last = std::mem::take(&mut self.pending);
                 sealer.seal_last(&mut last);
                 writer.push(&last).await.map_err(|e| spool_error(&e))?;
+                node.live(&self.sealing).map_err(Failure::Refused)?;
                 Body::Chain(writer.finish().map_err(|e| spool_error(&e))?)
             }
         };
