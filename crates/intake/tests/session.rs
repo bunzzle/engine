@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
@@ -714,18 +714,34 @@ fn stored(nodes: &[Node<Idle>]) -> BTreeSet<MessageId> {
         .collect()
 }
 
+async fn forget_during_spool_write(
+    mut write: Pin<&mut impl Future>,
+    keys: &dyn Keys,
+    grant: Grant,
+) {
+    poll_fn(|cx| {
+        assert!(
+            write.as_mut().poll(cx).is_pending(),
+            "spool write must yield"
+        );
+        keys.forget(grant.tenant, grant.generation);
+        Poll::Ready(())
+    })
+    .await;
+}
+
 #[test]
 fn streamed_submission_refuses_forgotten_keys() {
     enum Forget {
         Never,
-        BeforePush,
+        DuringPush,
         BeforeFinish,
         DuringFinish,
     }
 
     check(0..1, |seed| {
         for forget in [
-            Forget::BeforePush,
+            Forget::DuringPush,
             Forget::BeforeFinish,
             Forget::DuringFinish,
             Forget::Never,
@@ -762,18 +778,19 @@ fn streamed_submission_refuses_forgotten_keys() {
                         .expect("first push");
 
                     let refused = Failure::Refused(Refusal::Tenant);
-                    if matches!(forget, Forget::BeforePush) {
-                        keys.forget(grant.tenant, grant.generation);
-                    }
                     let line = b"more body\r\n";
-                    let more = line.repeat(chunk.div_ceil(line.len()));
-                    let pushed = submission.push(node, grant, &more).await;
-                    if matches!(forget, Forget::BeforePush) {
-                        assert_eq!(pushed, Err(refused));
+                    let more = line.repeat((2 * chunk).div_ceil(line.len()));
+                    if matches!(forget, Forget::DuringPush) {
+                        let mut push = pin!(submission.push(node, grant, &more));
+                        forget_during_spool_write(push.as_mut(), keys.as_ref(), grant).await;
+                        assert_eq!(push.await, Err(refused));
                         assert!(stored(&nodes).is_empty());
                         return;
                     }
-                    pushed.expect("next push");
+                    submission
+                        .push(node, grant, &more)
+                        .await
+                        .expect("next push");
 
                     let origin = Origin {
                         node: "mx.example.org",
@@ -791,15 +808,7 @@ fn streamed_submission_refuses_forgotten_keys() {
                     let mut finish =
                         pin!(submission.finish(node, grant, &origin, draft, envelope, &recipients));
                     if matches!(forget, Forget::DuringFinish) {
-                        poll_fn(|cx| {
-                            assert!(
-                                finish.as_mut().poll(cx).is_pending(),
-                                "final spool write must yield"
-                            );
-                            keys.forget(grant.tenant, grant.generation);
-                            Poll::Ready(())
-                        })
-                        .await;
+                        forget_during_spool_write(finish.as_mut(), keys.as_ref(), grant).await;
                     }
                     let finished = finish.await;
                     if matches!(forget, Forget::Never) {
