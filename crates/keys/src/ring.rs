@@ -384,19 +384,27 @@ impl Ring {
         }
         let mut tenants = self.inner.tenants.borrow_mut();
         let mut working = tenants.get(&(tenant, generation))?;
-        let floor = cached_search_floor(
-            working.oldest,
-            working.retention,
-            rt::wall_ms(),
-            self.inner.settings.force_after,
-        );
-        if working.search.days().start < floor && !working.search.days().is_empty() {
-            working.search = working.search.kept_from(floor);
+        if self.trim_search_keys(&mut working, rt::wall_ms()) {
             tenants.put((tenant, generation), working.clone());
             drop(tenants);
             self.count(|s| s.search_evicted += 1);
         }
         Some(working)
+    }
+
+    fn trim_search_keys(&self, working: &mut Working, wall_ms: u64) -> bool {
+        let floor = cached_search_floor(
+            working.oldest,
+            working.retention,
+            wall_ms,
+            self.inner.settings.force_after,
+        );
+        let days = working.search.days();
+        if days.start >= floor || days.is_empty() {
+            return false;
+        }
+        working.search = working.search.kept_from(floor);
+        true
     }
 
     pub async fn open(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
@@ -893,7 +901,8 @@ impl Ring {
                     return Err(self.fault(None, None));
                 }
                 self.saw_day(day, asked);
-                Ok(Working {
+                let wall_ms = rt::wall_ms();
+                let mut working = Working {
                     keys: TenantKeys::new(tenant, generation, &data, version, hash, ret),
                     day,
                     oldest,
@@ -901,8 +910,10 @@ impl Ring {
                     today,
                     tomorrow,
                     search: SearchKeys::new(day.saturating_add(1), search),
-                    seen: wall_day(),
-                })
+                    seen: day_at(wall_ms),
+                };
+                self.trim_search_keys(&mut working, wall_ms);
+                Ok(working)
             }
             Ok(Answer::Refused(refused)) => Err(self.fault(None, Some(refused))),
             Ok(_) => Err(self.fault(None, None)),

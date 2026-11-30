@@ -107,6 +107,7 @@ enum Fake {
     Answers(u32, u8),
     DelaysRetention,
     CrossesMidnight(Rc<SimDriver>),
+    CrossesForceTime(Rc<SimDriver>),
 }
 
 async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u32>> {
@@ -145,19 +146,20 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                             Ok(Request::Open { .. } | Request::Create { .. })
                                 if !matches!(mode, Fake::Silent) =>
                             {
-                                let (day, oldest, count) = match &mode {
-                                    Fake::Answers(oldest, count) => (DAY, *oldest, *count),
+                                let (day, oldest, count, retention) = match &mode {
+                                    Fake::Answers(oldest, count) => (DAY, *oldest, *count, 30),
                                     Fake::CrossesMidnight(driver) => {
                                         assert_eq!(wall_day(), DAY);
                                         driver.jump_wall_clock(10_000);
-                                        (DAY + 1, DAY + 1, 2)
+                                        (DAY + 1, DAY + 1, 2, 30)
                                     }
-                                    _ => (DAY, DAY, 2),
+                                    Fake::CrossesForceTime(_) => (DAY, DAY - 2, 4, 1),
+                                    _ => (DAY, DAY, 2, 30),
                                 };
                                 Answer::Keys {
                                     day,
                                     oldest,
-                                    retention: 30,
+                                    retention,
                                     version: 1,
                                     data: Secret::new([5; 32]),
                                     hash: Secret::new([6; 16]),
@@ -182,6 +184,11 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                         };
                         let mut out = Plain::with_capacity(answer.size());
                         answer.encode(id, &mut out);
+                        if let (Fake::CrossesForceTime(driver), Answer::Keys { .. }) =
+                            (&mode, &answer)
+                        {
+                            driver.jump_wall_clock(10_000);
+                        }
                         let (written, _) = stream.write_all(Buf::from_slice(&out)).await;
                         written.expect("write");
                         if matches!(answer, Answer::Keys { .. } | Answer::Key(_))
@@ -1070,6 +1077,60 @@ fn cached_search_keys_are_kept_until_force_time_then_evicted() {
         })
         .await
         .expect("force shred test timed out");
+    });
+}
+
+#[test]
+fn cold_open_trims_search_keys_when_the_reply_crosses_force_time() {
+    check_reply_crossing_force_time(false);
+}
+
+#[test]
+fn fresh_trims_search_keys_when_the_reply_crosses_force_time() {
+    check_reply_crossing_force_time(true);
+}
+
+fn check_reply_crossing_force_time(fresh: bool) {
+    let force_after = Duration::from_hours(2);
+    let force_ms =
+        u64::try_from(force_after.as_millis()).expect("force delay fits in milliseconds");
+    let force_at = u64::from(DAY) * DAY_MS as u64 + force_ms;
+    let mut config = quiet();
+    config.wall_start_ms = force_at - 5_000;
+    let driver = Rc::new(SimDriver::new(13, config));
+    let jumps = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_secs(2), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::CrossesForceTime(jumps),
+            )
+            .await;
+            let ring = Ring::new(
+                hosts(&[2]).0,
+                RingSettings {
+                    force_after,
+                    ..settings()
+                },
+            );
+            assert!(rt::wall_ms() < force_at);
+            let working = if fresh {
+                ring.fresh(4, 1).await.expect("fresh")
+            } else {
+                ring.open(4, 1).await.expect("cold open")
+            };
+            assert!(rt::wall_ms() >= force_at);
+            assert_eq!(wall_day(), DAY);
+            assert_eq!(working.search.days(), DAY - 1..DAY + 2);
+            assert!(working.search_key(DAY - 2, DAY).is_none());
+            assert_eq!(
+                working.search_key(DAY - 1, DAY).expect("kept").expose(),
+                &[1; 16]
+            );
+        })
+        .await
+        .expect("vault reply timed out");
     });
 }
 
