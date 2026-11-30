@@ -595,6 +595,31 @@ async fn closing_ring() -> Ring {
 }
 
 #[test]
+fn an_open_answer_queued_before_tenant_forget_is_refused() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let ring = closing_ring().await;
+            let mut pending = pin!(ring.open(4, 1));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            ring.open(4, 1).await.expect("other waiter received keys");
+            assert_eq!(ring.stats().opens, 1);
+            ring.forget(4, 1);
+
+            let gone = ring.stats().gone;
+            assert_eq!(pending.await.err(), Some(Fault::Gone));
+            assert_eq!(ring.stats().gone, gone + 1);
+        })
+        .await
+        .expect("queued open test timed out");
+    });
+}
+
+#[test]
 fn a_hook_secret_answer_queued_before_ring_failure_is_refused() {
     let driver = Rc::new(SimDriver::new(4, quiet()));
     run(&driver, async {
@@ -614,6 +639,46 @@ fn a_hook_secret_answer_queued_before_ring_failure_is_refused() {
             assert_eq!(ring.hello().await, Err(Error::Changed));
 
             assert_eq!(pending.await.err(), Some(Fault::Failed));
+        })
+        .await
+        .expect("queued hook secret test timed out");
+    });
+}
+
+#[test]
+fn a_hook_secret_answer_queued_before_tenant_forget_is_refused() {
+    check_hook_secret_forgotten_after_answer(false);
+}
+
+#[test]
+fn a_hook_secret_answer_queued_before_hook_forget_is_refused() {
+    check_hook_secret_forgotten_after_answer(true);
+}
+
+fn check_hook_secret_forgotten_after_answer(hook_only: bool) {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async move {
+        rt::timeout(Duration::from_secs(5), async {
+            let ring = closing_ring().await;
+            let mut pending = pin!(ring.hook_secret(4, 1, 1, 1));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            ring.hook_secret(4, 1, 1, 1)
+                .await
+                .expect("other waiter received secret");
+            assert_eq!(ring.stats().hook_secrets, 1);
+            if hook_only {
+                ring.forget_hook(4, 1);
+            } else {
+                ring.forget(4, 1);
+            }
+
+            let gone = ring.stats().gone;
+            assert_eq!(pending.await.err(), Some(Fault::Gone));
+            assert_eq!(ring.stats().gone, gone + 1);
         })
         .await
         .expect("queued hook secret test timed out");
@@ -654,6 +719,40 @@ fn an_unwrap_answer_queued_before_ring_failure_is_refused() {
 }
 
 #[test]
+fn an_unwrap_answer_queued_before_tenant_forget_is_refused() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let ring = closing_ring().await;
+            let wrap = Wrap {
+                day: DAY,
+                shard: 2,
+                generation: 1,
+                enc: [0; 32],
+                sealed: [0; 32 + crypto::TAG],
+            };
+            let mut pending = pin!(ring.unwrap(4, 1, 2, 77, &wrap));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            ring.unwrap(4, 1, 2, 77, &wrap)
+                .await
+                .expect("other waiter received key");
+            assert_eq!(ring.stats().unwraps, 1);
+            ring.forget(4, 1);
+
+            let gone = ring.stats().gone;
+            assert_eq!(pending.await.err(), Some(Fault::Gone));
+            assert_eq!(ring.stats().gone, gone + 1);
+        })
+        .await
+        .expect("queued unwrap test timed out");
+    });
+}
+
+#[test]
 fn a_fresh_answer_queued_before_ring_failure_is_refused() {
     let driver = Rc::new(SimDriver::new(4, quiet()));
     run(&driver, async {
@@ -684,6 +783,31 @@ fn a_fresh_answer_queued_before_ring_failure_is_refused() {
             assert_eq!(ring.stats().refused, refused + 1);
             assert_eq!(late.await.err(), Some(Fault::Failed));
             assert_eq!(ring.stats().refused, refused + 2);
+        })
+        .await
+        .expect("queued fresh test timed out");
+    });
+}
+
+#[test]
+fn a_fresh_answer_queued_before_tenant_forget_is_refused() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let ring = closing_ring().await;
+            let mut pending = pin!(ring.fresh(4, 1));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            sleep(Duration::from_millis(200)).await;
+            ring.get(4, 1).expect("fresh worker cached its answer");
+            ring.forget(4, 1);
+
+            let gone = ring.stats().gone;
+            assert_eq!(pending.await.err(), Some(Fault::Gone));
+            assert_eq!(ring.stats().gone, gone + 1);
         })
         .await
         .expect("queued fresh test timed out");
@@ -1220,6 +1344,31 @@ fn dkim_keys_are_made_loaded_and_sign_through_the_ring() {
         assert_eq!(ring.dkim_new(9, 1, 1, ed).await, Err(Fault::Unknown));
         let stats = ring.stats();
         assert_eq!((stats.dkim_new, stats.loads, stats.signs), (3, 3, 2));
+    });
+}
+
+#[test]
+fn a_dkim_new_answer_queued_before_tenant_forget_is_refused() {
+    let driver = Rc::new(SimDriver::new(5, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let _server = serve("/a", 1).await;
+            create(1, 4).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            ring.hello().await.expect("hello");
+            let mut pending = pin!(ring.dkim_new(4, 1, 1, DkimAlg::Ed25519Sha256));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            sleep(Duration::from_millis(200)).await;
+            ring.forget(4, 1);
+
+            assert_eq!(pending.await.err(), Some(Fault::Gone));
+        })
+        .await
+        .expect("queued dkim new test timed out");
     });
 }
 

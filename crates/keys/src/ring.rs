@@ -442,7 +442,9 @@ impl Ring {
                 }
             });
         }
-        self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))
+        let working = self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))?;
+        self.live(tenant, generation)?;
+        Ok(working)
     }
 
     pub async fn call(&self, request: &Request) -> Result<Answer, Error> {
@@ -524,7 +526,9 @@ impl Ring {
             result
         })
         .await;
-        self.received(result)
+        let working = self.received(result)?;
+        self.live(tenant, generation)?;
+        Ok(working)
     }
 
     pub fn settled(&self, day: u32) {
@@ -643,7 +647,9 @@ impl Ring {
                 }
             });
         }
-        self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))
+        let secret = self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))?;
+        self.live(tenant, generation)?;
+        Ok(secret)
     }
 
     pub async fn create(&self, tenant: u32, generation: u32, retention: u16) -> Result<(), Fault> {
@@ -693,7 +699,10 @@ impl Ring {
             alg,
         };
         match self.checked(&request).await? {
-            Answer::Dkim { public, blob } => Ok((public, blob)),
+            Answer::Dkim { public, blob } => {
+                self.live(tenant, generation)?;
+                Ok((public, blob))
+            }
             _ => Err(self.fault(None, None)),
         }
     }
@@ -825,7 +834,9 @@ impl Ring {
                 }
             });
         }
-        self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))
+        let secret = self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))?;
+        self.hook_live(tenant, generation, hook)?;
+        Ok(secret)
     }
 
     pub async fn delete(&self, tenant: u32, generation: u32) -> Result<(), Fault> {
