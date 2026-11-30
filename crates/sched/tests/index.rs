@@ -2058,15 +2058,22 @@ fn events_carry_search_entries_under_their_day_key() {
 }
 
 #[derive(Default)]
-struct ForgetfulToy {
+pub(crate) struct ForgetfulToy {
     toy: Toy,
     forgotten: Cell<Option<(u32, u32)>>,
     forget_during: Option<ForgetDuring>,
+    searches_until_forget: Cell<u32>,
 }
 
 enum ForgetDuring {
     Search,
     Sign,
+}
+
+impl ForgetfulToy {
+    pub(crate) fn forget_on_search(&self, nth: u32) {
+        self.searches_until_forget.set(nth);
+    }
 }
 
 impl KeySource for ForgetfulToy {
@@ -2098,7 +2105,14 @@ impl Keys for ForgetfulToy {
                 self.forget(tenant, generation);
                 return Err(KeyError::Unknown);
             }
-            self.toy.search(tenant, generation).await
+            let remaining = self.searches_until_forget.get();
+            self.searches_until_forget.set(remaining.saturating_sub(1));
+            let result = self.toy.search(tenant, generation).await;
+            if remaining == 1 {
+                sleep(Duration::from_millis(1)).await;
+                self.forget(tenant, generation);
+            }
+            result
         })
     }
 
@@ -2131,6 +2145,46 @@ impl Keys for ForgetfulToy {
     ) -> Unwrapped<'_> {
         self.toy.batch_key(tenant, generation, shard, id, wrap)
     }
+}
+
+pub(crate) fn started_with_forgetful_keys(
+    driver: &Rc<SimDriver>,
+    keys: Rc<ForgetfulToy>,
+) -> Cluster {
+    try_started_with(
+        driver,
+        1,
+        0,
+        None,
+        false,
+        &settings_named(NAMING),
+        move || keys.clone(),
+    )
+    .expect("start")
+}
+
+#[test]
+fn sealing_is_live_until_its_tenant_is_forgotten() {
+    let seed = 48;
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let keys = Rc::new(ForgetfulToy::default());
+    let cluster = started_with_forgetful_keys(&driver, keys.clone());
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(30), async {
+            ready(&nodes).await;
+            let node = &nodes[0];
+            let shard = owned_shard(node).await;
+            let mut draft = node.draft(1, None).expect("draft");
+            let sealing = node.sealing(&mut draft, shard).await.expect("sealing");
+            assert_eq!(node.live(&sealing), Ok(()));
+            keys.forget(sealing.tenant(), sealing.generation());
+            assert_eq!(node.live(&sealing), Err(Refusal::Tenant));
+        })
+        .await
+        .expect("sealing test in time");
+    });
+    cluster.stop();
 }
 
 #[test]
@@ -2170,17 +2224,7 @@ fn test_held_keys(
         forget_during,
         ..ForgetfulToy::default()
     });
-    let node_keys = keys.clone();
-    let cluster = try_started_with(
-        &driver,
-        1,
-        0,
-        None,
-        false,
-        &settings_named(NAMING),
-        move || node_keys.clone(),
-    )
-    .expect("start");
+    let cluster = started_with_forgetful_keys(&driver, keys.clone());
     let nodes = cluster.nodes.clone();
     cluster.run(async move {
         timeout(Duration::from_secs(30), async move {

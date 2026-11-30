@@ -3,11 +3,15 @@ use std::time::Duration;
 
 use rt::sim::{Config, SimDriver};
 use rt::{sleep, spawn, timeout};
-use sched::{EventKind, Inbound, Node, Reason, ReportBlock, ReportKind, ReportOutcome};
+use sched::{
+    EventKind, Inbound, KIND_EVENT, KIND_SEARCH, Keys, Node, Reason, Refusal, ReportBlock,
+    ReportKind, ReportOutcome,
+};
 use spool::MessageId;
 
 use super::index::{
-    Cluster, Idle, accept_listed, answering, created, every_event, owned_shard, ready, started,
+    Cluster, ForgetfulToy, Idle, accept_listed, answering, created, every_event, owned_shard,
+    ready, started, started_with_forgetful_keys,
 };
 
 fn setup(seed: u64) -> (Rc<SimDriver>, Cluster) {
@@ -85,6 +89,54 @@ fn single_match_writes_an_event_and_suppression() {
             .expect("get")
             .expect("suppression");
         assert_eq!(suppression.reason, Reason::Bounce);
+    });
+    cluster.stop();
+}
+
+async fn record_count(node: &Node<Idle>, kind: u8) -> usize {
+    let changes = node.spool().changes();
+    let mut count = 0;
+    for (owner, partition) in changes.partitions(kind).await.expect("partitions") {
+        count += changes
+            .scan(owner, (kind, partition), [0; 20]..[0xff; 20], usize::MAX)
+            .await
+            .expect("scan")
+            .len();
+    }
+    count
+}
+
+#[test]
+fn a_bounce_writes_no_records_when_the_tenant_is_forgotten_during_search() {
+    let seed = 101;
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let keys = Rc::new(ForgetfulToy::default());
+    let cluster = started_with_forgetful_keys(&driver, keys.clone());
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(120), async {
+            ready(&nodes).await;
+            answering(&nodes);
+            let node = &nodes[0];
+            let address = "user@example.org";
+            let id = source(node, &[address]).await;
+            let events = record_count(node, KIND_EVENT).await;
+            let searches = record_count(node, KIND_SEARCH).await;
+            assert!(events > 0 && searches > 0);
+
+            let report = inbound(
+                id,
+                ReportKind::Bounce,
+                vec![block(address, (5, 1, 1), "550 mailbox gone")],
+            );
+            keys.forget_on_search(2);
+            assert_eq!(node.report(report).await, Err(Refusal::Tenant));
+            assert!(keys.forgotten(1, 1));
+            assert_eq!(record_count(node, KIND_EVENT).await, events);
+            assert_eq!(record_count(node, KIND_SEARCH).await, searches);
+        })
+        .await
+        .expect("forgotten tenant report test in time");
     });
     cluster.stop();
 }

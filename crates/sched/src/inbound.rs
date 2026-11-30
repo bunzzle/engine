@@ -388,11 +388,18 @@ impl Reports {
         matched: Matched,
     ) -> Result<(), Refusal> {
         self.holds(inbound.tenant, inbound.generation)?;
+        let keys = &self.inner.parts.keys;
+        let check_forgotten = || {
+            if keys.forgotten(inbound.tenant, inbound.generation) {
+                return Err(Refusal::Tenant);
+            }
+            Ok(())
+        };
         let ours = std::str::from_utf8(&matched.address)
             .ok()
             .and_then(normalize);
         let theirs = block.address.as_deref().and_then(normalize);
-        if inbound.recipient != crypto::ANY && ours.is_some() && ours == theirs {
+        let suppression = if inbound.recipient != crypto::ANY && ours.is_some() && ours == theirs {
             let address = ours.as_deref().expect("checked");
             match inbound.kind {
                 ReportKind::Bounce if suppresses(block.status) => {
@@ -400,18 +407,22 @@ impl Reports {
                         .parts
                         .suppressions
                         .bounce(inbound.tenant, inbound.generation, address)
-                        .await?;
+                        .await
                 }
                 ReportKind::Complaint => {
                     self.inner
                         .parts
                         .suppressions
                         .complain(inbound.tenant, inbound.generation, address)
-                        .await?;
+                        .await
                 }
-                ReportKind::Bounce => {}
+                ReportKind::Bounce => Ok(()),
             }
-        }
+        } else {
+            Ok(())
+        };
+        check_forgotten()?;
+        suppression?;
         let now = self.inner.parts.clock.now();
         let body = Body {
             kind: inbound.kind.event(),
@@ -433,13 +444,9 @@ impl Reports {
             .map_err(|_| Refusal::Failed)?;
         let decoded = Event::decode(&event.record.entry.value).ok_or(Refusal::Failed)?;
         let partition = decoded.partition();
-        let days = self
-            .inner
-            .parts
-            .keys
-            .search(inbound.tenant, inbound.generation)
-            .await
-            .map_err(|_| Refusal::Keys)?;
+        let days = keys.search(inbound.tenant, inbound.generation).await;
+        check_forgotten()?;
+        let days = days.map_err(|_| Refusal::Keys)?;
         let key = days.get(partition).ok_or(Refusal::Failed)?;
         event.search = search::records(inbound.tenant, &decoded, &body.address, key).to_vec();
         let mut records = Vec::with_capacity(1 + event.search.len());

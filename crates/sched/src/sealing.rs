@@ -420,11 +420,11 @@ impl<T: Transport + 'static> Node<T> {
     pub async fn sealing(&self, draft: &mut Draft, shard: u16) -> Result<Sealing, Refusal> {
         let (tenant, generation) = (draft.tenant(), draft.generation());
         let id = self.spool().id(shard).await.map_err(|_| Refusal::Failed)?;
-        let batch = self
-            .keys()
-            .batch(tenant, generation, shard, id.key)
-            .await
-            .map_err(|_| Refusal::Keys)?;
+        let batch = self.keys().batch(tenant, generation, shard, id.key).await;
+        if self.keys().forgotten(tenant, generation) {
+            return Err(Refusal::Tenant);
+        }
+        let batch = batch.map_err(|_| Refusal::Keys)?;
         draft.hold(self.inner.holds.hold(batch.day));
         Ok(Sealing {
             tenant,
@@ -433,6 +433,13 @@ impl<T: Transport + 'static> Node<T> {
             batch,
             sealed: BTreeSet::new(),
         })
+    }
+
+    pub fn live(&self, sealing: &Sealing) -> Result<(), Refusal> {
+        if self.keys().forgotten(sealing.tenant, sealing.generation) {
+            return Err(Refusal::Tenant);
+        }
+        Ok(())
     }
 
     pub async fn opener(
