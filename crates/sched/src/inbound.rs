@@ -261,9 +261,9 @@ impl Reports {
                 else {
                     continue;
                 };
-                let found = self.find(inbound, &query, &days).await?;
+                let found = self.find(inbound, &query, &days).await;
                 self.check_forgotten(inbound)?;
-                match found {
+                match found? {
                     Some(Found::Matched(matched)) => {
                         self.write(inbound, block, matched).await?;
                         written += 1;
@@ -278,9 +278,9 @@ impl Reports {
             }
             let query = Query::new(Field::Message, &inbound.message.bytes(), &[], from, to)
                 .ok_or(Refusal::Failed)?;
-            let found = self.find(inbound, &query, &days).await?;
+            let found = self.find(inbound, &query, &days).await;
             self.check_forgotten(inbound)?;
-            match found {
+            match found? {
                 Some(Found::Matched(matched)) => {
                     let Some(block) = selected(inbound, &matched) else {
                         return Ok(Outcome::Unmatched);
