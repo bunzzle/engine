@@ -161,7 +161,11 @@ impl Table {
     }
 
     pub fn hook_owner(&self, id: u32) -> Option<u32> {
-        self.hooks.get(&id).map(|h| h.tenant)
+        self.hook_by_id(id).map(|h| h.tenant)
+    }
+
+    pub fn hook_by_id(&self, id: u32) -> Option<&Hook> {
+        self.hooks.get(&id)
     }
 
     pub fn hooks(&self, tenant: u32) -> impl Iterator<Item = &Hook> {

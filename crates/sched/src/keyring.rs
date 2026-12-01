@@ -235,8 +235,8 @@ impl Keys for Keyring {
         self.ring.forgotten(tenant, generation)
     }
 
-    fn forget_hook(&self, tenant: u32, hook: u32) {
-        self.ring.forget_hook(tenant, hook);
+    fn forget_hook(&self, tenant: u32, generation: u32, hook: u32) {
+        self.ring.forget_hook(tenant, generation, hook);
     }
 
     fn hook_secret(&self, tenant: u32, generation: u32, hook: u32, version: u8) -> HookSecret<'_> {

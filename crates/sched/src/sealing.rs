@@ -61,7 +61,7 @@ pub trait Keys: KeySource {
         false
     }
 
-    fn forget_hook(&self, _tenant: u32, _hook: u32) {}
+    fn forget_hook(&self, _tenant: u32, _generation: u32, _hook: u32) {}
 
     fn hook_secret(
         &self,
