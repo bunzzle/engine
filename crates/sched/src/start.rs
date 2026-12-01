@@ -651,7 +651,7 @@ async fn index_services<T>(
     let (ends, events, reports) = ends;
     let (settings, shards) = configured;
     let inputs = Inputs {
-        keys: Rc::clone(&parts.keys) as Rc<dyn KeySource>,
+        keys: Rc::clone(&parts.keys),
         changes: changes.clone(),
         table: Rc::clone(table),
         clock: parts.clock,
@@ -661,7 +661,7 @@ async fn index_services<T>(
     let (reader, reader_done) =
         Reader::start(events, inputs.changes.clone(), Rc::clone(&inputs.table));
     let request_inputs = RequestInputs {
-        keys: Rc::clone(&inputs.keys),
+        keys: Rc::clone(&inputs.keys) as Rc<dyn KeySource>,
         changes: inputs.changes.clone(),
         table: Rc::clone(&inputs.table),
         clock: inputs.clock,
