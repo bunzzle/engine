@@ -679,7 +679,7 @@ fn forgetting_an_older_tenant_generation_keeps_a_removed_hook_gone() {
             ring.forget(4, 1);
 
             assert_eq!(pending.await.err(), Some(Fault::Gone));
-            assert_eq!(ring.hook_secret(4, 2, 1, 1).await.err(), Some(Fault::Gone));
+            assert_eq!(ring.stats().gone_hooks, 0);
             assert_eq!(ring.stats().held_hooks, 0);
             assert_eq!(ring.stats().hook_secrets, 1);
         })
@@ -696,14 +696,29 @@ fn forgetting_the_removed_hooks_generation_clears_it() {
             let _server = serve("/a", 1).await;
             let ring = Ring::new(hosts(&[1]).0, settings());
             ring.create(4, 3, 30).await.expect("create");
+            let mut older = pin!(ring.hook_secret(4, 2, 1, 1));
+            let mut current = pin!(ring.hook_secret(4, 3, 1, 1));
+            poll_fn(|cx| {
+                assert!(older.as_mut().poll(cx).is_pending());
+                assert!(current.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            ring.hook_secret(4, 3, 1, 1)
+                .await
+                .expect("other waiter received secret");
+
             ring.forget_hook(4, 2, 1);
             ring.forget_hook(4, 1, 1);
             ring.forget(4, 1);
-            assert_eq!(ring.hook_secret(4, 3, 1, 1).await.err(), Some(Fault::Gone));
+            assert_eq!(ring.stats().gone_hooks, 1);
+            assert_eq!(older.await.err(), Some(Fault::Gone));
+            assert_eq!(ring.stats().gone_hooks, 1);
 
             ring.forget(4, 2);
+            assert_eq!(ring.stats().gone_hooks, 0);
             assert_eq!(ring.hook_secret(4, 2, 1, 1).await.err(), Some(Fault::Gone));
-            ring.hook_secret(4, 3, 1, 1).await.expect("secret");
+            current.await.expect("secret");
         })
         .await
         .expect("forget hook test timed out");
@@ -1528,8 +1543,7 @@ fn hook_secrets_are_fetched_once_and_dropped_with_their_hook_or_tenant() {
         assert_eq!(ring.stats().held_hooks, 4);
         ring.forget_hook(4, 1, 1);
         assert_eq!(ring.stats().held_hooks, 2);
-        assert_eq!(ring.hook_secret(4, 1, 1, 1).await.err(), Some(Fault::Gone));
-        assert_eq!(ring.hook_secret(4, 1, 1, 3).await.err(), Some(Fault::Gone));
+        assert_eq!(ring.stats().gone_hooks, 0);
         let again = ring.hook_secret(4, 1, 2, 1).await.expect("secret");
         assert!(Arc::ptr_eq(&kept, &again));
         assert_eq!(ring.stats().hook_secrets, 4);
@@ -1574,5 +1588,80 @@ fn hook_secret_fetches_are_shared_and_a_hook_deleted_meanwhile_is_gone() {
         assert_eq!(fetch.await.err(), Some(Fault::Gone));
         assert_eq!(ring.stats().hook_secrets, 2);
         assert_eq!(ring.stats().held_hooks, 1);
+    });
+}
+
+#[test]
+fn hook_removals_leave_no_entries_after_in_flight_calls_finish() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(120), async {
+            let _server = serve("/a", 1).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            ring.create(4, 1, 30).await.expect("create");
+            for hook in 1..=1000 {
+                let mut pending = pin!(ring.hook_secret(4, 1, hook, 1));
+                poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                if hook % 2 == 0 {
+                    ring.hook_secret(4, 1, hook, 1)
+                        .await
+                        .expect("other waiter received secret");
+                }
+
+                ring.forget_hook(4, 1, hook);
+                assert_eq!(ring.stats().gone_hooks, 1);
+                assert_eq!(pending.await.err(), Some(Fault::Gone));
+                assert_eq!(ring.stats().gone_hooks, 0);
+                assert_eq!(ring.stats().held_hooks, 0);
+            }
+        })
+        .await
+        .expect("repeated hook removals timed out");
+    });
+}
+
+#[test]
+fn forgetting_a_hook_without_in_flight_calls_leaves_no_entry() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        let ring = Ring::new(hosts(&[1]).0, settings());
+        ring.forget_hook(4, 1, 1);
+        assert_eq!(ring.stats().gone_hooks, 0);
+    });
+}
+
+#[test]
+fn dropping_the_last_hook_call_clears_the_entry_and_leaves_no_cached_secret() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let _server = serve("/a", 1).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            ring.create(4, 1, 30).await.expect("create");
+            let mut first = Box::pin(ring.hook_secret(4, 1, 1, 1));
+            let mut second = Box::pin(ring.hook_secret(4, 1, 1, 1));
+            poll_fn(|cx| {
+                assert!(first.as_mut().poll(cx).is_pending());
+                assert!(second.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+
+            ring.forget_hook(4, 1, 1);
+            drop(first);
+            assert_eq!(ring.stats().gone_hooks, 1);
+            drop(second);
+            assert_eq!(ring.stats().gone_hooks, 0);
+
+            ring.hook_secret(4, 1, 2, 1).await.expect("other secret");
+            assert_eq!(ring.stats().hook_secrets, 2);
+            assert_eq!(ring.stats().held_hooks, 1);
+        })
+        .await
+        .expect("cancelled hook calls timed out");
     });
 }
