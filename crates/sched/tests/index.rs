@@ -3574,14 +3574,13 @@ async fn step_back_after_shredding_cached_batch(keyring: &Keyring, clock: &SimDr
 }
 
 #[test]
-fn keyring_retries_a_live_batch_key_below_another_tenants_evicted_floor() {
+fn keyring_keeps_the_floor_after_working_is_evicted_and_the_mark_resets() {
     let config = Config {
         wall_start_ms: 20_000 * DAY + 3_600_000,
         ..Config::default()
     };
-    let driver = Rc::new(SimDriver::new(50, config));
-    let clock = Rc::clone(&driver);
-    let machine = Machine::new(driver, 1, Stalls::default());
+    let clock = Rc::new(SimDriver::new(50, config));
+    let machine = Machine::new(Rc::clone(&clock), 1, Stalls::default());
     keys_up(
         &machine,
         KeySettings {
@@ -3590,46 +3589,44 @@ fn keyring_retries_a_live_batch_key_below_another_tenants_evicted_floor() {
         },
     );
     machine.block_on(0, async move {
-        timeout(Duration::from_hours(25), async {
+        timeout(Duration::from_hours(49), async {
             keys_listening().await;
             let stream = Rc::default();
             let disconnected = Rc::new(Cell::new(false));
+            let settings = RingSettings {
+                tenants: 1,
+                ..RingSettings::new(1)
+            };
             let keyring = Keyring::new(
-                cut_ring(Rc::clone(&stream), Rc::clone(&disconnected)),
+                cut_ring(Rc::clone(&stream), Rc::clone(&disconnected), settings),
                 30,
-                BatchSettings {
-                    cache: 1,
-                    ..BatchSettings::default()
-                },
+                BatchSettings::default(),
             );
             let ring = keyring.ring();
-            let (wrap, _cached) = cached_batch_for_step_back(&keyring, 2).await;
+            let wrap = step_back_after_shredding_cached_batch(&keyring, &clock).await;
+            assert_eq!(ring.floor(1, 1).expect("tenant floor").oldest, wrap.day + 1);
+            ring.create(2, 1, 3).await.expect("create second tenant");
+            let other = keyring.batch(2, 1, 0, 8).await.expect("seal other batch");
+            let other_wrap = Wrap::decode(&other.wrap).expect("decode other wrap");
+            assert!(ring.get(1, 1).is_none());
+            assert_eq!(
+                ring.floor(1, 1).expect("retained floor").oldest,
+                wrap.day + 1
+            );
 
-            sleep(Duration::from_hours(24)).await;
-            for tenant in [2, 3] {
-                ring.create(tenant, 1, 2).await.expect("create tenant");
-                assert_eq!(
-                    ring.get(tenant, 1).expect("working keys").oldest,
-                    wrap.day + 1
-                );
-            }
-            ring.unwrap(1, 1, 0, 7, &wrap).await.expect("live in vault");
-            clock.jump_wall_clock(-24 * 3_600_000);
+            let opens = ring.stats().opens;
+            keyring
+                .batch_key(2, 1, 0, 8, other_wrap)
+                .await
+                .expect("refetch for second tenant");
+            assert_eq!(ring.stats().opens, opens + 1);
+            assert!(ring.get(1, 1).is_none());
             disconnect_vault(&stream, &disconnected).await;
 
             let unwraps = ring.stats().unwraps;
-            let mut errors = Vec::new();
-            for tenant in [2, 1, 3, 1] {
-                errors.push(keyring.batch_key(tenant, 1, 0, 7, wrap.clone()).await.err());
-            }
             assert_eq!(
-                errors,
-                [
-                    Some(Unsealable::Gone),
-                    Some(Unsealable::Unavailable),
-                    Some(Unsealable::Gone),
-                    Some(Unsealable::Unavailable),
-                ]
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Gone)
             );
             assert_eq!(ring.stats().unwraps, unwraps);
         })
@@ -3716,10 +3713,18 @@ fn cut_keyring(
     stream: Rc<RefCell<Option<Rc<TcpStream>>>>,
     disconnected: Rc<Cell<bool>>,
 ) -> Keyring {
-    Keyring::new(cut_ring(stream, disconnected), 30, BatchSettings::default())
+    Keyring::new(
+        cut_ring(stream, disconnected, RingSettings::new(1)),
+        30,
+        BatchSettings::default(),
+    )
 }
 
-fn cut_ring(stream: Rc<RefCell<Option<Rc<TcpStream>>>>, disconnected: Rc<Cell<bool>>) -> Ring {
+fn cut_ring(
+    stream: Rc<RefCell<Option<Rc<TcpStream>>>>,
+    disconnected: Rc<Cell<bool>>,
+    settings: RingSettings,
+) -> Ring {
     let connect: Connect = Rc::new(move || {
         let stream = Rc::clone(&stream);
         let disconnected = Rc::clone(&disconnected);
@@ -3732,7 +3737,7 @@ fn cut_ring(stream: Rc<RefCell<Option<Rc<TcpStream>>>>, disconnected: Rc<Cell<bo
             Ok(KeyClient::new(Cut(connected)))
         })
     });
-    Ring::new(connect, RingSettings::new(1))
+    Ring::new(connect, settings)
 }
 
 struct Cut(Rc<TcpStream>);
