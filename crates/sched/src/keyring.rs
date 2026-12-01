@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use control::{Created, KeyError, KeySource, Ready};
 use crypto::{BatchKey, DkimAlg, Secret, TenantKeys, Wrap};
-use keys::{BatchSettings, BatchStats, Batches, Cache, Fault, Ring};
+use keys::{BatchSettings, BatchStats, Batches, Cache, Fault, Ring, Working};
 
 use crate::sealing::{
     Batched, Deleted, HookSecret, Keys, Loaded, Made, Oldest, Searched, Signed, Unsealable,
@@ -19,6 +19,31 @@ pub struct Keyring {
     retentions: Option<RefCell<Cache<(u32, u32), u16>>>,
     batches: RefCell<Batches>,
     mark: Cell<Option<(u64, rt::Instant)>>,
+}
+
+struct BatchFloor {
+    observed: u32,
+    projected: u32,
+    retention: u16,
+}
+
+#[derive(Clone, Copy)]
+struct WorkingDays {
+    oldest: u32,
+    retention: u16,
+    day: u32,
+    seen: u32,
+}
+
+impl From<Working> for WorkingDays {
+    fn from(working: Working) -> Self {
+        Self {
+            oldest: working.oldest,
+            retention: working.retention,
+            day: working.day,
+            seen: working.seen,
+        }
+    }
 }
 
 impl Keyring {
@@ -59,20 +84,16 @@ impl Keyring {
         let now = rt::now();
         let wall = rt::wall_ms();
         let high = match self.mark.get() {
-            Some((ms, at)) => {
-                let elapsed = u64::try_from(now.saturating_duration_since(at).as_millis())
-                    .unwrap_or(u64::MAX);
-                ms.saturating_add(elapsed).max(wall)
-            }
+            Some(mark) => high_since(mark, now).max(wall),
             None => wall,
         };
         self.mark.set(Some((high, now)));
         high
     }
 
-    fn stepped_back(&self) -> bool {
+    fn stepped_back(&self) -> Option<(u64, rt::Instant)> {
         let high_day = u32::try_from(self.high_ms() / DAY_MS).unwrap_or(u32::MAX);
-        high_day > keys::wall_day()
+        self.mark.get().filter(|_| high_day > keys::wall_day())
     }
 
     fn refuse_failed(&self) -> Result<(), Unsealable> {
@@ -83,39 +104,84 @@ impl Keyring {
         Ok(())
     }
 
-    fn advance(&self, tenant: u32, generation: u32) -> bool {
+    fn advance(
+        &self,
+        tenant: u32,
+        generation: u32,
+        before_refetch: Option<WorkingDays>,
+    ) -> Option<BatchFloor> {
         let wall = keys::wall_day();
-        let day = self.ring.day();
-        let ring_latest = match day {
+        let vault_day = self.ring.day();
+        let ring_latest = match vault_day {
             0 => 0,
-            _ => latest_day(day, self.ring.day_seen(), wall).max(day),
+            day => latest_day(day, self.ring.day_seen(), wall).max(day),
         };
-        let floor = if let Some(working) = self.ring.get(tenant, generation) {
+        let working = self.ring.get(tenant, generation).map(WorkingDays::from);
+        let (observed, latest, retention) = if let Some(days) = working.or(before_refetch) {
             if let Some(cache) = &self.retentions {
-                cache
-                    .borrow_mut()
-                    .put((tenant, generation), working.retention);
+                cache.borrow_mut().put((tenant, generation), days.retention);
             }
-            if working.seen < wall {
+            if working.is_some_and(|working| working.seen < wall) {
                 self.ring.refresh(tenant, generation);
             }
-            let latest = latest_day(working.day, working.seen, wall).max(ring_latest);
-            working
+            let oldest = days
                 .oldest
-                .max(latest.saturating_sub(u32::from(working.retention)))
+                .max(before_refetch.map_or(0, |days| days.oldest));
+            let latest = latest_day(days.day, days.seen, wall).max(ring_latest);
+            (oldest, latest, days.retention)
         } else if let Some(retention) = self
             .retentions
             .as_ref()
             .and_then(|cache| cache.borrow_mut().get(&(tenant, generation)))
         {
-            ring_latest.saturating_sub(u32::from(retention))
+            (0, ring_latest, retention)
         } else {
             self.ring.refresh(tenant, generation);
-            return false;
+            return None;
         };
-        self.batches.borrow_mut().advance(tenant, generation, floor);
-        true
+        let projected = observed.max(latest.saturating_sub(u32::from(retention)));
+        self.batches
+            .borrow_mut()
+            .advance(tenant, generation, projected);
+        Some(BatchFloor {
+            observed,
+            projected,
+            retention,
+        })
     }
+
+    fn advance_after_step_back(
+        &self,
+        tenant: u32,
+        generation: u32,
+        before_refetch: Option<WorkingDays>,
+        mark: (u64, rt::Instant),
+        wrap_day: u32,
+    ) -> Result<bool, Unsealable> {
+        let Some(floor) = self.advance(tenant, generation, before_refetch) else {
+            return Ok(false);
+        };
+        let high = high_since(mark, rt::now()).max(self.high_ms());
+        let day = u32::try_from(high / DAY_MS).unwrap_or(u32::MAX);
+        let high_floor = day.saturating_sub(u32::from(floor.retention));
+        if high_floor > floor.projected {
+            self.batches
+                .borrow_mut()
+                .advance(tenant, generation, high_floor);
+        }
+        if wrap_day < floor.observed {
+            return Err(Unsealable::Gone);
+        }
+        if wrap_day < floor.projected.max(high_floor) {
+            return Err(Unsealable::Unavailable);
+        }
+        Ok(true)
+    }
+}
+
+fn high_since((ms, at): (u64, rt::Instant), now: rt::Instant) -> u64 {
+    let elapsed = u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX);
+    ms.saturating_add(elapsed)
 }
 
 fn latest_day(day: u32, seen: u32, wall: u32) -> u32 {
@@ -348,20 +414,32 @@ impl Keys for Keyring {
                 return Err(Unsealable::Gone);
             }
             self.refuse_failed()?;
-            let mut cacheable = true;
-            if self.stepped_back() {
-                match self.ring.fresh(tenant, generation).await {
-                    Ok(_) => {
-                        self.mark.set(Some((rt::wall_ms(), rt::now())));
-                        if self.ring.forgotten(tenant, generation) {
-                            return Err(Unsealable::Gone);
-                        }
-                        self.refuse_failed()?;
-                    }
-                    Err(_) => cacheable = false,
+            let mut refetch_failed = false;
+            let cacheable = if let Some(mark) = self.stepped_back() {
+                let before_refetch = self.ring.get(tenant, generation).map(WorkingDays::from);
+                let fresh = self.ring.fresh(tenant, generation).await;
+                refetch_failed = fresh.is_err();
+                if !refetch_failed {
+                    self.mark.set(Some((rt::wall_ms(), rt::now())));
                 }
-            }
-            let cacheable = cacheable && self.advance(tenant, generation);
+                if self.ring.forgotten(tenant, generation) {
+                    return Err(Unsealable::Gone);
+                }
+                self.refuse_failed()?;
+                match fresh {
+                    Ok(_) => self.advance(tenant, generation, None).is_some(),
+                    Err(Fault::Unavailable | Fault::Busy) => self.advance_after_step_back(
+                        tenant,
+                        generation,
+                        before_refetch,
+                        mark,
+                        wrap.day,
+                    )?,
+                    Err(_) => false,
+                }
+            } else {
+                self.advance(tenant, generation, None).is_some()
+            };
             if cacheable
                 && let Some(key) = self
                     .batches
@@ -379,7 +457,11 @@ impl Keys for Keyring {
                 return Err(Unsealable::Gone);
             }
             self.refuse_failed()?;
-            if self.stepped_back() || !cacheable || !self.advance(tenant, generation) {
+            if self.stepped_back().is_some()
+                || refetch_failed
+                || !cacheable
+                || self.advance(tenant, generation, None).is_none()
+            {
                 return Ok(Rc::new(BatchKey::new(&secret)));
             }
             let mut batches = self.batches.borrow_mut();
