@@ -68,7 +68,7 @@ impl<K: Copy + Eq + Hash, V: Clone> Cache<K, V> {
         self.put_with_eviction(key, value);
     }
 
-    pub(crate) fn put_with_eviction(&mut self, key: K, value: V) -> Option<(K, V)> {
+    pub fn put_with_eviction(&mut self, key: K, value: V) -> Option<(K, V)> {
         if let Some(&at) = self.index.get(&key) {
             if let Some(slot) = self.slots[at].as_mut() {
                 slot.value = value;

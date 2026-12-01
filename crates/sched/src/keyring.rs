@@ -17,6 +17,8 @@ pub struct Keyring {
     ring: Ring,
     retention: u16,
     retentions: Option<RefCell<Cache<(u32, u32), u16>>>,
+    snapshots: RefCell<Cache<(u32, u32), WorkingDays>>,
+    max_evicted_oldest: Cell<u32>,
     batches: RefCell<Batches>,
     mark: Cell<Option<(u64, rt::Instant)>>,
 }
@@ -25,6 +27,7 @@ struct BatchFloor {
     observed: u32,
     projected: u32,
     retention: u16,
+    from_snapshot: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +55,8 @@ impl Keyring {
             ring,
             retention,
             retentions: (batches.cache != 0).then(|| RefCell::new(Cache::new(batches.cache))),
+            snapshots: RefCell::new(Cache::new(batches.cache)),
+            max_evicted_oldest: Cell::new(0),
             batches: RefCell::new(Batches::new(batches)),
             mark: Cell::new(None),
         }
@@ -104,11 +109,29 @@ impl Keyring {
         Ok(())
     }
 
+    fn snapshot_working_days(&self, tenant: u32, generation: u32) {
+        let Some(working) = self.ring.get(tenant, generation) else {
+            return;
+        };
+        let owner = (tenant, generation);
+        let mut snapshots = self.snapshots.borrow_mut();
+        let mut days = WorkingDays::from(working);
+        if let Some(previous) = snapshots.get(&owner) {
+            days.oldest = days.oldest.max(previous.oldest);
+            days.retention = days.retention.min(previous.retention);
+            (days.day, days.seen) = (days.day, days.seen).max((previous.day, previous.seen));
+        }
+        if let Some((_, evicted)) = snapshots.put_with_eviction(owner, days) {
+            self.max_evicted_oldest
+                .set(self.max_evicted_oldest.get().max(evicted.oldest));
+        }
+    }
+
     fn advance(
         &self,
         tenant: u32,
         generation: u32,
-        before_refetch: Option<WorkingDays>,
+        snapshot: Option<WorkingDays>,
     ) -> Option<BatchFloor> {
         let wall = keys::wall_day();
         let vault_day = self.ring.day();
@@ -117,16 +140,18 @@ impl Keyring {
             day => latest_day(day, self.ring.day_seen(), wall).max(day),
         };
         let working = self.ring.get(tenant, generation).map(WorkingDays::from);
-        let (observed, latest, retention) = if let Some(days) = working.or(before_refetch) {
+        let snapshot = match (working, snapshot) {
+            (None, None) => self.snapshots.borrow_mut().get(&(tenant, generation)),
+            (_, snapshot) => snapshot,
+        };
+        let (observed, latest, retention) = if let Some(days) = working.or(snapshot) {
             if let Some(cache) = &self.retentions {
                 cache.borrow_mut().put((tenant, generation), days.retention);
             }
             if working.is_some_and(|working| working.seen < wall) {
                 self.ring.refresh(tenant, generation);
             }
-            let oldest = days
-                .oldest
-                .max(before_refetch.map_or(0, |days| days.oldest));
+            let oldest = days.oldest.max(snapshot.map_or(0, |days| days.oldest));
             let latest = latest_day(days.day, days.seen, wall).max(ring_latest);
             (oldest, latest, days.retention)
         } else if let Some(retention) = self
@@ -147,6 +172,7 @@ impl Keyring {
             observed,
             projected,
             retention,
+            from_snapshot: working.is_none() && snapshot.is_some(),
         })
     }
 
@@ -154,28 +180,30 @@ impl Keyring {
         &self,
         tenant: u32,
         generation: u32,
-        before_refetch: Option<WorkingDays>,
+        snapshot: Option<WorkingDays>,
         mark: (u64, rt::Instant),
         wrap_day: u32,
     ) -> Result<bool, Unsealable> {
-        let Some(floor) = self.advance(tenant, generation, before_refetch) else {
-            return Ok(false);
-        };
-        let high = high_since(mark, rt::now()).max(self.high_ms());
-        let day = u32::try_from(high / DAY_MS).unwrap_or(u32::MAX);
-        let high_floor = day.saturating_sub(u32::from(floor.retention));
-        if high_floor > floor.projected {
+        let floor = self.advance(tenant, generation, snapshot);
+        let (observed, projected, high_floor) = floor.as_ref().map_or((0, 0, 0), |floor| {
+            let high = high_since(mark, rt::now()).max(self.high_ms());
+            let day = u32::try_from(high / DAY_MS).unwrap_or(u32::MAX);
+            let high_floor = day.saturating_sub(u32::from(floor.retention));
+            (floor.observed, floor.projected, high_floor)
+        });
+        let retry_floor = projected.max(high_floor).max(self.max_evicted_oldest.get());
+        if retry_floor > projected {
             self.batches
                 .borrow_mut()
-                .advance(tenant, generation, high_floor);
+                .advance(tenant, generation, retry_floor);
         }
-        if wrap_day < floor.observed {
+        if wrap_day < observed {
             return Err(Unsealable::Gone);
         }
-        if wrap_day < floor.projected.max(high_floor) {
+        if wrap_day < retry_floor {
             return Err(Unsealable::Unavailable);
         }
-        Ok(true)
+        Ok(floor.is_some())
     }
 }
 
@@ -292,6 +320,11 @@ impl Keys for Keyring {
     fn forget(&self, tenant: u32, generation: u32) {
         self.ring.forget(tenant, generation);
         self.batches.borrow_mut().forget(tenant, generation);
+        self.snapshots
+            .borrow_mut()
+            .retain(|&(owner, cached_generation), _| {
+                owner != tenant || cached_generation > generation
+            });
         if let Some(cache) = &self.retentions {
             cache.borrow_mut().remove(&(tenant, generation));
         }
@@ -326,6 +359,7 @@ impl Keys for Keyring {
 
     fn oldest(&self, tenant: u32, generation: u32) -> Oldest<'_> {
         Box::pin(async move {
+            self.snapshot_working_days(tenant, generation);
             self.ring
                 .fresh(tenant, generation)
                 .await
@@ -416,7 +450,7 @@ impl Keys for Keyring {
             self.refuse_failed()?;
             let mut refetch_failed = false;
             let cacheable = if let Some(mark) = self.stepped_back() {
-                let before_refetch = self.ring.get(tenant, generation).map(WorkingDays::from);
+                self.snapshot_working_days(tenant, generation);
                 let fresh = self.ring.fresh(tenant, generation).await;
                 refetch_failed = fresh.is_err();
                 if !refetch_failed {
@@ -428,17 +462,21 @@ impl Keys for Keyring {
                 self.refuse_failed()?;
                 match fresh {
                     Ok(_) => self.advance(tenant, generation, None).is_some(),
-                    Err(Fault::Unavailable | Fault::Busy) => self.advance_after_step_back(
-                        tenant,
-                        generation,
-                        before_refetch,
-                        mark,
-                        wrap.day,
-                    )?,
+                    Err(Fault::Unavailable | Fault::Busy) => {
+                        let snapshot = self.snapshots.borrow_mut().get(&(tenant, generation));
+                        self.advance_after_step_back(tenant, generation, snapshot, mark, wrap.day)?
+                    }
                     Err(_) => false,
                 }
             } else {
-                self.advance(tenant, generation, None).is_some()
+                let floor = self.advance(tenant, generation, None);
+                if floor
+                    .as_ref()
+                    .is_some_and(|floor| floor.from_snapshot && wrap.day < floor.observed)
+                {
+                    return Err(Unsealable::Gone);
+                }
+                floor.is_some()
             };
             if cacheable
                 && let Some(key) = self
