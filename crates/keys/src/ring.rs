@@ -891,7 +891,7 @@ impl Ring {
         }
         let secret = self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))?;
         self.hook_live(tenant, generation, hook)?;
-        Ok(secret)
+        self.received(Ok(secret))
     }
 
     pub async fn delete(&self, tenant: u32, generation: u32) -> Result<(), Fault> {
