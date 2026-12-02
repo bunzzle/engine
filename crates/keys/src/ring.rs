@@ -277,7 +277,7 @@ impl Ring {
         self.inner.failed.get() || self.inner.group.0.load(Ordering::SeqCst)
     }
 
-    fn adopt(&self) {
+    pub fn adopt(&self) {
         if self.inner.failed.get() || !self.inner.group.0.load(Ordering::SeqCst) {
             return;
         }
@@ -294,12 +294,10 @@ impl Ring {
     }
 
     pub fn day(&self) -> u32 {
-        self.adopt();
         self.inner.day.get()
     }
 
     pub fn day_seen(&self) -> u32 {
-        self.adopt();
         self.inner.day_seen.get()
     }
 
@@ -340,7 +338,6 @@ impl Ring {
     }
 
     pub fn stats(&self) -> RingStats {
-        self.adopt();
         let tenants = self.inner.tenants.borrow();
         let hooks = self.inner.hooks.borrow();
         RingStats {
@@ -358,7 +355,6 @@ impl Ring {
     }
 
     pub fn forget(&self, tenant: u32, generation: u32) {
-        self.adopt();
         let mut gone = self.inner.gone.borrow_mut();
         let through = gone.entry(tenant).or_insert(generation);
         *through = (*through).max(generation);
@@ -377,7 +373,6 @@ impl Ring {
     }
 
     pub fn forget_hook(&self, tenant: u32, generation: u32, hook: u32) {
-        self.adopt();
         let mut gone = self.inner.hooks_gone.borrow_mut();
         let through = gone.entry((tenant, hook)).or_insert(generation);
         *through = (*through).max(generation);
@@ -397,7 +392,6 @@ impl Ring {
     }
 
     pub fn forgotten(&self, tenant: u32, generation: u32) -> bool {
-        self.adopt();
         self.inner
             .gone
             .borrow()
@@ -422,7 +416,6 @@ impl Ring {
     }
 
     pub fn get(&self, tenant: u32, generation: u32) -> Option<Working> {
-        self.adopt();
         if self.failed() || self.forgotten(tenant, generation) {
             return None;
         }
@@ -596,7 +589,6 @@ impl Ring {
     }
 
     pub fn refresh(&self, tenant: u32, generation: u32) {
-        self.adopt();
         if self.forgotten(tenant, generation) {
             return;
         }

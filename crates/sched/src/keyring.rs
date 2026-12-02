@@ -77,6 +77,7 @@ impl Keyring {
 
     fn refuse_failed(&self) -> Result<(), Unsealable> {
         if self.ring.failed() {
+            self.ring.adopt();
             self.batches.borrow_mut().clear();
             return Err(Unsealable::Failed);
         }
