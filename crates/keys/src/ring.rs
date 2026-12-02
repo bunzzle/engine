@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crypto::{DkimAlg, Secret, TenantKeys, Wrap};
@@ -168,6 +169,7 @@ pub struct RingStats {
     pub settled: u32,
     pub tenants: CacheStats,
     pub hooks: CacheStats,
+    pub held_tenants: usize,
     pub held_hooks: usize,
 }
 
@@ -180,6 +182,9 @@ enum Link {
 type HookKey = (u32, u32, u32, u8);
 type HookWaiters = Vec<Sender<Result<Arc<Secret<32>>, Fault>>>;
 
+#[derive(Clone, Default)]
+pub struct Group(Arc<AtomicBool>);
+
 #[derive(Clone)]
 pub struct Ring {
     inner: Rc<Inner>,
@@ -188,6 +193,7 @@ pub struct Ring {
 struct Inner {
     settings: RingSettings,
     connect: Connect,
+    group: Group,
     link: RefCell<Link>,
     joining: RefCell<Vec<Sender<()>>>,
     naming: RefCell<Option<(Secret<16>, Secret<16>, TenantKeys)>>,
@@ -233,10 +239,15 @@ impl Drop for Pending<'_> {
 
 impl Ring {
     pub fn new(connect: Connect, settings: RingSettings) -> Self {
+        Self::grouped(connect, settings, Group::default())
+    }
+
+    pub fn grouped(connect: Connect, settings: RingSettings, group: Group) -> Self {
         Self {
             inner: Rc::new(Inner {
                 settings,
                 connect,
+                group,
                 link: RefCell::new(Link::Down {
                     retry_at: rt::now(),
                     pause: settings.retry,
@@ -263,18 +274,37 @@ impl Ring {
     }
 
     pub fn failed(&self) -> bool {
-        self.inner.failed.get()
+        self.inner.failed.get() || self.inner.group.0.load(Ordering::SeqCst)
+    }
+
+    fn adopt(&self) {
+        if self.inner.failed.get() || !self.inner.group.0.load(Ordering::SeqCst) {
+            return;
+        }
+        self.inner.failed.set(true);
+        self.inner.tenants.borrow_mut().clear();
+        self.inner.hooks.borrow_mut().clear();
+        if let Link::Up(client) = self.inner.link.replace(Link::Down {
+            retry_at: Instant::default(),
+            pause: self.inner.settings.retry,
+        }) {
+            client.close();
+            self.count(|s| s.drops += 1);
+        }
     }
 
     pub fn day(&self) -> u32 {
+        self.adopt();
         self.inner.day.get()
     }
 
     pub fn day_seen(&self) -> u32 {
+        self.adopt();
         self.inner.day_seen.get()
     }
 
     pub fn naming(&self) -> Option<[u8; 16]> {
+        self.adopt();
         if self.failed() {
             return None;
         }
@@ -286,6 +316,7 @@ impl Ring {
     }
 
     pub fn system(&self) -> Option<TenantKeys> {
+        self.adopt();
         if self.failed() {
             return None;
         }
@@ -297,6 +328,7 @@ impl Ring {
     }
 
     pub fn ids(&self) -> Option<Secret<16>> {
+        self.adopt();
         if self.failed() {
             return None;
         }
@@ -308,19 +340,25 @@ impl Ring {
     }
 
     pub fn stats(&self) -> RingStats {
+        self.adopt();
+        let tenants = self.inner.tenants.borrow();
+        let hooks = self.inner.hooks.borrow();
         RingStats {
-            tenants: self.inner.tenants.borrow().stats(),
-            hooks: self.inner.hooks.borrow().stats(),
-            held_hooks: self.inner.hooks.borrow().len(),
+            tenants: tenants.stats(),
+            hooks: hooks.stats(),
+            held_tenants: tenants.len(),
+            held_hooks: hooks.len(),
             ..self.inner.stats.get()
         }
     }
 
     pub async fn hello(&self) -> Result<(), Error> {
+        self.adopt();
         self.client(true).await.map(drop)
     }
 
     pub fn forget(&self, tenant: u32, generation: u32) {
+        self.adopt();
         let mut gone = self.inner.gone.borrow_mut();
         let through = gone.entry(tenant).or_insert(generation);
         *through = (*through).max(generation);
@@ -339,6 +377,7 @@ impl Ring {
     }
 
     pub fn forget_hook(&self, tenant: u32, generation: u32, hook: u32) {
+        self.adopt();
         let mut gone = self.inner.hooks_gone.borrow_mut();
         let through = gone.entry((tenant, hook)).or_insert(generation);
         *through = (*through).max(generation);
@@ -358,6 +397,7 @@ impl Ring {
     }
 
     pub fn forgotten(&self, tenant: u32, generation: u32) -> bool {
+        self.adopt();
         self.inner
             .gone
             .borrow()
@@ -382,6 +422,7 @@ impl Ring {
     }
 
     pub fn get(&self, tenant: u32, generation: u32) -> Option<Working> {
+        self.adopt();
         if self.failed() || self.forgotten(tenant, generation) {
             return None;
         }
@@ -411,6 +452,7 @@ impl Ring {
     }
 
     pub async fn open(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
+        self.adopt();
         self.live(tenant, generation)?;
         if let Some(found) = self.get(tenant, generation) {
             return Ok(found);
@@ -450,6 +492,7 @@ impl Ring {
     }
 
     pub async fn call(&self, request: &Request) -> Result<Answer, Error> {
+        self.adopt();
         self.request(request, true).await
     }
 
@@ -491,6 +534,7 @@ impl Ring {
     }
 
     pub async fn sealing(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
+        self.adopt();
         let mut working = self.open(tenant, generation).await?;
         let wall = wall_day();
         self.count(|s| s.behind = wall.saturating_sub(working.seen));
@@ -506,6 +550,7 @@ impl Ring {
     }
 
     pub async fn fresh(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
+        self.adopt();
         self.live(tenant, generation)?;
         let key = (tenant, generation);
         self.inner.tenants.borrow_mut().remove(&key);
@@ -534,6 +579,7 @@ impl Ring {
     }
 
     pub fn settled(&self, day: u32) {
+        self.adopt();
         if self.failed() || self.inner.settling.get() || day <= self.inner.settled.get() {
             return;
         }
@@ -550,6 +596,7 @@ impl Ring {
     }
 
     pub fn refresh(&self, tenant: u32, generation: u32) {
+        self.adopt();
         if self.forgotten(tenant, generation) {
             return;
         }
@@ -596,6 +643,7 @@ impl Ring {
         id: u64,
         wrap: &Wrap,
     ) -> Result<Secret<32>, Fault> {
+        self.adopt();
         if (wrap.generation, wrap.shard) != (generation, shard) {
             self.count(|s| s.bad += 1);
             return Err(Fault::Bad);
@@ -655,6 +703,7 @@ impl Ring {
     }
 
     pub async fn create(&self, tenant: u32, generation: u32, retention: u16) -> Result<(), Fault> {
+        self.adopt();
         self.live(tenant, generation)?;
         let request = Request::Create {
             tenant,
@@ -692,6 +741,7 @@ impl Ring {
         key: u32,
         alg: DkimAlg,
     ) -> Result<(Vec<u8>, Vec<u8>), Fault> {
+        self.adopt();
         self.live(tenant, generation)?;
         self.count(|s| s.dkim_new += 1);
         let request = Request::DkimNew {
@@ -717,6 +767,7 @@ impl Ring {
         alg: DkimAlg,
         blob: &[u8],
     ) -> Result<(), Fault> {
+        self.adopt();
         self.live(tenant, generation)?;
         let id = (tenant, generation, key);
         let (reply, mut answer) = rt::channel();
@@ -770,6 +821,7 @@ impl Ring {
         alg: DkimAlg,
         digest: [u8; 32],
     ) -> Result<Vec<u8>, Fault> {
+        self.adopt();
         self.live(tenant, generation)?;
         self.count(|s| s.signs += 1);
         let request = Request::Sign {
@@ -792,6 +844,7 @@ impl Ring {
         hook: u32,
         version: u8,
     ) -> Result<Arc<Secret<32>>, Fault> {
+        self.adopt();
         self.hook_live(tenant, generation, hook)?;
         if self.failed() {
             self.count(|s| s.refused += 1);
@@ -842,6 +895,7 @@ impl Ring {
     }
 
     pub async fn delete(&self, tenant: u32, generation: u32) -> Result<(), Fault> {
+        self.adopt();
         self.forget(tenant, generation);
         match self
             .checked(&Request::Delete { tenant, generation })
@@ -1002,7 +1056,7 @@ impl Ring {
         let settings = self.inner.settings;
         let _ = rt::timeout(settings.deadline * 2 + settings.retry, connected.recv()).await;
         match &*self.inner.link.borrow() {
-            Link::Up(client) if !client.is_closed() => Ok(Rc::clone(client)),
+            Link::Up(client) if !client.is_closed() && !self.failed() => Ok(Rc::clone(client)),
             _ => Err(Error::Closed),
         }
     }
@@ -1017,6 +1071,10 @@ impl Ring {
         };
         let asked = wall_day();
         let answer = client.call_within(&hello, settings.deadline).await;
+        if self.failed() {
+            client.close();
+            return Err(Error::Failed);
+        }
         let Ok(Answer::Hello {
             day,
             naming,
@@ -1047,10 +1105,9 @@ impl Ring {
             }
         };
         if changed {
+            self.inner.group.0.store(true, Ordering::SeqCst);
             client.close();
-            self.inner.failed.set(true);
-            self.inner.tenants.borrow_mut().clear();
-            self.inner.hooks.borrow_mut().clear();
+            self.adopt();
             return Err(Error::Changed);
         }
         self.saw_day(day, asked);
