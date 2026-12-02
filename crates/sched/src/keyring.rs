@@ -113,6 +113,9 @@ impl Keyring {
             self.ring.refresh(tenant, generation);
             return false;
         };
+        if self.ring.failed() {
+            return false;
+        }
         self.batches.borrow_mut().advance(tenant, generation, floor);
         true
     }
