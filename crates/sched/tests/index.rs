@@ -2970,6 +2970,9 @@ fn keyring_refuses_a_shredded_batch_key_after_its_floor_is_evicted() {
             }
             assert_eq!(keyring.batch_stats().floors_evicted, evicted + 3);
             assert_eq!(Rc::strong_count(&batch.key), 1);
+            keyring.forget(4, 1);
+            keyring.forget(5, 1);
+            assert_eq!(keyring.batch_counts().1, 0, "unexpected floor still cached");
             sleep(Duration::from_secs(120)).await;
             keyring.tick();
             assert_eq!(Rc::strong_count(&batch), 1, "batch was not swept");
