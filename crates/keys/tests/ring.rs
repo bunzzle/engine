@@ -1428,6 +1428,33 @@ fn a_dkim_new_answer_queued_before_tenant_forget_is_refused() {
 }
 
 #[test]
+fn a_load_answer_queued_before_tenant_forget_is_refused() {
+    let driver = Rc::new(SimDriver::new(5, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let _server = serve("/a", 1).await;
+            create(1, 4).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            let ed = DkimAlg::Ed25519Sha256;
+            let (_, blob) = ring.dkim_new(4, 1, 1, ed).await.expect("new");
+            let mut pending = pin!(ring.load(4, 1, 1, ed, &blob));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            sleep(Duration::from_millis(200)).await;
+            ring.forget(4, 1);
+
+            assert_eq!(pending.await, Err(Fault::Gone));
+            assert_eq!(ring.load(4, 1, 1, ed, &blob).await, Err(Fault::Gone));
+        })
+        .await
+        .expect("queued load test timed out");
+    });
+}
+
+#[test]
 fn calls_made_while_connecting_wait_for_that_connection() {
     let driver = Rc::new(SimDriver::new(6, quiet()));
     run(&driver, async {

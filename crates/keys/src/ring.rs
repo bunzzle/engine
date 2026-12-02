@@ -759,7 +759,8 @@ impl Ring {
         if self.failed() && result == Err(Fault::Failed) {
             self.count(|s| s.refused += 1);
         }
-        result
+        result?;
+        self.live(tenant, generation)
     }
 
     pub async fn sign(
