@@ -227,7 +227,9 @@ impl Keys for Keyring {
         self.ring.forget(tenant, generation);
         self.batches.borrow_mut().forget(tenant, generation);
         if let Some(cache) = &self.retentions {
-            cache.borrow_mut().remove(&(tenant, generation));
+            cache
+                .borrow_mut()
+                .retain(|&(t, g), _| t != tenant || g > generation);
         }
     }
 

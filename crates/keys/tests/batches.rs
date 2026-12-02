@@ -304,3 +304,27 @@ fn a_zero_cache_bound_keeps_no_floors_or_keys() {
         assert!(batches.cached(4, 1, 2, 77).is_none());
     });
 }
+
+#[test]
+fn forgetting_a_generation_clears_every_older_generation() {
+    run(async {
+        let mut batches = Batches::new(BatchSettings {
+            cache: 8,
+            ..BatchSettings::default()
+        });
+        for (tenant, generation, id) in [(4, 1, 1), (4, 3, 3), (5, 1, 5)] {
+            batches
+                .seal(&working(tenant, generation, DAY), 2, id, now())
+                .expect("seal");
+            batches.advance(tenant, generation, DAY);
+        }
+        assert_eq!(batches.open_count(), 3);
+        assert_eq!(batches.floor_count(), 3);
+        batches.forget(4, 2);
+        assert!(batches.cached(4, 1, 2, 1).is_none());
+        assert!(batches.cached(4, 3, 2, 3).is_some());
+        assert!(batches.cached(5, 1, 2, 5).is_some());
+        assert_eq!(batches.open_count(), 2);
+        assert_eq!(batches.floor_count(), 2);
+    });
+}

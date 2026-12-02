@@ -168,6 +168,7 @@ pub struct RingStats {
     pub settled: u32,
     pub tenants: CacheStats,
     pub hooks: CacheStats,
+    pub held_tenants: usize,
     pub held_hooks: usize,
 }
 
@@ -308,10 +309,13 @@ impl Ring {
     }
 
     pub fn stats(&self) -> RingStats {
+        let tenants = self.inner.tenants.borrow();
+        let hooks = self.inner.hooks.borrow();
         RingStats {
-            tenants: self.inner.tenants.borrow().stats(),
-            hooks: self.inner.hooks.borrow().stats(),
-            held_hooks: self.inner.hooks.borrow().len(),
+            tenants: tenants.stats(),
+            hooks: hooks.stats(),
+            held_tenants: tenants.len(),
+            held_hooks: hooks.len(),
             ..self.inner.stats.get()
         }
     }
@@ -325,9 +329,14 @@ impl Ring {
         let through = gone.entry(tenant).or_insert(generation);
         *through = (*through).max(generation);
         drop(gone);
-        let key = (tenant, generation);
-        self.inner.tenants.borrow_mut().remove(&key);
-        self.inner.refreshed.borrow_mut().remove(&key);
+        self.inner
+            .tenants
+            .borrow_mut()
+            .retain(|&(t, g), _| t != tenant || g > generation);
+        self.inner
+            .refreshed
+            .borrow_mut()
+            .retain(|&(t, g), _| t != tenant || g > generation);
         self.inner
             .hooks
             .borrow_mut()
