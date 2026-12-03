@@ -7,7 +7,7 @@ use crypto::{Secret, ratchet, seal_batch, search_key};
 use keys::file::{self, Master};
 use keys::{Clock, EVENT_DAYS, Error, MIN_GAP, MODE, State, Step, Vault};
 use rt::sim::{Config, Disk, SimDriver, check};
-use rt::{Runtime, sleep, spawn};
+use rt::{Runtime, sleep, spawn, timeout};
 
 const DIR: &str = "/keys";
 const MILLION: u32 = 1_000_000;
@@ -480,11 +480,11 @@ fn restore_checks_its_input_before_writing() {
 #[test]
 fn retention_is_durable_when_set_returns() {
     let driver = Rc::new(SimDriver::with_disk(13, quiet(), fresh(13)));
-    run(&driver, async {
+    run_retention(&driver, async {
         let mut vault = Vault::open(Path::new(DIR)).await.expect("open");
         vault.create(1, 1, 30).expect("create");
         vault.flush().await.expect("flush");
-        vault.set_retention(1, 1, 5).await.expect("retention");
+        vault.set_retention(1, 1, 60).await.expect("retention");
     });
     let states = states(&driver.crash());
     let newest = states
@@ -492,7 +492,158 @@ fn retention_is_durable_when_set_returns() {
         .filter_map(|s| s.tenants.get(&1))
         .map(|entry| entry.retention)
         .collect::<Vec<_>>();
-    assert!(newest.contains(&5), "{newest:?}");
+    assert!(newest.contains(&60), "{newest:?}");
+}
+
+fn run_retention(driver: &Rc<SimDriver>, future: impl Future<Output = ()> + 'static) {
+    run(driver, async {
+        timeout(Duration::from_secs(10), future)
+            .await
+            .expect("retention test timed out");
+    });
+}
+
+fn format_two_state() -> Vec<u8> {
+    let mut bytes = vec![2];
+    bytes.extend_from_slice(&100u32.to_le_bytes());
+    bytes.extend_from_slice(&[1; 16]);
+    bytes.extend_from_slice(&[2; 32]);
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    for (tenant, generation, retention, oldest, key, ratchet) in
+        [(1u32, 3u32, 30u16, 95u32, 3, 4), (9, 5, 60, 98, 5, 6)]
+    {
+        bytes.extend_from_slice(&tenant.to_le_bytes());
+        bytes.extend_from_slice(&generation.to_le_bytes());
+        bytes.extend_from_slice(&retention.to_le_bytes());
+        bytes.extend_from_slice(&oldest.to_le_bytes());
+        bytes.extend_from_slice(&[key; 32]);
+        bytes.extend_from_slice(&[ratchet; 32]);
+    }
+    bytes
+}
+
+fn format_three_state(schedule: [(u16, u32); 2]) -> Vec<u8> {
+    let prior = format_two_state();
+    let mut bytes = prior[..57].to_vec();
+    bytes[0] = 3;
+    let (entries, tail) = prior[57..].as_chunks::<78>();
+    assert_eq!(tail, []);
+    for (entry, (days, effective_day)) in entries.iter().zip(schedule) {
+        bytes.extend_from_slice(entry);
+        bytes.extend_from_slice(&days.to_le_bytes());
+        bytes.extend_from_slice(&effective_day.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn retention_state_format_two_migrates_without_pending_decreases() {
+    let state = State::decode(&format_two_state()).expect("decode format 2");
+    let encoded = state.encode();
+    assert_eq!(encoded[0], 3, "encoded state version");
+    assert_eq!(&encoded[..], format_three_state([(0, 0), (0, 0)]));
+}
+
+#[test]
+fn retention_state_format_three_refuses_corrupt_or_truncated_entries() {
+    let bytes = format_three_state([(5, 102), (0, 0)]);
+    let state = State::decode(&bytes).expect("decode valid format 3");
+    assert_eq!(&state.encode()[..], bytes);
+    assert_eq!(
+        State::decode(&bytes[..bytes.len() - 1]).err(),
+        Some(Error::Corrupt("state length"))
+    );
+    for invalid in [(0, 102), (5, 0), (60, 102), (3661, 102)] {
+        let corrupt = format_three_state([(5, 102), invalid]);
+        assert!(State::decode(&corrupt).is_err(), "schedule {invalid:?}");
+    }
+}
+
+#[test]
+fn retention_decrease_waits_two_days_before_shredding() {
+    let driver = Rc::new(SimDriver::new(14, quiet()));
+    run_retention(&driver, async {
+        let mut vault = Vault::init(Path::new(DIR), 100).await.expect("init");
+        vault.create(1, 1, 3).expect("create");
+        vault.flush().await.expect("flush");
+        let keys = vault.keys(1, 1).expect("keys");
+        let batch = Secret::new([8; 32]);
+        let wrap = seal_batch(&keys.today, 1, 1, 100, 0, 1, &batch).expect("wrap");
+        for _ in 0..2 {
+            vault.new_day(None, true).await.expect("new day");
+        }
+        vault.set_retention(1, 1, 1).await.expect("decrease");
+        assert!(!vault.shred(None, true).await.expect("shred on day 102"));
+        assert_eq!(vault.listed()[0].oldest, 100);
+        assert!(vault.unwrap(1, 1, &wrap).is_ok());
+        vault.new_day(None, true).await.expect("day 103");
+        assert_eq!(vault.listed()[0].oldest, 100);
+        assert!(vault.unwrap(1, 1, &wrap).is_ok());
+        vault.new_day(None, true).await.expect("day 104");
+        assert_eq!(vault.listed()[0].oldest, 103);
+        assert_eq!(vault.unwrap(1, 1, &wrap).err(), Some(Error::Gone));
+    });
+}
+
+#[test]
+fn retention_raise_or_equal_value_cancels_pending_decrease() {
+    let driver = Rc::new(SimDriver::new(15, quiet()));
+    run_retention(&driver, async {
+        let mut vault = Vault::init(Path::new(DIR), 100).await.expect("init");
+        for (tenant, days) in [(1, 4), (2, 3)] {
+            vault.create(tenant, 1, 3).expect("create");
+            vault.set_retention(tenant, 1, 1).await.expect("decrease");
+            assert_eq!(vault.keys(tenant, 1).expect("keys").retention, 3);
+            vault.set_retention(tenant, 1, days).await.expect("cancel");
+            assert_eq!(vault.keys(tenant, 1).expect("keys").retention, days);
+        }
+    });
+    let driver = Rc::new(SimDriver::with_disk(15, quiet(), driver.crash()));
+    run_retention(&driver, async {
+        let mut vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        for _ in 0..2 {
+            vault.new_day(None, true).await.expect("new day");
+        }
+        for (tenant, days) in [(1, 4), (2, 3)] {
+            let keys = vault.keys(tenant, 1).expect("keys");
+            assert_eq!((keys.retention, keys.oldest), (days, 100));
+        }
+    });
+}
+
+#[test]
+fn retention_pending_decrease_and_its_replacement_survive_restarts() {
+    let driver = Rc::new(SimDriver::new(16, quiet()));
+    run_retention(&driver, async {
+        let mut vault = Vault::init(Path::new(DIR), 100).await.expect("init");
+        for tenant in 1..=2 {
+            vault.create(tenant, 1, 4).expect("create");
+            vault.set_retention(tenant, 1, 1).await.expect("decrease");
+        }
+        vault.new_day(None, true).await.expect("day 101");
+        vault
+            .set_retention(2, 1, 2)
+            .await
+            .expect("replace decrease");
+    });
+    let driver = Rc::new(SimDriver::with_disk(16, quiet(), driver.crash()));
+    run_retention(&driver, async {
+        let mut vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        assert_eq!(vault.keys(1, 1).expect("keys").retention, 4);
+        assert_eq!(vault.keys(2, 1).expect("keys").retention, 4);
+        vault.new_day(None, false).await.expect("day 102");
+        assert_eq!(vault.keys(1, 1).expect("keys").retention, 1);
+        assert_eq!(vault.keys(2, 1).expect("keys").retention, 4);
+        assert_eq!(vault.listed()[0].oldest, 100);
+    });
+    let driver = Rc::new(SimDriver::with_disk(16, quiet(), driver.crash()));
+    run_retention(&driver, async {
+        let mut vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        assert_eq!(vault.keys(1, 1).expect("keys").retention, 1);
+        vault.new_day(None, true).await.expect("day 103");
+        let keys = vault.keys(2, 1).expect("keys");
+        assert_eq!((keys.retention, keys.oldest), (2, 101));
+    });
 }
 
 #[test]
