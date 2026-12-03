@@ -3237,7 +3237,63 @@ fn keyring_refetches_once_after_a_step_back() {
 }
 
 #[test]
-fn keyring_skips_the_cache_when_the_refetch_after_a_step_back_fails() {
+fn keyring_keeps_a_live_batch_key_after_a_step_back_with_the_vault_down() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(50, config));
+    let clock = Rc::clone(&driver);
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(&machine, KeySettings::default());
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(25), async {
+            keys_listening().await;
+            let stream = Rc::default();
+            let disconnected = Rc::new(Cell::new(false));
+            let keyring = cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected));
+            let ring = keyring.ring();
+            let (wrap, cached) = cached_batch_for_step_back(&keyring, 1).await;
+
+            sleep(Duration::from_hours(24)).await;
+            clock.jump_wall_clock(-2 * 3_600_000);
+            assert_eq!(keys::wall_day(), wrap.day);
+            disconnect_vault(&stream, &disconnected).await;
+
+            let unwraps = ring.stats().unwraps;
+            let live = keyring
+                .batch_key(1, 1, 0, 7, wrap)
+                .await
+                .expect("live batch key with the vault down");
+            assert!(Rc::ptr_eq(&live, &cached));
+            assert!(ring.get(1, 1).is_none());
+            assert_eq!(ring.stats().unwraps, unwraps);
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+#[test]
+fn keyring_refuses_a_shredded_batch_key_after_a_step_back_with_the_vault_down() {
+    batch_key_after_vault_day_advance(true, true, Unsealable::Gone);
+}
+
+#[test]
+fn keyring_retries_an_unsettled_batch_key_after_a_step_back_with_the_vault_down() {
+    batch_key_after_vault_day_advance(false, true, Unsealable::Unavailable);
+}
+
+#[test]
+fn keyring_retries_a_shredded_batch_key_when_it_has_not_seen_the_new_vault_day() {
+    batch_key_after_vault_day_advance(true, false, Unsealable::Unavailable);
+}
+
+fn batch_key_after_vault_day_advance(
+    settle_day: bool,
+    observe_vault_day: bool,
+    expected: Unsealable,
+) {
     use keys::proto::{Answer, Request};
 
     let config = Config {
@@ -3257,75 +3313,492 @@ fn keyring_skips_the_cache_when_the_refetch_after_a_step_back_fails() {
     machine.block_on(0, async move {
         timeout(Duration::from_hours(49), async {
             keys_listening().await;
-            let stream: Rc<RefCell<Option<Rc<TcpStream>>>> = Rc::default();
+            let stream = Rc::default();
             let disconnected = Rc::new(Cell::new(false));
-            let connect: Connect = {
-                let stream = Rc::clone(&stream);
-                let disconnected = Rc::clone(&disconnected);
-                Rc::new(move || {
-                    let stream = Rc::clone(&stream);
-                    let disconnected = Rc::clone(&disconnected);
-                    Box::pin(async move {
-                        if disconnected.get() {
-                            return Err(std::io::Error::from(
-                                std::io::ErrorKind::ConnectionRefused,
-                            )
-                            .into());
-                        }
-                        let connected = Rc::new(TcpStream::connect(KEYS_AT).await?);
-                        *stream.borrow_mut() = Some(Rc::clone(&connected));
-                        Ok(KeyClient::new(Cut(connected)))
-                    })
-                })
-            };
-            let keyring = Keyring::new(
-                Ring::new(connect, RingSettings::new(1)),
-                1,
-                BatchSettings::default(),
-            );
+            let keyring = cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected));
             let ring = keyring.ring();
-            ring.create(1, 1, 1).await.expect("create tenant");
-            let batch = keyring.batch(1, 1, 0, 7).await.expect("seal batch");
-            let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
-            sleep(BatchSettings::default().age).await;
-            keyring.tick();
-            let key = keyring
-                .batch_key(1, 1, 0, 7, wrap.clone())
-                .await
-                .expect("cached key");
-            assert!(Rc::ptr_eq(&key, &batch.key));
-            drop(batch);
+            let (wrap, cached) = cached_batch_for_step_back(&keyring, 1).await;
             sleep(Duration::from_hours(24)).await;
             let live = keyring
                 .batch_key(1, 1, 0, 7, wrap.clone())
                 .await
                 .expect("live day key");
+            assert!(Rc::ptr_eq(&live, &cached));
             drop(live);
-            sleep(Duration::from_hours(24)).await;
-            clock.jump_wall_clock(-2 * 3_600_000);
-            assert_eq!(keys::wall_day(), wrap.day + 1);
-            assert!(matches!(
-                ring.call(&Request::Settled { day: wrap.day }).await,
-                Ok(Answer::Done)
-            ));
+            if observe_vault_day {
+                sleep(Duration::from_hours(20)).await;
+                clock.jump_wall_clock(4 * 3_600_000);
+            } else {
+                sleep(Duration::from_hours(24)).await;
+            }
+            assert_eq!(keys::wall_day(), wrap.day + 2);
+            if observe_vault_day {
+                timeout(Duration::from_secs(30), async {
+                    while ring.day() < wrap.day + 2 {
+                        ring.fresh(1, 1).await.expect("read vault day");
+                        sleep(Duration::from_secs(1)).await;
+                    }
+                })
+                .await
+                .expect("vault day did not advance");
+            }
+            if settle_day {
+                assert!(matches!(
+                    ring.call(&Request::Settled { day: wrap.day }).await,
+                    Ok(Answer::Done)
+                ));
+                assert!(matches!(
+                    ring.call(&Request::Retention {
+                        tenant: 1,
+                        generation: 1,
+                        days: 2,
+                    })
+                    .await,
+                    Ok(Answer::Done)
+                ));
+                assert_eq!(
+                    ring.unwrap(1, 1, 0, 7, &wrap).await.err(),
+                    Some(keys::Fault::Gone)
+                );
+            } else {
+                ring.unwrap(1, 1, 0, 7, &wrap)
+                    .await
+                    .expect("unsettled batch is still live in vault");
+            }
+            if observe_vault_day {
+                let working = ring.fresh(1, 1).await.expect("read vault floor");
+                assert_eq!(working.oldest, wrap.day + u32::from(settle_day));
+                assert_eq!(working.retention, 1 + u16::from(settle_day));
+                assert_eq!(ring.day(), wrap.day + 2);
+            } else {
+                assert!(ring.day() < wrap.day + 2);
+                assert_eq!(ring.floor(1, 1).map(|floor| floor.oldest), Some(wrap.day));
+            }
+            clock.jump_wall_clock(-26 * 3_600_000);
+            assert_eq!(keys::wall_day(), wrap.day);
+            disconnect_vault(&stream, &disconnected).await;
+
+            let unwraps = ring.stats().unwraps;
             assert_eq!(
-                ring.unwrap(1, 1, 0, 7, &wrap).await.err(),
-                Some(keys::Fault::Gone)
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(expected)
             );
-            assert!(ring.day() < wrap.day + 2);
-            disconnected.set(true);
-            let first = stream.borrow_mut().take().expect("first connection");
-            first.shutdown().await.expect("cut the link");
-            sleep(Duration::from_millis(50)).await;
-            let read = keyring.batch_key(1, 1, 0, 7, wrap).await;
-            assert!(
-                read.is_err(),
-                "shredded day key served from cache while the vault is unreachable"
-            );
+            assert_eq!(ring.stats().unwraps, unwraps);
         })
         .await
         .expect("keyring test timed out");
     });
+}
+
+#[test]
+fn keyring_keeps_the_working_day_projection_when_a_refetch_fails() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(50, config));
+    let clock = Rc::clone(&driver);
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(&machine, KeySettings::default());
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(25), async {
+            keys_listening().await;
+            let stream = Rc::default();
+            let disconnected = Rc::new(Cell::new(false));
+            let keyring = cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected));
+            let ring = keyring.ring();
+            let (wrap, _cached) = cached_batch_for_step_back(&keyring, 1).await;
+            ring.create(2, 1, 1).await.expect("create second tenant");
+
+            sleep(Duration::from_hours(24)).await;
+            assert_eq!(keys::wall_day(), wrap.day + 1);
+            keyring.tick();
+            clock.jump_wall_clock(DAY_MS);
+            let working = ring.fresh(1, 1).await.expect("read working days");
+            assert_eq!(working.oldest, wrap.day);
+            assert_eq!((working.day, working.seen), (wrap.day + 1, wrap.day + 2));
+            clock.jump_wall_clock(-26 * 3_600_000);
+            assert_eq!(keys::wall_day(), wrap.day);
+            ring.fresh(2, 1).await.expect("update ring day observation");
+            assert_eq!((ring.day(), ring.day_seen()), (wrap.day + 1, wrap.day));
+            disconnect_vault(&stream, &disconnected).await;
+
+            let unwraps = ring.stats().unwraps;
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Unavailable)
+            );
+            assert!(ring.get(1, 1).is_none());
+            assert_eq!(ring.stats().unwraps, unwraps);
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+#[test]
+fn keyring_keeps_the_working_day_floor_when_a_refetch_is_cancelled() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let clock = Rc::new(SimDriver::new(50, config));
+    let machine = Rc::new(Machine::new(Rc::clone(&clock), 2, Stalls::default()));
+    keys_up(
+        &machine,
+        KeySettings {
+            tick: Duration::from_secs(10),
+            ..KeySettings::default()
+        },
+    );
+    let vault = Rc::clone(&machine);
+    machine.block_on(1, async move {
+        timeout(Duration::from_hours(49), async {
+            keys_listening().await;
+            let stream = Rc::default();
+            let disconnected = Rc::new(Cell::new(false));
+            let keyring = cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected));
+            let ring = keyring.ring();
+            let wrap = step_back_after_shredding_cached_batch(&keyring, &clock).await;
+
+            vault.pause(0, Duration::from_secs(5));
+            let opens = ring.stats().opens;
+            let mut first = keyring.batch_key(1, 1, 0, 7, wrap.clone());
+            poll_fn(|cx| {
+                assert!(first.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            timeout(Duration::from_secs(1), async {
+                while ring.stats().opens == opens {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("refetch did not start");
+            assert!(ring.get(1, 1).is_none());
+            drop(first);
+            disconnect_vault(&stream, &disconnected).await;
+
+            let unwraps = ring.stats().unwraps;
+            assert_eq!(
+                ring.floor(1, 1).map(|floor| floor.oldest),
+                Some(wrap.day + 1)
+            );
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Gone)
+            );
+            assert_eq!(ring.stats().unwraps, unwraps);
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+#[test]
+fn keyring_keeps_a_cancelled_refetch_floor_after_another_tenant_refetches() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let clock = Rc::new(SimDriver::new(50, config));
+    let machine = Machine::new(Rc::clone(&clock), 1, Stalls::default());
+    keys_up(
+        &machine,
+        KeySettings {
+            tick: Duration::from_secs(10),
+            ..KeySettings::default()
+        },
+    );
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(49), async {
+            keys_listening().await;
+            let stream = Rc::default();
+            let disconnected = Rc::new(Cell::new(false));
+            let keyring = cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected));
+            let ring = keyring.ring();
+            let wrap = step_back_after_shredding_cached_batch(&keyring, &clock).await;
+            ring.create(2, 1, 2).await.expect("create second tenant");
+            let other = keyring.batch(2, 1, 0, 8).await.expect("seal other batch");
+            let other_wrap = Wrap::decode(&other.wrap).expect("decode other wrap");
+            disconnect_vault(&stream, &disconnected).await;
+
+            let unavailable = ring.stats().unavailable;
+            let mut first = keyring.batch_key(1, 1, 0, 7, wrap.clone());
+            poll_fn(|cx| {
+                assert!(first.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert!(ring.get(1, 1).is_none());
+            drop(first);
+            timeout(Duration::from_secs(1), async {
+                while ring.stats().unavailable == unavailable {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("cancelled refetch did not fail");
+
+            disconnected.set(false);
+            sleep(RingSettings::new(1).retry).await;
+            let opens = ring.stats().opens;
+            keyring
+                .batch_key(2, 1, 0, 8, other_wrap)
+                .await
+                .expect("refetch for second tenant");
+            assert_eq!(ring.stats().opens, opens + 1);
+            assert!(ring.get(1, 1).is_none());
+            disconnect_vault(&stream, &disconnected).await;
+
+            let stats = ring.stats();
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Gone)
+            );
+            assert_eq!(ring.stats().opens, stats.opens);
+            assert_eq!(ring.stats().unwraps, stats.unwraps);
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+#[test]
+fn keyring_keeps_the_working_day_floor_when_oldest_refetch_fails() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let clock = Rc::new(SimDriver::new(50, config));
+    let machine = Machine::new(Rc::clone(&clock), 1, Stalls::default());
+    keys_up(
+        &machine,
+        KeySettings {
+            tick: Duration::from_secs(10),
+            ..KeySettings::default()
+        },
+    );
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(49), async {
+            keys_listening().await;
+            let stream = Rc::default();
+            let disconnected = Rc::new(Cell::new(false));
+            let keyring = cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected));
+            let ring = keyring.ring();
+            let wrap = step_back_after_shredding_cached_batch(&keyring, &clock).await;
+            disconnect_vault(&stream, &disconnected).await;
+
+            assert_eq!(
+                keyring.oldest(1, 1).await.err(),
+                Some(KeyError::Unavailable)
+            );
+            assert!(ring.get(1, 1).is_none());
+            let unwraps = ring.stats().unwraps;
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Gone)
+            );
+            assert_eq!(ring.stats().unwraps, unwraps);
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+async fn step_back_after_shredding_cached_batch(keyring: &Keyring, clock: &SimDriver) -> Wrap {
+    use keys::proto::{Answer, Request};
+
+    let ring = keyring.ring();
+    let (wrap, _cached) = cached_batch_for_step_back(keyring, 2).await;
+    assert!(matches!(
+        ring.call(&Request::Retention {
+            tenant: 1,
+            generation: 1,
+            days: 1,
+        })
+        .await,
+        Ok(Answer::Done)
+    ));
+    assert!(matches!(
+        ring.call(&Request::Settled { day: wrap.day }).await,
+        Ok(Answer::Done)
+    ));
+
+    sleep(Duration::from_hours(48)).await;
+    let working = ring.fresh(1, 1).await.expect("read vault floor");
+    assert_eq!(working.oldest, wrap.day + 1);
+    clock.jump_wall_clock(-48 * 3_600_000);
+    assert_eq!(keys::wall_day(), wrap.day);
+    wrap
+}
+
+#[test]
+fn keyring_keeps_the_floor_after_working_is_evicted_and_the_mark_resets() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let clock = Rc::new(SimDriver::new(50, config));
+    let machine = Machine::new(Rc::clone(&clock), 1, Stalls::default());
+    keys_up(
+        &machine,
+        KeySettings {
+            tick: Duration::from_secs(10),
+            ..KeySettings::default()
+        },
+    );
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(49), async {
+            keys_listening().await;
+            let stream = Rc::default();
+            let disconnected = Rc::new(Cell::new(false));
+            let settings = RingSettings {
+                tenants: 1,
+                ..RingSettings::new(1)
+            };
+            let keyring = Keyring::new(
+                cut_ring(Rc::clone(&stream), Rc::clone(&disconnected), settings),
+                30,
+                BatchSettings::default(),
+            );
+            let ring = keyring.ring();
+            let wrap = step_back_after_shredding_cached_batch(&keyring, &clock).await;
+            assert_eq!(ring.floor(1, 1).expect("tenant floor").oldest, wrap.day + 1);
+            ring.create(2, 1, 3).await.expect("create second tenant");
+            let other = keyring.batch(2, 1, 0, 8).await.expect("seal other batch");
+            let other_wrap = Wrap::decode(&other.wrap).expect("decode other wrap");
+            assert!(ring.get(1, 1).is_none());
+            assert_eq!(
+                ring.floor(1, 1).expect("retained floor").oldest,
+                wrap.day + 1
+            );
+
+            let opens = ring.stats().opens;
+            keyring
+                .batch_key(2, 1, 0, 8, other_wrap)
+                .await
+                .expect("refetch for second tenant");
+            assert_eq!(ring.stats().opens, opens + 1);
+            assert!(ring.get(1, 1).is_none());
+            disconnect_vault(&stream, &disconnected).await;
+
+            let unwraps = ring.stats().unwraps;
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Gone)
+            );
+            assert_eq!(ring.stats().unwraps, unwraps);
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+#[test]
+fn keyring_retries_a_batch_key_blocked_by_local_time_with_the_vault_down() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(50, config));
+    let clock = Rc::clone(&driver);
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(&machine, KeySettings::default());
+    machine.block_on(0, async move {
+        timeout(Duration::from_secs(120), async {
+            keys_listening().await;
+            let stream = Rc::default();
+            let disconnected = Rc::new(Cell::new(false));
+            let keyring = cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected));
+            let ring = keyring.ring();
+            let (wrap, _cached) = cached_batch_for_step_back(&keyring, 1).await;
+
+            clock.jump_wall_clock(3 * DAY_MS);
+            assert_eq!(keys::wall_day(), wrap.day + 3);
+            keyring.tick();
+            clock.jump_wall_clock(-3 * DAY_MS);
+            assert_eq!(keys::wall_day(), wrap.day);
+            ring.unwrap(1, 1, 0, 7, &wrap).await.expect("live in vault");
+            assert_eq!(ring.day(), wrap.day);
+            disconnect_vault(&stream, &disconnected).await;
+
+            let unwraps = ring.stats().unwraps;
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap.clone()).await.err(),
+                Some(Unsealable::Unavailable)
+            );
+            assert_eq!(ring.stats().unwraps, unwraps);
+
+            clock.jump_wall_clock(2 * DAY_MS);
+            assert_eq!(keys::wall_day(), wrap.day + 2);
+            assert_eq!(ring.day(), wrap.day);
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Unavailable)
+            );
+            assert_eq!(ring.stats().unwraps, unwraps);
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+async fn cached_batch_for_step_back(keyring: &Keyring, retention: u16) -> (Wrap, Rc<BatchKey>) {
+    keyring
+        .ring()
+        .create(1, 1, retention)
+        .await
+        .expect("create tenant");
+    let batch = keyring.batch(1, 1, 0, 7).await.expect("seal batch");
+    let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+    sleep(BatchSettings::default().age).await;
+    keyring.tick();
+    let cached = keyring
+        .batch_key(1, 1, 0, 7, wrap.clone())
+        .await
+        .expect("cached key");
+    assert!(Rc::ptr_eq(&cached, &batch.key));
+    (wrap, cached)
+}
+
+async fn disconnect_vault(stream: &RefCell<Option<Rc<TcpStream>>>, disconnected: &Cell<bool>) {
+    disconnected.set(true);
+    let first = stream.borrow_mut().take().expect("first connection");
+    first.shutdown().await.expect("cut the link");
+    sleep(Duration::from_millis(50)).await;
+}
+
+fn cut_keyring(
+    stream: Rc<RefCell<Option<Rc<TcpStream>>>>,
+    disconnected: Rc<Cell<bool>>,
+) -> Keyring {
+    Keyring::new(
+        cut_ring(stream, disconnected, RingSettings::new(1)),
+        30,
+        BatchSettings::default(),
+    )
+}
+
+fn cut_ring(
+    stream: Rc<RefCell<Option<Rc<TcpStream>>>>,
+    disconnected: Rc<Cell<bool>>,
+    settings: RingSettings,
+) -> Ring {
+    let connect: Connect = Rc::new(move || {
+        let stream = Rc::clone(&stream);
+        let disconnected = Rc::clone(&disconnected);
+        Box::pin(async move {
+            if disconnected.get() {
+                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
+            }
+            let connected = Rc::new(TcpStream::connect(KEYS_AT).await?);
+            *stream.borrow_mut() = Some(Rc::clone(&connected));
+            Ok(KeyClient::new(Cut(connected)))
+        })
+    });
+    Ring::new(connect, settings)
 }
 
 struct Cut(Rc<TcpStream>);
@@ -3477,12 +3950,14 @@ fn keyring_refuses_cached_batch_keys_after_a_peer_ring_fails() {
             assert_eq!(a.ring().hello().await, Err(keys::Error::Changed));
             assert!(b.ring().failed());
             assert!(b.ring().stats().held_tenants > 0);
+            assert!(b.ring().stats().held_floors > 0);
             assert_eq!(
                 b.batch_key(1, 1, 0, 7, wrap).await.err(),
                 Some(Unsealable::Failed)
             );
             assert_eq!(b.batch_counts().2, 0);
             assert_eq!(b.ring().stats().held_tenants, 0);
+            assert_eq!(b.ring().stats().held_floors, 0);
         })
         .await
         .expect("keyring group failure test timed out");

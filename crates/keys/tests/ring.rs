@@ -12,7 +12,7 @@ use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use crypto::{BatchKey, DkimAlg, Plain, Secret, Wrap, seal_batch};
 use keys::proto::{Answer, Frames, Request};
 use keys::{
-    Audit, BatchSettings, Batches, Client, Connect, EVENT_DAYS, Error, Fault, Group, Ring,
+    Audit, BatchSettings, Batches, Client, Connect, EVENT_DAYS, Error, Fault, Floor, Group, Ring,
     RingSettings, Server, Settings, Vault, wall_day,
 };
 use rt::sim::{Config, SimDriver};
@@ -105,12 +105,47 @@ enum Fake {
     Silent,
     Closes,
     Answers(u32, u8),
+    MovesOldest(Rc<Cell<u32>>),
+    HoldsUnwrap {
+        started: rt::Sender<()>,
+        finish: Rc<Cell<Option<rt::Receiver<()>>>>,
+    },
     DelaysRetention,
     CrossesMidnight(Rc<SimDriver>),
     CrossesForceTime(Rc<SimDriver>),
 }
 
 impl Fake {
+    fn keys_answer(&self) -> Answer {
+        let (day, oldest, count, retention) = match self {
+            Self::Answers(oldest, count) => (DAY, *oldest, *count, 30),
+            Self::MovesOldest(oldest) => {
+                let oldest = oldest.get();
+                let count = u8::try_from(DAY + 2 - oldest).expect("search count");
+                (DAY, oldest, count, 30)
+            }
+            Self::CrossesMidnight(driver) => {
+                assert_eq!(wall_day(), DAY);
+                driver.jump_wall_clock(10_000);
+                (DAY + 1, DAY + 1, 2, 30)
+            }
+            Self::CrossesForceTime(_) => (DAY, DAY - 2, 4, 1),
+            _ => (DAY, DAY, 2, 30),
+        };
+        Answer::Keys {
+            day,
+            oldest,
+            retention,
+            version: 1,
+            data: Secret::new([5; 32]),
+            hash: Secret::new([6; 16]),
+            ret: Secret::new([0x52; 16]),
+            today: [7; 32],
+            tomorrow: [8; 32],
+            search: (0..count).map(|n| Secret::new([n; 16])).collect(),
+        }
+    }
+
     fn closes_after(&self, answer: &Answer) -> bool {
         matches!(self, Self::Closes)
             && matches!(
@@ -131,6 +166,7 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
             let closed = Rc::clone(&counted);
             let mode = mode.clone();
             spawn(async move {
+                let stream = Rc::new(stream);
                 let mut frames = Frames::default();
                 let mut greeted = false;
                 loop {
@@ -156,28 +192,7 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                             Ok(Request::Open { .. } | Request::Create { .. })
                                 if !matches!(mode, Fake::Silent) =>
                             {
-                                let (day, oldest, count, retention) = match &mode {
-                                    Fake::Answers(oldest, count) => (DAY, *oldest, *count, 30),
-                                    Fake::CrossesMidnight(driver) => {
-                                        assert_eq!(wall_day(), DAY);
-                                        driver.jump_wall_clock(10_000);
-                                        (DAY + 1, DAY + 1, 2, 30)
-                                    }
-                                    Fake::CrossesForceTime(_) => (DAY, DAY - 2, 4, 1),
-                                    _ => (DAY, DAY, 2, 30),
-                                };
-                                Answer::Keys {
-                                    day,
-                                    oldest,
-                                    retention,
-                                    version: 1,
-                                    data: Secret::new([5; 32]),
-                                    hash: Secret::new([6; 16]),
-                                    ret: Secret::new([0x52; 16]),
-                                    today: [7; 32],
-                                    tomorrow: [8; 32],
-                                    search: (0..count).map(|n| Secret::new([n; 16])).collect(),
-                                }
+                                mode.keys_answer()
                             }
                             Ok(Request::Retention { .. })
                                 if matches!(mode, Fake::DelaysRetention) =>
@@ -185,10 +200,19 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                                 sleep(RETENTION_DELAY).await;
                                 Answer::Done
                             }
+                            Ok(Request::Retention { .. })
+                                if matches!(mode, Fake::MovesOldest(_)) =>
+                            {
+                                Answer::Refused(Error::Busy)
+                            }
                             Ok(Request::Hook { .. } | Request::Unwrap { .. })
                                 if matches!(mode, Fake::Closes) =>
                             {
                                 Answer::Key(Secret::new([9; 32]))
+                            }
+                            Ok(Request::Unwrap { .. }) => {
+                                hold_unwrap(&mode, &stream, id);
+                                continue;
                             }
                             Ok(Request::DkimNew { .. }) if matches!(mode, Fake::Closes) => {
                                 Answer::Dkim {
@@ -201,15 +225,12 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                             }
                             _ => continue,
                         };
-                        let mut out = Plain::with_capacity(answer.size());
-                        answer.encode(id, &mut out);
                         if let (Fake::CrossesForceTime(driver), Answer::Keys { .. }) =
                             (&mode, &answer)
                         {
                             driver.jump_wall_clock(10_000);
                         }
-                        let (written, _) = stream.write_all(Buf::from_slice(&out)).await;
-                        written.expect("write");
+                        write_fake_answer(&stream, id, &answer).await;
                         if mode.closes_after(&answer) {
                             drop(stream.shutdown().await);
                         }
@@ -219,6 +240,28 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
         }
     });
     closed
+}
+
+fn hold_unwrap(mode: &Fake, stream: &Rc<TcpStream>, id: u32) {
+    if let Fake::HoldsUnwrap { started, finish } = mode {
+        let mut finish = finish.take().expect("unwrap gate");
+        let stream = Rc::clone(stream);
+        started.send(()).expect("unwrap started");
+        spawn(async move {
+            rt::timeout(Duration::from_secs(5), finish.recv())
+                .await
+                .expect("unwrap gate timed out")
+                .expect("finish unwrap");
+            write_fake_answer(&stream, id, &Answer::Key(Secret::new([9; 32]))).await;
+        });
+    }
+}
+
+async fn write_fake_answer(stream: &TcpStream, id: u32, answer: &Answer) {
+    let mut out = Plain::with_capacity(answer.size());
+    answer.encode(id, &mut out);
+    let (written, _) = stream.write_all(Buf::from_slice(&out)).await;
+    written.expect("write");
 }
 
 #[test]
@@ -361,6 +404,195 @@ fn a_tenant_forgotten_during_fresh_is_gone_and_not_cached() {
         })
         .await
         .expect("fresh test timed out");
+    });
+}
+
+#[test]
+fn floor_survives_fresh_failing_with_the_vault_down() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Closes,
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2, 3]).0, settings());
+            ring.open(4, 1).await.expect("open");
+            let floor = Floor {
+                oldest: DAY,
+                retention: 30,
+                day: DAY,
+                seen: DAY,
+            };
+            assert_eq!(ring.floor(4, 1), Some(floor));
+            assert_eq!(ring.fresh(4, 1).await.err(), Some(Fault::Unavailable));
+            assert!(ring.get(4, 1).is_none());
+            assert_eq!(ring.floor(4, 1), Some(floor));
+        })
+        .await
+        .expect("fresh with vault down timed out");
+    });
+}
+
+#[test]
+fn floor_keeps_the_higher_oldest_after_refetch() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let oldest = Rc::new(Cell::new(DAY));
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::MovesOldest(Rc::clone(&oldest)),
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            ring.open(4, 1).await.expect("open");
+            let floor = ring.floor(4, 1).expect("initial floor");
+            assert_eq!(floor.oldest, DAY);
+
+            oldest.set(DAY - 1);
+            assert_eq!(ring.fresh(4, 1).await.expect("fresh").oldest, DAY - 1);
+            assert_eq!(ring.floor(4, 1), Some(floor));
+        })
+        .await
+        .expect("refetch with lower oldest timed out");
+    });
+}
+
+#[test]
+fn floor_refuses_unwrap_before_sending_with_the_vault_down() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Closes,
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2, 3]).0, settings());
+            let working = ring.open(4, 1).await.expect("open");
+            assert_eq!(working.oldest, DAY);
+            assert_eq!(ring.fresh(4, 1).await.err(), Some(Fault::Unavailable));
+            let wrap = seal_batch(&working.today, 4, 1, DAY - 1, 2, 77, &Secret::new([3; 32]))
+                .expect("wrap");
+
+            let stats = ring.stats();
+            assert_eq!(
+                ring.unwrap(4, 1, 2, 77, &wrap).await.err(),
+                Some(Fault::Gone)
+            );
+            assert_eq!(ring.stats().gone, stats.gone + 1);
+            assert_eq!(ring.stats().unwraps, stats.unwraps);
+        })
+        .await
+        .expect("unwrap with the vault down timed out");
+    });
+}
+
+#[test]
+fn floor_learned_during_create_survives_retention_failure() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let oldest = Rc::new(Cell::new(DAY - 1));
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::MovesOldest(Rc::clone(&oldest)),
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            let working = ring.open(4, 1).await.expect("open");
+            assert_eq!(ring.floor(4, 1).expect("initial floor").oldest, DAY - 1);
+            let wrap = seal_batch(&working.today, 4, 1, DAY - 1, 2, 77, &Secret::new([3; 32]))
+                .expect("wrap");
+
+            oldest.set(DAY);
+            assert_eq!(ring.create(4, 1, 30).await, Err(Fault::Busy));
+            let unwraps = ring.stats().unwraps;
+            assert_eq!(
+                ring.unwrap(4, 1, 2, 77, &wrap).await.err(),
+                Some(Fault::Gone)
+            );
+            assert_eq!(ring.stats().unwraps, unwraps);
+            assert_eq!(ring.floor(4, 1).expect("raised floor").oldest, DAY);
+        })
+        .await
+        .expect("create with failed retention timed out");
+    });
+}
+
+#[test]
+fn floor_is_forgotten_through_the_requested_generation() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Answers(DAY, 2),
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            for (tenant, generation) in [(4, 1), (4, 2), (4, 3), (5, 1)] {
+                ring.open(tenant, generation).await.expect("open");
+                assert!(ring.floor(tenant, generation).is_some());
+            }
+
+            ring.forget(4, 2);
+            assert_eq!(ring.floor(4, 1), None);
+            assert_eq!(ring.floor(4, 2), None);
+            assert!(ring.floor(4, 3).is_some());
+            assert!(ring.floor(5, 1).is_some());
+        })
+        .await
+        .expect("forget floors timed out");
+    });
+}
+
+#[test]
+fn floor_learned_during_unwrap_rejects_the_answer() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let (started, mut unwrapping) = rt::channel();
+            let (finish, release) = rt::channel();
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::HoldsUnwrap {
+                    started,
+                    finish: Rc::new(Cell::new(Some(release))),
+                },
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            let wrap = Wrap {
+                day: DAY - 1,
+                shard: 2,
+                generation: 1,
+                enc: [0; 32],
+                sealed: [0; 32 + crypto::TAG],
+            };
+            let pending = {
+                let ring = ring.clone();
+                spawn(async move { ring.unwrap(4, 1, 2, 77, &wrap).await })
+            };
+            unwrapping.recv().await.expect("unwrap request received");
+            assert_eq!(ring.floor(4, 1), None);
+            ring.open(4, 1).await.expect("open");
+            assert_eq!(ring.floor(4, 1).expect("new floor").oldest, DAY);
+
+            finish.send(()).expect("release unwrap");
+            assert_eq!(pending.await.err(), Some(Fault::Gone));
+            assert_eq!(ring.stats().gone, 1);
+        })
+        .await
+        .expect("unwrap with a new floor timed out");
     });
 }
 
@@ -1169,6 +1401,7 @@ fn a_changed_naming_key_fails_the_ring_for_good() {
         assert!(ring.ids().is_some());
         sleep(Duration::from_millis(200)).await;
         assert!(ring.get(4, 1).is_some());
+        assert!(ring.stats().held_floors > 0);
         rt::timeout(Duration::from_secs(5), async {
             let reconnecting = ring.clone();
             let opening = spawn(async move { reconnecting.open(4, 2).await });
@@ -1189,6 +1422,7 @@ fn a_changed_naming_key_fails_the_ring_for_good() {
         assert!(ring.system().is_none());
         assert!(ring.ids().is_none());
         assert!(ring.get(4, 1).is_none());
+        assert_eq!(ring.stats().held_floors, 0);
         assert_eq!(ring.open(4, 1).await.err(), Some(Fault::Failed));
         sleep(Duration::from_secs(10)).await;
         assert_eq!(ring.open(4, 1).await.err(), Some(Fault::Failed));

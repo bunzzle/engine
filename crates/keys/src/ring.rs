@@ -64,6 +64,14 @@ pub struct Working {
     pub seen: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Floor {
+    pub oldest: u32,
+    pub retention: u16,
+    pub day: u32,
+    pub seen: u32,
+}
+
 #[derive(Clone, Default)]
 pub struct SearchKeys {
     first: u32,
@@ -170,6 +178,7 @@ pub struct RingStats {
     pub tenants: CacheStats,
     pub hooks: CacheStats,
     pub held_tenants: usize,
+    pub held_floors: usize,
     pub held_hooks: usize,
     pub gone_hooks: usize,
 }
@@ -202,6 +211,7 @@ struct Inner {
     day_seen: Cell<u32>,
     failed: Cell<bool>,
     tenants: RefCell<Cache<(u32, u32), Working>>,
+    floors: RefCell<HashMap<(u32, u32), Floor>>,
     hooks: RefCell<Cache<HookKey, Arc<Secret<32>>>>,
     hooking: RefCell<HashMap<HookKey, HookWaiters>>,
     hook_calls: RefCell<HashMap<(u32, u32), usize>>,
@@ -277,6 +287,7 @@ impl Ring {
                 day_seen: Cell::new(0),
                 failed: Cell::new(false),
                 tenants: RefCell::new(Cache::new(settings.tenants)),
+                floors: RefCell::new(HashMap::new()),
                 hooks: RefCell::new(Cache::new(settings.hooks)),
                 hooking: RefCell::new(HashMap::new()),
                 hook_calls: RefCell::new(HashMap::new()),
@@ -303,6 +314,7 @@ impl Ring {
         }
         self.inner.failed.set(true);
         self.inner.tenants.borrow_mut().clear();
+        self.inner.floors.borrow_mut().clear();
         self.inner.hooks.borrow_mut().clear();
         if let Link::Up(client) = self.inner.link.replace(Link::Down {
             retry_at: Instant::default(),
@@ -364,6 +376,7 @@ impl Ring {
             tenants: tenants.stats(),
             hooks: hooks.stats(),
             held_tenants: tenants.len(),
+            held_floors: self.inner.floors.borrow().len(),
             held_hooks: hooks.len(),
             gone_hooks: self.inner.hooks_gone.borrow().len(),
             ..self.inner.stats.get()
@@ -382,6 +395,10 @@ impl Ring {
         drop(gone);
         self.inner
             .tenants
+            .borrow_mut()
+            .retain(|&(t, g), _| t != tenant || g > generation);
+        self.inner
+            .floors
             .borrow_mut()
             .retain(|&(t, g), _| t != tenant || g > generation);
         self.inner
@@ -448,14 +465,60 @@ impl Ring {
         if self.failed() || self.forgotten(tenant, generation) {
             return None;
         }
-        let mut tenants = self.inner.tenants.borrow_mut();
-        let mut working = tenants.get(&(tenant, generation))?;
+        let key = (tenant, generation);
+        let mut working = self.inner.tenants.borrow_mut().get(&key)?;
         if self.trim_search_keys(&mut working, rt::wall_ms()) {
-            tenants.put((tenant, generation), working.clone());
-            drop(tenants);
+            self.cache_working(key, working.clone());
             self.count(|s| s.search_evicted += 1);
         }
         Some(working)
+    }
+
+    pub fn floor(&self, tenant: u32, generation: u32) -> Option<Floor> {
+        if self.failed() {
+            return None;
+        }
+        self.inner
+            .floors
+            .borrow()
+            .get(&(tenant, generation))
+            .copied()
+    }
+
+    fn check_wrap_floor(&self, tenant: u32, generation: u32, day: u32) -> Result<(), Fault> {
+        if self
+            .floor(tenant, generation)
+            .is_some_and(|floor| day < floor.oldest)
+        {
+            self.count(|s| s.gone += 1);
+            return Err(Fault::Gone);
+        }
+        Ok(())
+    }
+
+    fn record_floor(&self, key: (u32, u32), working: &Working) {
+        let floor = Floor {
+            oldest: working.oldest,
+            retention: working.retention,
+            day: working.day,
+            seen: working.seen,
+        };
+        self.inner
+            .floors
+            .borrow_mut()
+            .entry(key)
+            .and_modify(|previous| {
+                previous.oldest = previous.oldest.max(floor.oldest);
+                previous.retention = previous.retention.min(floor.retention);
+                (previous.day, previous.seen) =
+                    (previous.day, previous.seen).max((floor.day, floor.seen));
+            })
+            .or_insert(floor);
+    }
+
+    fn cache_working(&self, key: (u32, u32), working: Working) {
+        self.record_floor(key, &working);
+        self.inner.tenants.borrow_mut().put(key, working);
     }
 
     fn trim_search_keys(&self, working: &mut Working, wall_ms: u64) -> bool {
@@ -500,7 +563,7 @@ impl Ring {
                 } else if ring.forgotten(tenant, generation) {
                     result = Err(Fault::Gone);
                 } else if let Ok(working) = &result {
-                    ring.inner.tenants.borrow_mut().put(key, working.clone());
+                    ring.cache_working(key, working.clone());
                 }
                 let waiting = ring.inner.opening.borrow_mut().remove(&key);
                 for waiter in waiting.unwrap_or_default() {
@@ -590,7 +653,7 @@ impl Ring {
                 return Err(Fault::Gone);
             }
             if let Ok(working) = &result {
-                ring.inner.tenants.borrow_mut().put(key, working.clone());
+                ring.cache_working(key, working.clone());
             }
             result
         })
@@ -640,11 +703,9 @@ impl Ring {
         let ring = self.clone();
         rt::spawn(async move {
             match ring.fetch(tenant, generation, true).await {
-                Ok(working) if !ring.failed() && !ring.forgotten(tenant, generation) => ring
-                    .inner
-                    .tenants
-                    .borrow_mut()
-                    .put((tenant, generation), working),
+                Ok(working) if !ring.failed() && !ring.forgotten(tenant, generation) => {
+                    ring.cache_working((tenant, generation), working);
+                }
                 Ok(_) => {}
                 Err(_) => {
                     ring.inner
@@ -674,6 +735,7 @@ impl Ring {
             self.count(|s| s.refused += 1);
             return Err(Fault::Failed);
         }
+        self.check_wrap_floor(tenant, generation, wrap.day)?;
         let key = (tenant, generation, shard, id);
         let (reply, mut answer) = rt::channel();
         let first = {
@@ -720,6 +782,7 @@ impl Ring {
         }
         let secret = self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))?;
         self.live(tenant, generation)?;
+        self.check_wrap_floor(tenant, generation, wrap.day)?;
         Ok(secret)
     }
 
@@ -733,6 +796,9 @@ impl Ring {
         };
         let asked = wall_day();
         let mut working = self.answered(tenant, generation, asked, self.call(&request).await)?;
+        self.live(tenant, generation)?;
+        let key = (tenant, generation);
+        self.record_floor(key, &working);
         let request = Request::Retention {
             tenant,
             generation,
@@ -747,10 +813,7 @@ impl Ring {
         self.live(tenant, generation)?;
         if !self.failed() {
             working.retention = retention;
-            self.inner
-                .tenants
-                .borrow_mut()
-                .put((tenant, generation), working);
+            self.cache_working(key, working);
         }
         Ok(())
     }

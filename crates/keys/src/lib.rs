@@ -21,7 +21,8 @@ pub use clock::{Clock, MIN_GAP, Step};
 pub use error::Error;
 pub use limit::{Limits, Rate};
 pub use ring::{
-    Connect, Connecting, Fault, Group, Ring, RingSettings, RingStats, SearchKeys, Working, wall_day,
+    Connect, Connecting, Fault, Floor, Group, Ring, RingSettings, RingStats, SearchKeys, Working,
+    wall_day,
 };
 pub use server::{Server, Settings, Stats, Stream};
 pub use signers::Signers;
