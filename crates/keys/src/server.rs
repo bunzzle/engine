@@ -197,6 +197,7 @@ fn keys_answer(keys: Keys) -> Answer {
         day: keys.day,
         oldest: keys.oldest,
         retention: keys.retention,
+        pending_retention: keys.pending_retention,
         version: keys.version,
         data: keys.data,
         hash: keys.hash,
@@ -304,25 +305,21 @@ impl Core {
                 tenant,
                 generation,
                 days,
-            } => match self.vault.set_retention(tenant, generation, days).await {
-                Ok(()) => {
-                    self.audit
-                        .note(Op::Retention, tenant, generation, u32::from(days));
-                    Answer::Done
-                }
-                Err(error) => self.refused(error),
-            },
-            Request::Settled { day } => {
-                self.settled = Some(self.settled.map_or(day, |known| known.max(day)));
-                if self.force_at.is_some() {
-                    match self.vault.shred(self.settled, false).await {
-                        Ok(true) => self.audit.note(Op::Shred, 0, 0, self.vault.day()),
-                        Ok(false) => {}
-                        Err(error) => return Some(self.refused(error)),
-                    }
-                }
-                Answer::Done
             }
+            | Request::RetentionKeys {
+                tenant,
+                generation,
+                days,
+            } => {
+                self.retention(
+                    tenant,
+                    generation,
+                    days,
+                    matches!(request, Request::RetentionKeys { .. }),
+                )
+                .await
+            }
+            Request::Settled { day } => self.settle(day).await,
             Request::DkimNew { .. } | Request::Load { .. } | Request::Sign { .. } => {
                 return self.dkim_call(request, reply);
             }
@@ -349,6 +346,39 @@ impl Core {
             }
         };
         Some(answer)
+    }
+
+    async fn retention(
+        &mut self,
+        tenant: u32,
+        generation: u32,
+        days: u16,
+        reply_with_keys: bool,
+    ) -> Answer {
+        if let Err(error) = self.vault.set_retention(tenant, generation, days).await {
+            return self.refused(error);
+        }
+        self.audit
+            .note(Op::Retention, tenant, generation, u32::from(days));
+        if !reply_with_keys {
+            return Answer::Done;
+        }
+        match self.vault.keys(tenant, generation) {
+            Ok(keys) => keys_answer(keys),
+            Err(error) => self.refused(error),
+        }
+    }
+
+    async fn settle(&mut self, day: u32) -> Answer {
+        self.settled = Some(self.settled.map_or(day, |known| known.max(day)));
+        if self.force_at.is_some() {
+            match self.vault.shred(self.settled, false).await {
+                Ok(true) => self.audit.note(Op::Shred, 0, 0, self.vault.day()),
+                Ok(false) => {}
+                Err(error) => return self.refused(error),
+            }
+        }
+        Answer::Done
     }
 
     fn hook(&mut self, tenant: u32, generation: u32, hook: u32, version: u8) -> Answer {

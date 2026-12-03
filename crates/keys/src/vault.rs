@@ -9,6 +9,7 @@ use crypto::{
 use rt::{Buf, File, OpenOptions};
 
 use crate::file::{self, MASTER, Master};
+use crate::state::{LOWERING_DELAY_DAYS, PendingRetention};
 use crate::{Entry, Error, State};
 
 pub const VERSION: u8 = 1;
@@ -32,6 +33,7 @@ pub struct Keys {
     pub day: u32,
     pub oldest: u32,
     pub retention: u16,
+    pub pending_retention: Option<PendingRetention>,
     pub data: Secret<32>,
     pub version: u8,
     pub hash: Secret<16>,
@@ -310,6 +312,7 @@ impl Vault {
         let entry = Entry {
             generation,
             retention,
+            pending_retention: None,
             oldest: self.state.day,
             key: Secret::random()?,
             ratchet: Secret::random()?,
@@ -330,9 +333,23 @@ impl Vault {
         if days == 0 || days > MAX_RETENTION {
             return Err(Error::Retention);
         }
+        let day = self.state.day;
         let entry = self.entry_mut(tenant, generation)?;
-        if entry.retention != days {
-            entry.retention = days;
+        let pending_retention = if days < entry.retention {
+            match entry.pending_retention {
+                Some(pending) if pending.days == days => Some(pending),
+                _ => Some(PendingRetention {
+                    days,
+                    effective_day: day.checked_add(LOWERING_DELAY_DAYS).ok_or(Error::Bad)?,
+                }),
+            }
+        } else {
+            None
+        };
+        let retention = entry.retention.max(days);
+        if (entry.retention, entry.pending_retention) != (retention, pending_retention) {
+            entry.retention = retention;
+            entry.pending_retention = pending_retention;
             self.dirty = true;
         }
         self.flush().await
@@ -355,6 +372,7 @@ impl Vault {
             day,
             oldest: entry.oldest,
             retention: entry.retention,
+            pending_retention: entry.pending_retention,
             data: root.data_secret(generation, VERSION),
             version: VERSION,
             hash: root.hash_key(generation),
@@ -478,18 +496,29 @@ impl Vault {
 
     pub async fn shred(&mut self, settled: Option<u32>, force: bool) -> Result<bool, Error> {
         self.check()?;
-        if !self.advance(settled, force) {
-            return Ok(false);
+        let (shredded, retention_changed) = self.advance(settled, force);
+        if shredded {
+            self.chains.borrow_mut().clear();
+            self.rotate().await?;
+        } else if retention_changed {
+            self.flush().await?;
         }
-        self.chains.borrow_mut().clear();
-        self.rotate().await?;
-        Ok(true)
+        Ok(shredded)
     }
 
-    fn advance(&mut self, settled: Option<u32>, force: bool) -> bool {
+    fn advance(&mut self, settled: Option<u32>, force: bool) -> (bool, bool) {
         let day = self.state.day;
-        let mut moved = false;
+        let mut shredded = false;
+        let mut retention_changed = false;
         for entry in self.state.tenants.values_mut() {
+            if let Some(pending) = entry.pending_retention
+                && day >= pending.effective_day
+            {
+                entry.retention = pending.days;
+                entry.pending_retention = None;
+                retention_changed = true;
+                self.dirty = true;
+            }
             let target = day.saturating_sub(u32::from(entry.retention));
             let allowed = if force {
                 target
@@ -501,10 +530,10 @@ impl Vault {
             if allowed > entry.oldest {
                 entry.ratchet = ratchet(&entry.ratchet, allowed - entry.oldest);
                 entry.oldest = allowed;
-                moved = true;
+                shredded = true;
             }
         }
-        moved
+        (shredded, retention_changed)
     }
 
     fn check(&self) -> Result<(), Error> {

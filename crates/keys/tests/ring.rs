@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::future::poll_fn;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::pin::pin;
@@ -12,8 +13,8 @@ use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use crypto::{BatchKey, DkimAlg, Plain, Secret, Wrap, seal_batch};
 use keys::proto::{Answer, Frames, Request};
 use keys::{
-    Audit, BatchSettings, Batches, Client, Connect, EVENT_DAYS, Error, Fault, Floor, Group, Ring,
-    RingSettings, Server, Settings, Vault, wall_day,
+    Audit, BatchSettings, Batches, Client, Connect, EVENT_DAYS, Error, Fault, Floor, Group,
+    PendingRetention, Ring, RingSettings, Server, Settings, Stream, Vault, wall_day,
 };
 use rt::sim::{Config, SimDriver};
 use rt::{Buf, Runtime, TcpListener, TcpStream, sleep, spawn};
@@ -40,7 +41,11 @@ async fn serve(dir: &str, host: u8) -> Rc<Server> {
 }
 
 async fn serve_with_settings(dir: &str, host: u8, settings: Settings) -> Rc<Server> {
-    let vault = Vault::init(Path::new(dir), DAY).await.expect("init");
+    serve_on_day(dir, host, settings, DAY).await
+}
+
+async fn serve_on_day(dir: &str, host: u8, settings: Settings, day: u32) -> Rc<Server> {
+    let vault = Vault::init(Path::new(dir), day).await.expect("init");
     let audit = Audit::open(Path::new(dir)).await.expect("audit");
     let server = Rc::new(Server::start(vault, audit, settings));
     let listener = TcpListener::bind(at(host), 16).await.expect("bind");
@@ -51,6 +56,78 @@ async fn serve_with_settings(dir: &str, host: u8, settings: Settings) -> Rc<Serv
         }
     });
     server
+}
+
+struct DropFourthReply {
+    stream: TcpStream,
+    replies: Cell<u32>,
+}
+
+impl Stream for DropFourthReply {
+    async fn read(&self, buf: Buf) -> (io::Result<usize>, Buf) {
+        self.stream.read(buf).await
+    }
+
+    async fn write_all(&self, buf: Buf) -> (io::Result<()>, Buf) {
+        let reply = self.replies.get() + 1;
+        self.replies.set(reply);
+        if reply == 4 {
+            return (Ok(()), buf);
+        }
+        self.stream.write_all(buf).await
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        self.stream.shutdown().await
+    }
+}
+
+struct HeldReply {
+    stream: TcpStream,
+    opcode: u8,
+    started: rt::Sender<()>,
+    release: Rc<Cell<Option<rt::Receiver<()>>>>,
+}
+
+impl Stream for HeldReply {
+    async fn read(&self, buf: Buf) -> (io::Result<usize>, Buf) {
+        self.stream.read(buf).await
+    }
+
+    async fn write_all(&self, buf: Buf) -> (io::Result<()>, Buf) {
+        if buf.get(4) == Some(&self.opcode)
+            && let Some(mut release) = self.release.take()
+        {
+            self.started.send(()).expect("reply held");
+            rt::timeout(Duration::from_mins(3), release.recv())
+                .await
+                .expect("held reply timed out")
+                .expect("release held reply");
+        }
+        self.stream.write_all(buf).await
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        self.stream.shutdown().await
+    }
+}
+
+async fn hold_reply(
+    server: Rc<Server>,
+    opcode: u8,
+    started: rt::Sender<()>,
+    release: Rc<Cell<Option<rt::Receiver<()>>>>,
+) {
+    let listener = TcpListener::bind(at(2), 4).await.expect("bind");
+    spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        server.serve(HeldReply {
+            stream,
+            opcode,
+            started,
+            release,
+        });
+    });
 }
 
 async fn create(host: u8, tenant: u32) {
@@ -136,6 +213,7 @@ impl Fake {
             day,
             oldest,
             retention,
+            pending_retention: None,
             version: 1,
             data: Secret::new([5; 32]),
             hash: Secret::new([6; 16]),
@@ -194,13 +272,13 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                             {
                                 mode.keys_answer()
                             }
-                            Ok(Request::Retention { .. })
+                            Ok(Request::RetentionKeys { .. })
                                 if matches!(mode, Fake::DelaysRetention) =>
                             {
                                 sleep(RETENTION_DELAY).await;
-                                Answer::Done
+                                mode.keys_answer()
                             }
-                            Ok(Request::Retention { .. })
+                            Ok(Request::RetentionKeys { .. })
                                 if matches!(mode, Fake::MovesOldest(_)) =>
                             {
                                 Answer::Refused(Error::Busy)
@@ -322,6 +400,204 @@ fn tenant_keys_open_once_on_first_use_and_stay_cached() {
 }
 
 #[test]
+fn a_new_wall_day_refetches_a_lagging_vault_once() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let clock = Rc::new(SimDriver::new(1, config));
+    run(&Rc::clone(&clock), async move {
+        rt::timeout(Duration::from_secs(5), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Answers(DAY, 2),
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            let held = ring.open(4, 1).await.expect("open on D");
+            let opens = ring.stats().opens;
+            clock.jump_wall_clock(2 * DAY_MS);
+            let prior_policy = (ring.fresh_policy(4, 1), ring.recent_policy(4, 1));
+
+            let working = ring.open(4, 1).await.expect("open on D+2");
+            assert_eq!(
+                (working.day, working.seen, ring.stats().opens - opens),
+                (DAY, DAY + 2, 1)
+            );
+            assert_eq!(prior_policy, (false, false));
+            assert!(held.search_key(DAY, DAY + 2).is_none());
+            assert!(ring.fresh_policy(4, 1));
+            assert!(ring.recent_policy(4, 1));
+            for _ in 0..3 {
+                assert_eq!(ring.open(4, 1).await.expect("cached open").day, DAY);
+                assert_eq!(ring.sealing(4, 1).await.expect("cached sealing").day, DAY);
+                assert!(ring.get(4, 1).is_some());
+            }
+            assert_eq!(ring.stats().opens - opens, 1);
+        })
+        .await
+        .expect("lagging vault test timed out");
+    });
+}
+
+#[test]
+fn expired_working_refetches_a_decrease_scheduled_by_another_ring() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    run(&driver, async {
+        rt::timeout(Duration::from_hours(53), async {
+            let force_after = Duration::from_hours(2);
+            let server = serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    force_after,
+                    tick: Duration::from_mins(15),
+                    ..Settings::default()
+                },
+            )
+            .await;
+            let (started, mut held) = rt::channel();
+            let (release, gate) = rt::channel();
+            let reply_gate = Rc::new(Cell::new(None));
+            hold_reply(server, 0x82, started, Rc::clone(&reply_gate)).await;
+            let settings = RingSettings {
+                force_after,
+                slow: Duration::from_mins(20),
+                ..settings()
+            };
+            let writer = Ring::new(hosts(&[1]).0, settings);
+            let reader = Ring::new(hosts(&[2]).0, settings);
+            writer.create(4, 1, 3).await.expect("create tenant");
+            let old = reader.open(4, 1).await.expect("read original retention");
+            assert_eq!((old.retention, old.pending_retention()), (3, None));
+            assert!(old.search_key(DAY, DAY).is_some());
+            let wrap =
+                seal_batch(&old.today, 4, 1, DAY, 2, 77, &Secret::new([3; 32])).expect("wrap");
+            writer.create(4, 1, 1).await.expect("schedule decrease");
+
+            sleep(Duration::from_hours(51)).await;
+            assert_eq!(wall_day(), DAY + 2);
+            let current = writer.fresh(4, 1).await.expect("read after shredding");
+            assert_eq!((current.oldest, current.retention), (DAY + 1, 1));
+            let opens = reader.stats().opens;
+            let unwraps = reader.stats().unwraps;
+            reply_gate.set(Some(gate));
+            reader.refresh(4, 1);
+            held.recv().await.expect("refresh reply held");
+            assert!(
+                reader.get(4, 1).is_none(),
+                "expired Working served during refresh"
+            );
+            assert!(old.search_key(DAY, wall_day()).is_none());
+
+            let opening = spawn({
+                let reader = reader.clone();
+                async move { reader.open(4, 1).await }
+            });
+            let sealing = spawn({
+                let reader = reader.clone();
+                async move { reader.sealing(4, 1).await }
+            });
+            let fresh = spawn({
+                let reader = reader.clone();
+                async move { reader.fresh(4, 1).await }
+            });
+            let unwrapping = spawn({
+                let reader = reader.clone();
+                async move { reader.unwrap(4, 1, 2, 77, &wrap).await }
+            });
+            sleep(Duration::from_millis(100)).await;
+            release.send(()).expect("release refresh reply");
+            for working in [
+                opening.await.expect("open"),
+                sealing.await.expect("sealing"),
+                fresh.await.expect("fresh"),
+                reader.get(4, 1).expect("cached refresh"),
+            ] {
+                assert_eq!((working.oldest, working.retention), (DAY + 1, 1));
+                assert!(working.search_key(DAY, wall_day()).is_none());
+                assert!(working.search_key(DAY + 1, wall_day()).is_some());
+            }
+            assert_eq!(unwrapping.await.err(), Some(Fault::Gone));
+            assert_eq!(reader.stats().opens - opens, 1);
+            assert_eq!(reader.stats().unwraps, unwraps);
+        })
+        .await
+        .expect("expired policy refresh timed out");
+    });
+}
+
+#[test]
+fn expired_working_is_unavailable_when_the_vault_is_down() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_hours(13), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Closes,
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2, 3]).0, settings());
+            let old = ring.open(4, 1).await.expect("initial open");
+            let floor = ring.floor(4, 1);
+            sleep(Duration::from_hours(12) + Duration::from_mins(1)).await;
+
+            assert_eq!(
+                (ring.open(4, 1).await.err(), ring.get(4, 1).is_none()),
+                (Some(Fault::Unavailable), true)
+            );
+            assert!(old.search_key(DAY, wall_day()).is_none());
+            assert_eq!(ring.floor(4, 1), floor);
+        })
+        .await
+        .expect("expired policy with vault down timed out");
+    });
+}
+
+#[test]
+fn working_stays_cached_until_the_monotonic_age_limit() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(1, config));
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_hours(13), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Answers(DAY, 2),
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            assert!(!ring.fresh_policy(4, 1));
+            let old = ring.open(4, 1).await.expect("initial open");
+            sleep(Duration::from_mins(12 * 60 - 1)).await;
+            assert!(ring.get(4, 1).is_some());
+            assert!(ring.fresh_policy(4, 1));
+            assert!(old.search_key(DAY, wall_day()).is_some());
+            ring.open(4, 1).await.expect("unexpired cached open");
+            assert_eq!(ring.stats().opens, 1);
+
+            sleep(Duration::from_mins(2)).await;
+            clock.jump_wall_clock(-(12 * 60 + 1) * 60_000);
+            assert_eq!(wall_day(), DAY);
+            assert!(
+                ring.get(4, 1).is_none(),
+                "cached past the monotonic age limit"
+            );
+            assert!(!ring.fresh_policy(4, 1));
+            ring.open(4, 1).await.expect("refetch expired working");
+            assert_eq!(ring.stats().opens, 2);
+            assert!(ring.fresh_policy(4, 1));
+        })
+        .await
+        .expect("monotonic age test timed out");
+    });
+}
+
+#[test]
 fn fresh_never_joins_an_open_in_flight() {
     let driver = Rc::new(SimDriver::new(1, quiet()));
     run(&driver, async {
@@ -422,6 +698,7 @@ fn floor_survives_fresh_failing_with_the_vault_down() {
             ring.open(4, 1).await.expect("open");
             let floor = Floor {
                 oldest: DAY,
+                projected: None,
                 retention: 30,
                 day: DAY,
                 seen: DAY,
@@ -634,14 +911,686 @@ fn create_retry_updates_cached_retention() {
             ring.create(4, 1, 30).await.expect("create");
             assert_eq!(ring.get(4, 1).expect("cached").retention, 30);
             ring.create(4, 1, 7).await.expect("create retry");
-            assert_eq!(ring.get(4, 1).expect("cached").retention, 7);
+            let pending = Some(PendingRetention {
+                days: 7,
+                effective_day: DAY + 2,
+            });
+            let cached = ring.get(4, 1).expect("cached retry");
+            assert_eq!(
+                (cached.retention, cached.pending_retention()),
+                (30, pending)
+            );
             let fresh = ring.fresh(4, 1).await.expect("fresh");
-            assert_eq!(fresh.retention, 7);
-            assert_eq!(fresh.next_day().retention, 7);
+            assert_eq!((fresh.retention, fresh.pending_retention()), (30, pending));
+            let next = fresh.next_day();
+            assert_eq!((next.retention, next.pending_retention()), (30, pending));
+
+            ring.create(4, 1, 60).await.expect("raise retention");
+            let raised = ring.get(4, 1).expect("cached raise");
+            assert_eq!((raised.retention, raised.pending_retention()), (60, None));
+            let fresh = ring.fresh(4, 1).await.expect("fresh raise");
+            assert_eq!((fresh.retention, fresh.pending_retention()), (60, None));
         })
         .await
         .expect("retention test timed out");
     });
+}
+
+#[test]
+fn retention_create_survives_a_dropped_followup_reply_without_moving_the_deadline() {
+    let mut config = quiet();
+    config.wall_start_ms = 100 * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    run(&driver, async {
+        rt::timeout(Duration::from_hours(26), async {
+            let server = serve_on_day("/a", 1, Settings::default(), 100).await;
+            create(1, 4).await;
+            let listener = TcpListener::bind(at(2), 4).await.expect("bind");
+            spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept");
+                server.serve(DropFourthReply {
+                    stream,
+                    replies: Cell::new(0),
+                });
+            });
+
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            let first = ring.create(4, 1, 1).await;
+            sleep(Duration::from_hours(25)).await;
+            assert_eq!(wall_day(), 101);
+            let retry = Ring::new(hosts(&[1]).0, settings());
+            retry.create(4, 1, 1).await.expect("retry decrease");
+            let cached = retry.get(4, 1).expect("cached retry");
+            let effective_day = cached
+                .pending_retention()
+                .map(|pending| pending.effective_day);
+            assert_eq!((first, effective_day), (Ok(()), Some(102)));
+        })
+        .await
+        .expect("retention retry timed out");
+    });
+}
+
+#[test]
+fn open_refetches_stale_pending_retention_for_a_live_tenant() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    run(&driver, async {
+        rt::timeout(Duration::from_hours(75), async {
+            serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    tick: Duration::from_mins(15),
+                    ..Settings::default()
+                },
+            )
+            .await;
+            let ring = Ring::new(
+                hosts(&[1]).0,
+                RingSettings {
+                    slow: Duration::from_mins(20),
+                    ..settings()
+                },
+            );
+            ring.create(4, 1, 3).await.expect("create tenant");
+            ring.create(4, 1, 1).await.expect("schedule decrease");
+            let cached = ring.get(4, 1).expect("cached decrease");
+            assert_eq!(cached.day, DAY);
+            assert!(cached.pending_retention().is_some());
+
+            sleep(Duration::from_hours(73)).await;
+            assert_eq!(wall_day(), DAY + 3);
+            assert!(ring.get(4, 1).is_none());
+            assert!(cached.search_key(DAY, wall_day()).is_none());
+
+            let opens = ring.stats().opens;
+            let working = ring.open(4, 1).await.expect("open live tenant");
+            assert_eq!((working.day, working.retention), (DAY + 3, 1));
+            assert_eq!(working.pending_retention(), None);
+            assert_eq!(ring.stats().opens - opens, 1);
+        })
+        .await
+        .expect("stale open test timed out");
+    });
+}
+
+#[test]
+fn stale_key_reads_share_one_open_when_the_vault_is_behind() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_mins(1), async {
+            let server = serve("/a", 1).await;
+            let (started, mut held) = rt::channel();
+            let (release, gate) = rt::channel();
+            let reply_gate = Rc::new(Cell::new(None));
+            hold_reply(server, 0x82, started, Rc::clone(&reply_gate)).await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            ring.create(4, 1, 3).await.expect("create tenant");
+            ring.create(4, 1, 1).await.expect("schedule decrease");
+            let cached = ring.get(4, 1).expect("cached decrease");
+            let key = Secret::new([3; 32]);
+            let wrap = seal_batch(&cached.today, 4, 1, DAY, 2, 77, &key).expect("wrap");
+            clock.jump_wall_clock(3 * DAY_MS);
+            assert_eq!(wall_day(), DAY + 3);
+            assert!(ring.get(4, 1).is_none());
+            assert!(cached.search_key(DAY, wall_day()).is_none());
+
+            let opens = ring.stats().opens;
+            reply_gate.set(Some(gate));
+            let opened = {
+                let ring = ring.clone();
+                spawn(async move { ring.open(4, 1).await })
+            };
+            let sealing = {
+                let ring = ring.clone();
+                spawn(async move { ring.sealing(4, 1).await })
+            };
+            let fresh = {
+                let ring = ring.clone();
+                spawn(async move { ring.fresh(4, 1).await })
+            };
+            held.recv().await.expect("stale Open reply held");
+            sleep(Duration::from_millis(100)).await;
+            release.send(()).expect("release stale reply");
+
+            assert_eq!(opened.await.err(), Some(Fault::Unavailable));
+            assert_eq!(sealing.await.err(), Some(Fault::Unavailable));
+            assert_eq!(fresh.await.err(), Some(Fault::Unavailable));
+            assert_eq!(ring.stats().opens - opens, 1);
+            assert!(ring.get(4, 1).is_none());
+            assert_eq!(ring.open(4, 1).await.err(), Some(Fault::Unavailable));
+            assert_eq!(ring.sealing(4, 1).await.err(), Some(Fault::Unavailable));
+            assert_eq!(ring.fresh(4, 1).await.err(), Some(Fault::Unavailable));
+            assert_eq!(ring.stats().opens - opens, 1, "same-day Open count");
+            assert_eq!(
+                ring.unwrap(4, 1, 2, 77, &wrap).await.err(),
+                Some(Fault::Unavailable)
+            );
+            clock.jump_wall_clock(DAY_MS);
+            assert_eq!(ring.open(4, 1).await.err(), Some(Fault::Unavailable));
+            assert_eq!(ring.stats().opens - opens, 2);
+        })
+        .await
+        .expect("stale reply test timed out");
+    });
+}
+
+#[test]
+fn pending_retention_rejects_an_unwrap_reply_after_force_time() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_hours(45), async {
+            let force_after = Duration::from_mins(1);
+            let server = serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    force_after,
+                    tick: Duration::from_secs(1),
+                    ..Settings::default()
+                },
+            )
+            .await;
+            let (started, mut held) = rt::channel();
+            let (release, gate) = rt::channel();
+            hold_reply(server, 0x83, started, Rc::new(Cell::new(Some(gate)))).await;
+            let ring = Ring::new(
+                hosts(&[2]).0,
+                RingSettings {
+                    force_after,
+                    deadline: Duration::from_mins(3),
+                    ..settings()
+                },
+            );
+            ring.create(4, 1, 3).await.expect("create tenant");
+            ring.create(4, 1, 1).await.expect("schedule decrease");
+            let initial = ring.get(4, 1).expect("initial keys");
+            let key = Secret::new([3; 32]);
+            let wrap = seal_batch(&initial.today, 4, 1, DAY, 2, 77, &key).expect("wrap");
+
+            sleep(Duration::from_secs(44 * 3600 - 15)).await;
+            clock.jump_wall_clock(4 * 3_600_000 + 45_000);
+            assert_eq!(wall_day(), DAY + 2);
+            assert!(rt::wall_ms() % (DAY_MS as u64) < 60_000);
+            let client = Client::new(TcpStream::connect(at(1)).await.expect("connect"));
+            assert!(matches!(
+                client.call(&Request::Open { tenant: 4, generation: 1 }).await,
+                Ok(Answer::Keys { day, oldest: DAY, .. }) if day == DAY + 1
+            ));
+            let working = ring.fresh(4, 1).await.expect("open before force time");
+            assert_eq!(working.day, DAY + 1);
+            assert_eq!(
+                working.pending_retention().map(|pending| pending.days),
+                Some(1)
+            );
+
+            let unwrapping = {
+                let ring = ring.clone();
+                let wrap = wrap.clone();
+                spawn(async move { ring.unwrap(4, 1, 2, 77, &wrap).await })
+            };
+            held.recv().await.expect("successful unwrap reply held");
+            sleep(Duration::from_mins(2)).await;
+            assert_eq!(wall_day(), DAY + 2);
+            assert!(rt::wall_ms() % DAY_MS as u64 >= 60_000);
+            assert!(matches!(
+                client.call(&Request::Open { tenant: 4, generation: 1 }).await,
+                Ok(Answer::Keys { day, oldest, .. }) if (day, oldest) == (DAY + 2, DAY + 1)
+            ));
+            release.send(()).expect("release unwrap reply");
+            assert_eq!(unwrapping.await.err(), Some(Fault::Unavailable));
+            assert_eq!(
+                ring.unwrap(4, 1, 2, 77, &wrap).await.err(),
+                Some(Fault::Gone)
+            );
+        })
+        .await
+        .expect("late unwrap test timed out");
+    });
+}
+
+#[test]
+fn sealing_reuses_an_in_flight_pending_retention_refresh() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_mins(1), async {
+            let server = serve("/a", 1).await;
+            let (started, mut held) = rt::channel();
+            let (release, gate) = rt::channel();
+            let reply_gate = Rc::new(Cell::new(None));
+            hold_reply(server, 0x82, started, Rc::clone(&reply_gate)).await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            ring.create(4, 1, 3).await.expect("create tenant");
+            ring.create(4, 1, 2).await.expect("schedule decrease");
+            clock.jump_wall_clock(2 * DAY_MS);
+            assert_eq!(wall_day(), DAY + 2);
+
+            let opens = ring.stats().opens;
+            reply_gate.set(Some(gate));
+            ring.refresh(4, 1);
+            held.recv().await.expect("background Open reply held");
+            let sealing = {
+                let ring = ring.clone();
+                spawn(async move { ring.sealing(4, 1).await })
+            };
+            sleep(Duration::from_millis(100)).await;
+            release.send(()).expect("release background Open reply");
+            sealing.await.expect("sealing after refresh");
+            let opened = ring.stats().opens - opens;
+            assert!(opened <= 1, "sealing during refresh sent {opened} Opens");
+        })
+        .await
+        .expect("sealing during refresh timed out");
+    });
+}
+
+#[test]
+fn a_retention_raise_at_rollover_keeps_search_keys_until_force_time() {
+    let mut config = quiet();
+    config.wall_start_ms = 100 * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    run(&driver, async {
+        rt::timeout(Duration::from_hours(99), async {
+            let force_after = Duration::from_hours(2);
+            serve_on_day(
+                "/a",
+                1,
+                Settings {
+                    force_after,
+                    tick: Duration::from_mins(15),
+                    ..Settings::default()
+                },
+                100,
+            )
+            .await;
+            let ring = Ring::new(
+                hosts(&[1]).0,
+                RingSettings {
+                    force_after,
+                    slow: Duration::from_mins(20),
+                    ..settings()
+                },
+            );
+            ring.create(4, 1, 3).await.expect("create tenant");
+            sleep(Duration::from_hours(49)).await;
+            ring.create(4, 1, 1).await.expect("schedule decrease");
+            sleep(Duration::from_hours(24)).await;
+            let cached = ring.fresh(4, 1).await.expect("fetch on day 103");
+            assert_eq!((cached.day, cached.oldest), (103, 100));
+            assert!(cached.pending_retention().is_some());
+
+            sleep(Duration::from_hours(24)).await;
+            assert_eq!(wall_day(), 104);
+            ring.create(4, 1, 3).await.expect("raise retention");
+            let raised = ring.get(4, 1).expect("cached raise");
+            assert_eq!((raised.day, raised.oldest, raised.retention), (104, 100, 3));
+            assert_eq!(raised.pending_retention(), None);
+            assert_eq!(ring.floor(4, 1).expect("raised floor").projected, None);
+            assert!(raised.search_key(100, 104).is_some(), "lost live day 100");
+
+            sleep(Duration::from_hours(1)).await;
+            assert_eq!(wall_day(), 104);
+            let forced = ring.get(4, 1).expect("cached keys after force time");
+            assert!(forced.search_key(100, 104).is_none());
+            assert!(forced.search_key(101, 104).is_some());
+        })
+        .await
+        .expect("rollover raise test timed out");
+    });
+}
+
+#[test]
+fn retention_search_keys_stay_above_the_floor_after_local_settled() {
+    check_retention_search_after_settled(false);
+}
+
+#[test]
+fn retention_search_keys_stay_above_the_floor_after_another_client_settles() {
+    check_retention_search_after_settled(true);
+}
+
+fn check_retention_search_after_settled(another_client: bool) {
+    let mut config = quiet();
+    config.wall_start_ms = 100 * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_hours(122), async {
+            let force_after = Duration::from_hours(2);
+            let _server = serve_on_day(
+                "/a",
+                1,
+                Settings {
+                    force_after,
+                    tick: Duration::from_mins(15),
+                    ..Settings::default()
+                },
+                100,
+            )
+            .await;
+            let ring = Ring::new(
+                hosts(&[1]).0,
+                RingSettings {
+                    force_after,
+                    slow: Duration::from_mins(20),
+                    ..settings()
+                },
+            );
+            ring.create(4, 1, 3).await.expect("initial create");
+            sleep(Duration::from_hours(49)).await;
+            assert_eq!(wall_day(), 102);
+            ring.create(4, 1, 1).await.expect("schedule decrease");
+            sleep(Duration::from_hours(42)).await;
+            let cached = ring.fresh(4, 1).await.expect("fetch on day 103");
+            assert_eq!((cached.day, cached.oldest), (103, 100));
+            assert!(cached.search_key(100, 103).is_some());
+
+            clock.jump_wall_clock(5 * 3_600_000);
+            ring.open(4, 1)
+                .await
+                .expect("read pending policy on wall day 104");
+            sleep(Duration::from_hours(1)).await;
+            assert_eq!(wall_day(), 104);
+            let before = ring.get(4, 1).expect("cached before settled");
+            assert_eq!((before.day, before.oldest), (103, 100));
+            let floor = ring.floor(4, 1).expect("tenant floor");
+            assert_eq!((floor.oldest, floor.projected), (100, Some(103)));
+            assert!(before.pending_retention().is_some());
+            assert!(before.search_key(100, 104).is_none());
+            let settled = Request::Settled { day: 102 };
+            let answer = if another_client {
+                let client = Client::new(TcpStream::connect(at(1)).await.expect("connect"));
+                client.call(&settled).await
+            } else {
+                ring.call(&settled).await
+            };
+            assert!(matches!(answer, Ok(Answer::Done)));
+            assert!(matches!(
+                ring.call(&Request::Open {
+                    tenant: 4,
+                    generation: 1
+                })
+                .await,
+                Ok(Answer::Keys {
+                    day: 104,
+                    oldest: 103,
+                    ..
+                })
+            ));
+            let working = ring.sealing(4, 1).await.expect("sealing on day 104");
+            assert!(
+                working.search_key(100, 104).is_none(),
+                "served search key for shredded day 100 at wall day 104"
+            );
+            assert!(working.search_key(103, 104).is_some());
+            assert!(before.search_key(100, 104).is_none());
+            assert!(cached.search_key(100, 104).is_none());
+
+            assert!(matches!(
+                ring.call(&Request::Settled { day: 103 }).await,
+                Ok(Answer::Done)
+            ));
+            sleep(Duration::from_hours(24)).await;
+            assert!(matches!(
+                ring.call(&Request::Open {
+                    tenant: 4,
+                    generation: 1
+                })
+                .await,
+                Ok(Answer::Keys {
+                    day: 105,
+                    oldest: 104,
+                    ..
+                })
+            ));
+            assert!(before.search_key(103, 105).is_none());
+            ring.fresh(4, 1).await.expect("observe the new vault floor");
+            let working = ring.sealing(4, 1).await.expect("sealing after rollover");
+            assert!(working.search_key(103, 105).is_none());
+            assert!(working.search_key(104, 105).is_some());
+        })
+        .await
+        .expect("settled retention test timed out");
+    });
+}
+
+#[test]
+fn pending_retention_filters_unwraps_and_searches_without_extra_opens() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_hours(26), async {
+            let force_after = Duration::from_hours(9);
+            serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    force_after,
+                    tick: Duration::from_mins(15),
+                    ..Settings::default()
+                },
+            )
+            .await;
+            let ring = Ring::new(
+                hosts(&[1]).0,
+                RingSettings {
+                    force_after,
+                    slow: Duration::from_mins(20),
+                    ..settings()
+                },
+            );
+            ring.create(4, 1, 3).await.expect("initial create");
+            ring.create(4, 1, 1).await.expect("schedule decrease");
+            let working = ring.get(4, 1).expect("cached decrease");
+            let key = Secret::new([3; 32]);
+            let wrap = seal_batch(&working.today, 4, 1, DAY, 2, 77, &key).expect("wrap");
+            let kept =
+                seal_batch(&working.tomorrow, 4, 1, DAY + 1, 2, 78, &key).expect("wrap tomorrow");
+            sleep(Duration::from_hours(25)).await;
+            clock.jump_wall_clock(DAY_MS);
+            assert_eq!(wall_day(), DAY + 2);
+            let working = ring.fresh(4, 1).await.expect("fetch on the gap day");
+            assert_eq!(working.day, DAY + 1);
+            let oldest = ring.floor(4, 1).expect("tenant floor").oldest;
+            let fault = ring.unwrap(4, 1, 2, 77, &wrap).await.err();
+            assert_eq!(
+                (working.oldest, oldest, fault),
+                (DAY, DAY, Some(Fault::Unavailable))
+            );
+
+            let before = ring.stats().opens;
+            let mut unwraps = Vec::new();
+            let mut searches = Vec::new();
+            for _ in 0..8 {
+                let reader = ring.clone();
+                let wrap = wrap.clone();
+                unwraps.push(spawn(
+                    async move { reader.unwrap(4, 1, 2, 77, &wrap).await },
+                ));
+                let reader = ring.clone();
+                searches.push(spawn(async move { reader.sealing(4, 1).await }));
+            }
+            for unwrapped in unwraps {
+                assert_eq!(unwrapped.await.err(), Some(Fault::Unavailable));
+            }
+            for searched in searches {
+                let found = searched.await.expect("search keys");
+                assert!(found.search_key(DAY, DAY + 2).is_none());
+                assert!(found.search_key(DAY + 1, DAY + 2).is_some());
+                assert!(found.pending_retention().is_some());
+            }
+            sleep(Duration::from_mins(11)).await;
+            clock.jump_wall_clock(3_600_000);
+            assert_eq!(wall_day(), DAY + 2);
+            for _ in 0..8 {
+                assert_eq!(
+                    ring.unwrap(4, 1, 2, 77, &wrap).await.err(),
+                    Some(Fault::Unavailable)
+                );
+                assert_eq!(
+                    ring.unwrap(4, 1, 2, 78, &kept)
+                        .await
+                        .expect("unwrap")
+                        .expose(),
+                    key.expose()
+                );
+                assert!(
+                    ring.sealing(4, 1)
+                        .await
+                        .expect("search keys")
+                        .search_key(DAY, DAY + 2)
+                        .is_none()
+                );
+            }
+            assert_eq!(ring.stats().opens, before);
+        })
+        .await
+        .expect("pending retention test timed out");
+    });
+}
+
+#[test]
+fn cached_working_filters_keys_at_the_pending_retention_floor() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_hours(130), async {
+            let force_after = Duration::from_hours(2);
+            let _server = serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    force_after,
+                    tick: Duration::from_mins(15),
+                    ..Settings::default()
+                },
+            )
+            .await;
+            let ring = Ring::new(
+                hosts(&[1]).0,
+                RingSettings {
+                    force_after,
+                    slow: Duration::from_mins(20),
+                    ..settings()
+                },
+            );
+            ring.create(4, 1, 3).await.expect("create tenant");
+            let first = ring.get(4, 1).expect("initial keys");
+            let key = Secret::new([3; 32]);
+            let first_wrap = seal_batch(&first.today, 4, 1, DAY, 2, 77, &key).expect("wrap");
+
+            sleep(Duration::from_hours(51)).await;
+            let decrease_day = DAY + 2;
+            assert_eq!(wall_day(), decrease_day);
+            assert!(matches!(
+                ring.call(&Request::Retention {
+                    tenant: 4,
+                    generation: 1,
+                    days: 1,
+                })
+                .await
+                .expect("schedule decrease"),
+                Answer::Done
+            ));
+            let cached = ring.fresh(4, 1).await.expect("fetch pending decrease");
+            assert_eq!(cached.day, decrease_day);
+            let wraps = [
+                first_wrap,
+                seal_batch(&cached.tomorrow, 4, 1, decrease_day + 1, 2, 78, &key)
+                    .expect("wrap tomorrow"),
+            ];
+            for (wait, jump, after_refetch, day, oldest, retention) in [
+                (0, 0, 0, decrease_day, DAY, 3),
+                (24, 0, 0, decrease_day + 1, DAY, 3),
+                (16, 5, 1, decrease_day + 2, DAY, 1),
+                (2, 0, 0, decrease_day + 2, DAY + 3, 1),
+                (24, 0, 0, decrease_day + 3, DAY + 4, 1),
+            ] {
+                let wait = Duration::from_hours(wait);
+                sleep(wait).await;
+                clock.jump_wall_clock(jump * 3_600_000);
+                if wait >= keys::MAX_CACHE_AGE {
+                    assert!(ring.get(4, 1).is_none());
+                    ring.open(4, 1).await.expect("refetch expired keys");
+                }
+                sleep(Duration::from_hours(after_refetch)).await;
+                assert_eq!(wall_day(), day);
+                assert!(matches!(
+                    ring.call(&Request::Open { tenant: 4, generation: 1 }).await,
+                    Ok(Answer::Keys { oldest: vault_oldest, .. }) if vault_oldest == oldest
+                ));
+                let floor = oldest.max(day - u32::from(retention));
+                let working = ring.get(4, 1).expect("still cached");
+                assert_eq!(working.retention, retention);
+                let sealed = ring
+                    .sealing(4, 1)
+                    .await
+                    .expect("search keys for current day");
+                for (id, wrap) in (77..).zip(&wraps) {
+                    let above_projection = wrap.day >= floor;
+                    check_retention_batch(&ring, id, wrap, oldest, floor, &key).await;
+                    assert_eq!(
+                        working.search.days().contains(&wrap.day),
+                        above_projection,
+                        "cached search on day {day} at floor {oldest}"
+                    );
+                    assert_eq!(
+                        cached.search_key(wrap.day, day).is_some(),
+                        day == decrease_day && above_projection,
+                        "held search on day {day} at floor {oldest}"
+                    );
+                    assert_eq!(
+                        sealed.search_key(wrap.day, day).is_some(),
+                        above_projection,
+                        "sealing search on day {day} at floor {oldest}"
+                    );
+                }
+            }
+        })
+        .await
+        .expect("cached retention test timed out");
+    });
+}
+
+async fn check_retention_batch(
+    ring: &Ring,
+    id: u64,
+    wrap: &Wrap,
+    oldest: u32,
+    projected: u32,
+    key: &Secret<32>,
+) {
+    let result = ring.unwrap(4, 1, 2, id, wrap).await;
+    if wrap.day >= projected {
+        assert_eq!(result.expect("live batch").expose(), key.expose());
+    } else {
+        let fault = if wrap.day < oldest {
+            Fault::Gone
+        } else {
+            Fault::Unavailable
+        };
+        assert_eq!(
+            result.err(),
+            Some(fault),
+            "batch day {} at observed floor {oldest} and projected floor {projected}",
+            wrap.day
+        );
+    }
 }
 
 #[test]
@@ -1536,6 +2485,58 @@ fn a_cancelled_open_leaves_the_ring_usable() {
 const DAY_MS: i64 = 86_400_000;
 
 #[test]
+fn sealing_uses_tomorrow_after_open_refetches_at_midnight() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let clock = Rc::new(SimDriver::new(1, config));
+    run(&Rc::clone(&clock), async move {
+        rt::timeout(Duration::from_secs(30), async {
+            let server = serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    tick: Duration::from_secs(5),
+                    ..Settings::default()
+                },
+            )
+            .await;
+            create(1, 4).await;
+            create(1, 5).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            ring.create(5, 1, 1)
+                .await
+                .expect("schedule a retention decrease");
+            let cached = ring.open(4, 1).await.expect("open before midnight");
+            assert_eq!(cached.day, DAY);
+
+            clock.jump_wall_clock(DAY_MS);
+            assert_eq!(wall_day(), DAY + 1);
+            let opened = ring
+                .open(4, 1)
+                .await
+                .expect("refetch before the vault tick");
+            assert_eq!((opened.day, opened.seen), (DAY, DAY + 1));
+            let sealed = ring.sealing(4, 1).await.expect("seal from cached reply");
+            assert_eq!(sealed.day, DAY + 1);
+            assert_eq!(sealed.today, opened.tomorrow);
+            assert_eq!(ring.get(4, 1).expect("cached vault reply").day, DAY);
+
+            let sealed = ring.sealing(5, 1).await.expect("seal from a fresh reply");
+            assert_eq!(sealed.day, DAY + 1);
+            assert!(sealed.pending_retention().is_some());
+            assert_eq!(
+                sealed.today,
+                ring.get(5, 1).expect("cached fresh reply").tomorrow
+            );
+            assert_eq!(server.stats().days, 0);
+            assert_eq!(ring.stats().opens, 3);
+        })
+        .await
+        .expect("midnight sealing test timed out");
+    });
+}
+
+#[test]
 fn sealing_labels_with_the_vault_day_when_the_answer_crosses_midnight() {
     let mut config = quiet();
     config.wall_start_ms = u64::from(DAY + 1) * DAY_MS as u64 - 5_000;
@@ -1615,11 +2616,17 @@ fn search_keys_are_cached_and_evicted_by_the_ring_itself() {
         assert!(opened.search_key(DAY + 1, DAY + EVENT_DAYS).is_some());
 
         jumps.jump_wall_clock(i64::from(EVENT_DAYS - 1) * DAY_MS);
+        ring.open(4, 1)
+            .await
+            .expect("revalidate cached search policy");
         let kept = ring.get(4, 1).expect("cached");
         assert_eq!(kept.search.days(), DAY..DAY + 2);
         assert_eq!(ring.stats().search_evicted, 0);
 
         jumps.jump_wall_clock(DAY_MS);
+        ring.open(4, 1)
+            .await
+            .expect("revalidate and trim search keys");
         let evicted = ring.get(4, 1).expect("cached");
         assert_eq!(evicted.search.days(), DAY + 1..DAY + 2);
         assert_eq!(
@@ -1634,6 +2641,9 @@ fn search_keys_are_cached_and_evicted_by_the_ring_itself() {
         assert_eq!(ring.stats().search_evicted, 1);
 
         jumps.jump_wall_clock(DAY_MS);
+        ring.open(4, 1)
+            .await
+            .expect("revalidate after the last search key expires");
         let empty = ring.get(4, 1).expect("cached");
         assert!(empty.search.days().is_empty());
         assert_eq!(ring.stats().search_evicted, 2);
@@ -1753,6 +2763,7 @@ fn check_reply_crossing_force_time(fresh: bool) {
             };
             assert!(rt::wall_ms() >= force_at);
             assert_eq!(wall_day(), DAY);
+            assert_eq!(ring.stats().opens, 1);
             assert_eq!(working.search.days(), DAY - 1..DAY + 2);
             assert!(working.search_key(DAY - 2, DAY).is_none());
             assert_eq!(

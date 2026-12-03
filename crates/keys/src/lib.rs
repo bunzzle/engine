@@ -21,12 +21,12 @@ pub use clock::{Clock, MIN_GAP, Step};
 pub use error::Error;
 pub use limit::{Limits, Rate};
 pub use ring::{
-    Connect, Connecting, Fault, Floor, Group, Ring, RingSettings, RingStats, SearchKeys, Working,
-    wall_day,
+    Connect, Connecting, Fault, Floor, Group, MAX_CACHE_AGE, Ring, RingSettings, RingStats,
+    SearchKeys, Working, wall_day,
 };
 pub use server::{Server, Settings, Stats, Stream};
 pub use signers::Signers;
-pub use state::{Entry, State};
+pub use state::{Entry, PendingRetention, State};
 pub use vault::{
     EVENT_DAYS, Keys, Listed, MAX_RETENTION, MODE, SEARCH_KEYS, VERSION, Vault, search_floor,
 };

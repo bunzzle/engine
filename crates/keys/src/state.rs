@@ -2,15 +2,25 @@ use std::collections::BTreeMap;
 
 use crypto::{Plain, Secret};
 
-use crate::Error;
+use crate::{Error, MAX_RETENTION};
 
-const FORMAT: u8 = 2;
+const FORMAT_V2: u8 = 2;
+const FORMAT: u8 = 3;
 const FIXED: usize = 1 + 4 + 16 + 32 + 4;
-const ENTRY: usize = 4 + 4 + 2 + 4 + 32 + 32;
+const ENTRY_V2: usize = 4 + 4 + 2 + 4 + 32 + 32;
+const ENTRY: usize = ENTRY_V2 + 2 + 4;
+pub(crate) const LOWERING_DELAY_DAYS: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingRetention {
+    pub days: u16,
+    pub effective_day: u32,
+}
 
 pub struct Entry {
     pub generation: u32,
     pub retention: u16,
+    pub(crate) pending_retention: Option<PendingRetention>,
     pub oldest: u32,
     pub key: Secret<32>,
     pub ratchet: Secret<32>,
@@ -39,31 +49,67 @@ impl State {
             out.extend_from_slice(&entry.oldest.to_le_bytes());
             out.extend_from_slice(entry.key.expose());
             out.extend_from_slice(entry.ratchet.expose());
+            let (days, effective_day) = entry
+                .pending_retention
+                .map_or((0, 0), |pending| (pending.days, pending.effective_day));
+            out.extend_from_slice(&days.to_le_bytes());
+            out.extend_from_slice(&effective_day.to_le_bytes());
         }
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() < FIXED || bytes[0] != FORMAT {
+        if bytes.len() < FIXED {
             return Err(Error::Corrupt("state format"));
         }
+        let entry_len = match bytes[0] {
+            FORMAT_V2 => ENTRY_V2,
+            FORMAT => ENTRY,
+            _ => return Err(Error::Corrupt("state format")),
+        };
+        let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().expect("2 bytes"));
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+        let day = u32_at(1);
         let count = u32_at(53) as usize;
-        if bytes.len() != FIXED + ENTRY * count {
+        if count.checked_mul(entry_len) != Some(bytes.len() - FIXED) {
             return Err(Error::Corrupt("state length"));
         }
         let mut tenants = BTreeMap::new();
         let mut last = None;
         for i in 0..count {
-            let at = FIXED + ENTRY * i;
+            let at = FIXED + entry_len * i;
             let tenant = u32_at(at);
             if last.is_some_and(|last| tenant <= last) {
                 return Err(Error::Corrupt("state order"));
             }
             last = Some(tenant);
+            let retention = u16_at(at + 8);
+            let pending_retention = if bytes[0] == FORMAT {
+                match (u16_at(at + ENTRY_V2), u32_at(at + ENTRY_V2 + 2)) {
+                    (0, 0) => None,
+                    (days, effective_day)
+                        if days > 0
+                            && days < retention
+                            && days <= MAX_RETENTION
+                            && matches!(
+                                effective_day.checked_sub(day),
+                                Some(1..=LOWERING_DELAY_DAYS)
+                            ) =>
+                    {
+                        Some(PendingRetention {
+                            days,
+                            effective_day,
+                        })
+                    }
+                    _ => return Err(Error::Corrupt("pending retention")),
+                }
+            } else {
+                None
+            };
             let entry = Entry {
                 generation: u32_at(at + 4),
-                retention: u16::from_le_bytes(bytes[at + 8..at + 10].try_into().expect("2 bytes")),
+                retention,
+                pending_retention,
                 oldest: u32_at(at + 10),
                 key: Secret::from_slice(&bytes[at + 14..at + 46])?,
                 ratchet: Secret::from_slice(&bytes[at + 46..at + 78])?,
@@ -71,7 +117,7 @@ impl State {
             tenants.insert(tenant, entry);
         }
         Ok(Self {
-            day: u32_at(1),
+            day,
             naming: Secret::from_slice(&bytes[5..21])?,
             system: Secret::from_slice(&bytes[21..53])?,
             tenants,
@@ -96,6 +142,7 @@ mod tests {
                 Entry {
                     generation: tenant + 1,
                     retention: 30,
+                    pending_retention: None,
                     oldest: 100 + tenant,
                     key: Secret::new([u8::try_from(tenant).expect("small"); 32]),
                     ratchet: Secret::new([7; 32]),
