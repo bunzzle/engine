@@ -725,12 +725,21 @@ fn retention_create_survives_a_dropped_followup_reply_without_moving_the_deadlin
 }
 
 #[test]
-fn retention_search_checks_the_vault_after_settled_shredding_at_rollover() {
+fn retention_search_keys_stay_above_the_floor_after_local_settled() {
+    check_retention_search_after_settled(false);
+}
+
+#[test]
+fn retention_search_keys_stay_above_the_floor_after_another_client_settles() {
+    check_retention_search_after_settled(true);
+}
+
+fn check_retention_search_after_settled(another_client: bool) {
     let mut config = quiet();
     config.wall_start_ms = 100 * DAY_MS as u64;
     let driver = Rc::new(SimDriver::new(8, config));
-    run(&driver, async {
-        rt::timeout(Duration::from_hours(98), async {
+    run(&driver, async move {
+        rt::timeout(Duration::from_hours(122), async {
             let force_after = Duration::from_hours(2);
             let _server = serve_on_day(
                 "/a",
@@ -759,13 +768,20 @@ fn retention_search_checks_the_vault_after_settled_shredding_at_rollover() {
             let cached = ring.fresh(4, 1).await.expect("fetch on day 103");
             assert_eq!((cached.day, cached.oldest), (103, 100));
             assert!(cached.search_key(100, 103).is_some());
-            assert!(matches!(
-                ring.call(&Request::Settled { day: 102 }).await,
-                Ok(Answer::Done)
-            ));
 
             sleep(Duration::from_hours(24)).await;
             assert_eq!(wall_day(), 104);
+            let before = ring.sealing(4, 1).await.expect("sealing before settled");
+            assert_eq!((before.day, before.oldest), (104, 100));
+            assert!(before.pending_retention().is_none());
+            let settled = Request::Settled { day: 102 };
+            let answer = if another_client {
+                let client = Client::new(TcpStream::connect(at(1)).await.expect("connect"));
+                client.call(&settled).await
+            } else {
+                ring.call(&settled).await
+            };
+            assert!(matches!(answer, Ok(Answer::Done)));
             assert!(matches!(
                 ring.call(&Request::Open {
                     tenant: 4,
@@ -784,6 +800,30 @@ fn retention_search_checks_the_vault_after_settled_shredding_at_rollover() {
                 "served search key for shredded day 100 at wall day 104"
             );
             assert!(working.search_key(103, 104).is_some());
+            assert!(before.search_key(100, 104).is_none());
+            assert!(cached.search_key(100, 104).is_none());
+
+            assert!(matches!(
+                ring.call(&Request::Settled { day: 103 }).await,
+                Ok(Answer::Done)
+            ));
+            sleep(Duration::from_hours(24)).await;
+            assert!(matches!(
+                ring.call(&Request::Open {
+                    tenant: 4,
+                    generation: 1
+                })
+                .await,
+                Ok(Answer::Keys {
+                    day: 105,
+                    oldest: 104,
+                    ..
+                })
+            ));
+            assert!(before.search_key(103, 105).is_none());
+            let working = ring.sealing(4, 1).await.expect("sealing after rollover");
+            assert!(working.search_key(103, 105).is_none());
+            assert!(working.search_key(104, 105).is_some());
         })
         .await
         .expect("settled retention test timed out");
@@ -795,9 +835,15 @@ fn pending_retention_confirms_a_gap_day_once_for_unwraps_and_searches() {
     let driver = Rc::new(SimDriver::new(8, quiet()));
     let clock = Rc::clone(&driver);
     run(&driver, async move {
-        rt::timeout(Duration::from_secs(15), async {
+        rt::timeout(Duration::from_mins(12), async {
             let _server = serve("/a", 1).await;
-            let ring = Ring::new(hosts(&[1]).0, settings());
+            let ring = Ring::new(
+                hosts(&[1]).0,
+                RingSettings {
+                    force_after: Duration::from_hours(9),
+                    ..settings()
+                },
+            );
             ring.create(4, 1, 3).await.expect("initial create");
             ring.create(4, 1, 1).await.expect("schedule decrease");
             let working = ring.get(4, 1).expect("cached decrease");
@@ -807,6 +853,7 @@ fn pending_retention_confirms_a_gap_day_once_for_unwraps_and_searches() {
             assert_eq!(wall_day(), DAY + 2);
 
             let before = ring.stats().opens;
+            ring.refresh(4, 1);
             let mut unwraps = Vec::new();
             let mut searches = Vec::new();
             for _ in 0..8 {
@@ -823,9 +870,14 @@ fn pending_retention_confirms_a_gap_day_once_for_unwraps_and_searches() {
             }
             for searched in searches {
                 let found = searched.await.expect("search keys");
-                assert!(found.search_key(DAY, DAY + 2).is_some());
+                assert!(found.search_key(DAY, DAY + 2).is_none());
+                assert!(found.search_key(DAY + 1, DAY + 2).is_some());
                 assert!(found.pending_retention().is_some());
             }
+            sleep(Duration::from_mins(11)).await;
+            clock.jump_wall_clock(3_600_000);
+            assert_eq!(wall_day(), DAY + 2);
+            ring.refresh(4, 1);
             for _ in 0..8 {
                 assert_eq!(
                     ring.unwrap(4, 1, 2, 77, &wrap)
@@ -839,7 +891,7 @@ fn pending_retention_confirms_a_gap_day_once_for_unwraps_and_searches() {
                         .await
                         .expect("search keys")
                         .search_key(DAY, DAY + 2)
-                        .is_some()
+                        .is_none()
                 );
             }
             assert_eq!(
@@ -928,7 +980,6 @@ fn cached_working_keeps_keys_until_the_vault_shreds_on_the_lower_retention() {
                     assert!(ring.stats().opens > opens, "confirm keys before force time");
                 }
                 for (id, wrap) in (77..).zip(&wraps) {
-                    let live = wrap.day >= oldest;
                     let above_projection = wrap.day >= oldest.max(day - u32::from(retention));
                     check_retention_batch(&ring, id, wrap, oldest, &key).await;
                     assert_eq!(
@@ -943,8 +994,8 @@ fn cached_working_keeps_keys_until_the_vault_shreds_on_the_lower_retention() {
                     );
                     assert_eq!(
                         sealed.search_key(wrap.day, day).is_some(),
-                        live,
-                        "confirmed search on day {day} at floor {oldest}"
+                        above_projection,
+                        "sealing search on day {day} at floor {oldest}"
                     );
                 }
             }

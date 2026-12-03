@@ -78,7 +78,7 @@ pub struct Floor {
 pub struct SearchKeys {
     first: u32,
     keys: Arc<Vec<Secret<16>>>,
-    confirmed_force_day: Option<u32>,
+    retention_read_day: Option<u32>,
 }
 
 impl SearchKeys {
@@ -87,7 +87,7 @@ impl SearchKeys {
         Self {
             first: last.saturating_add(1).saturating_sub(count),
             keys: Arc::new(keys),
-            confirmed_force_day: None,
+            retention_read_day: None,
         }
     }
 
@@ -110,7 +110,7 @@ impl SearchKeys {
                 keys.extend(self.keys.iter().skip(skip).map(Secret::copy));
                 keys
             }),
-            confirmed_force_day: self.confirmed_force_day,
+            retention_read_day: self.retention_read_day,
         }
     }
 }
@@ -132,36 +132,44 @@ impl Working {
 
     fn projected_retention_floor(&self, wall: u32) -> Option<u32> {
         let day = wall.max(self.day);
-        self.pending_at(day)
-            .map(|pending| day.saturating_sub(u32::from(pending.days)).max(self.oldest))
+        self.pending_at(day).map(|_| self.retention_floor(day))
     }
 
-    fn confirmation_is_current(&self, wall_ms: u64) -> bool {
-        self.seen == day_at(wall_ms)
-            && self.search.confirmed_force_day == Some(forced_day(wall_ms, self.force_after))
+    fn retention_floor(&self, day: u32) -> u32 {
+        self.oldest
+            .max(day.saturating_sub(u32::from(self.retention_at(day))))
     }
 
-    fn unconfirmed_floor(&self, wall_ms: u64) -> Option<u32> {
-        if self.confirmation_is_current(wall_ms) {
+    fn retention_read_on(&self, wall: u32) -> bool {
+        self.search.retention_read_day == Some(wall)
+    }
+
+    fn pending_effective_day(&self, wall: u32) -> Option<u32> {
+        self.search
+            .retention_read_day
+            .filter(|day| *day == wall || self.oldest < self.retention_floor((*day).max(self.day)))
+            .or_else(|| self.pending_retention.map(|pending| pending.effective_day))
+    }
+
+    fn unread_retention_floor(&self, wall: u32) -> Option<u32> {
+        if self.retention_read_on(wall) {
             return None;
         }
-        self.projected_retention_floor(day_at(wall_ms))
+        self.projected_retention_floor(wall)
     }
 
-    fn search_needs_refresh(&self, wall_ms: u64) -> bool {
-        let Some(floor) = self.unconfirmed_floor(wall_ms) else {
+    fn search_needs_refresh(&self, wall: u32) -> bool {
+        let Some(floor) = self.unread_retention_floor(wall) else {
             return false;
         };
         let days = self.search.days();
-        let first = days.start.max(search_floor(self.oldest, day_at(wall_ms)));
+        let first = days.start.max(search_floor(self.oldest, wall));
         first < days.end && first < floor
     }
 
     fn trim_cached_search(&mut self, wall_ms: u64) -> bool {
         let wall = day_at(wall_ms);
-        let oldest = if self.projected_retention_floor(wall).is_some()
-            || self.confirmation_is_current(wall_ms)
-        {
+        let oldest = if self.projected_retention_floor(wall).is_some() {
             self.oldest
         } else {
             self.oldest.max(
@@ -181,13 +189,15 @@ impl Working {
         true
     }
 
+    fn search_retention_floor(&self, wall: u32) -> u32 {
+        if self.search.retention_read_day.is_some() {
+            return self.retention_floor(wall.max(self.day));
+        }
+        self.projected_retention_floor(wall).unwrap_or(self.oldest)
+    }
+
     pub fn search_key(&self, day: u32, wall: u32) -> Option<&Secret<16>> {
-        let oldest = if self.search.confirmed_force_day.is_some() && self.seen == wall {
-            self.oldest
-        } else {
-            self.projected_retention_floor(wall).unwrap_or(self.oldest)
-        };
-        if day < search_floor(oldest, wall) {
+        if day < search_floor(self.search_retention_floor(wall), wall) {
             return None;
         }
         self.search.get(day)
@@ -542,18 +552,13 @@ impl Ring {
         let key = (tenant, generation);
         let mut working = self.inner.tenants.borrow_mut().get(&key)?;
         let wall_ms = rt::wall_ms();
-        if !working.confirmation_is_current(wall_ms) {
-            working.search.confirmed_force_day = None;
-        }
         if working.trim_cached_search(wall_ms) {
             self.cache_working(key, working.clone());
             self.count(|s| s.search_evicted += 1);
         }
-        if let Some(floor) = working.unconfirmed_floor(wall_ms) {
-            let wall = day_at(wall_ms);
-            working.trim_search(wall, floor);
-            working.retention = working.retention_at(wall.max(working.day));
-        }
+        let wall = day_at(wall_ms);
+        working.trim_search(wall, working.search_retention_floor(wall));
+        working.retention = working.retention_at(wall.max(working.day));
         Some(working)
     }
 
@@ -584,7 +589,7 @@ impl Ring {
         tenant: u32,
         generation: u32,
         day: u32,
-        wall_ms: u64,
+        wall: u32,
     ) -> Result<(), Fault> {
         self.check_observed_floor(tenant, generation, day)?;
         let needs_refresh = self
@@ -592,10 +597,10 @@ impl Ring {
             .tenants
             .borrow()
             .peek(&(tenant, generation))
-            .and_then(|working| working.unconfirmed_floor(wall_ms))
+            .and_then(|working| working.unread_retention_floor(wall))
             .is_some_and(|floor| day < floor);
         if needs_refresh {
-            self.read_working(tenant, generation, true).await?;
+            self.read_working(tenant, generation, Some(wall)).await?;
             self.check_observed_floor(tenant, generation, day)?;
         }
         Ok(())
@@ -629,24 +634,25 @@ impl Ring {
     pub async fn open(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
         self.adopt();
         self.live(tenant, generation)?;
-        let wall_ms = rt::wall_ms();
+        let wall = wall_day();
         let needs_refresh = self
             .inner
             .tenants
             .borrow()
             .peek(&(tenant, generation))
-            .is_some_and(|working| working.search_needs_refresh(wall_ms));
+            .is_some_and(|working| working.search_needs_refresh(wall));
         if !needs_refresh && let Some(found) = self.get(tenant, generation) {
             return Ok(found);
         }
-        self.read_working(tenant, generation, needs_refresh).await
+        self.read_working(tenant, generation, needs_refresh.then_some(wall))
+            .await
     }
 
     async fn read_working(
         &self,
         tenant: u32,
         generation: u32,
-        confirm_pending: bool,
+        pending_day: Option<u32>,
     ) -> Result<Working, Fault> {
         if self.failed() {
             self.count(|s| s.refused += 1);
@@ -663,7 +669,7 @@ impl Ring {
         if first {
             let ring = self.clone();
             rt::spawn(async move {
-                let mut result = ring.fetch(tenant, generation, false, confirm_pending).await;
+                let mut result = ring.fetch(tenant, generation, pending_day).await;
                 if ring.failed() {
                     result = Err(Fault::Failed);
                 } else if ring.forgotten(tenant, generation) {
@@ -727,11 +733,10 @@ impl Ring {
     pub async fn sealing(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
         self.adopt();
         let mut working = self.open(tenant, generation).await?;
-        let wall_ms = rt::wall_ms();
-        let wall = day_at(wall_ms);
+        let wall = wall_day();
         self.count(|s| s.behind = wall.saturating_sub(working.seen));
-        if working.search_needs_refresh(wall_ms) {
-            working = self.read_working(tenant, generation, true).await?;
+        if working.search_needs_refresh(wall) {
+            working = self.read_working(tenant, generation, Some(wall)).await?;
         } else if wall > working.seen.saturating_add(1) {
             working = self.fresh(tenant, generation).await?;
         } else if wall > working.seen {
@@ -748,18 +753,15 @@ impl Ring {
         self.live(tenant, generation)?;
         let key = (tenant, generation);
         let previous = self.inner.tenants.borrow_mut().remove(&key);
-        let wall_ms = rt::wall_ms();
-        let confirm_pending = previous.is_some_and(|working| {
-            working.projected_retention_floor(day_at(wall_ms)).is_some()
-                || working.confirmation_is_current(wall_ms)
-        });
+        let wall = wall_day();
+        let pending_day = previous.and_then(|working| working.pending_effective_day(wall));
         if self.failed() {
             self.count(|s| s.refused += 1);
             return Err(Fault::Failed);
         }
         let ring = self.clone();
         let result = rt::spawn(async move {
-            let result = ring.fetch(tenant, generation, false, confirm_pending).await;
+            let result = ring.fetch(tenant, generation, pending_day).await;
             if ring.failed() {
                 return Err(Fault::Failed);
             }
@@ -815,28 +817,23 @@ impl Ring {
         }
         self.count(|s| s.refreshes += 1);
         let ring = self.clone();
-        let wall_ms = rt::wall_ms();
-        let confirm_pending = self
-            .inner
-            .tenants
-            .borrow()
-            .peek(&(tenant, generation))
-            .is_some_and(|working| {
-                working.projected_retention_floor(day_at(wall_ms)).is_some()
-                    || working.confirmation_is_current(wall_ms)
-            });
         rt::spawn(async move {
-            match ring.fetch(tenant, generation, true, confirm_pending).await {
-                Ok(working) if !ring.failed() && !ring.forgotten(tenant, generation) => {
-                    ring.cache_working((tenant, generation), working);
+            let key = (tenant, generation);
+            let wall = wall_day();
+            let pending_day = {
+                let tenants = ring.inner.tenants.borrow();
+                match tenants.peek(&key) {
+                    Some(working) if working.retention_read_on(wall) => return,
+                    Some(working) => working.pending_effective_day(wall),
+                    None => None,
                 }
-                Ok(_) => {}
-                Err(_) => {
-                    ring.inner
-                        .refreshed
-                        .borrow_mut()
-                        .remove(&(tenant, generation));
-                }
+            };
+            if ring
+                .read_working(tenant, generation, pending_day)
+                .await
+                .is_err()
+            {
+                ring.inner.refreshed.borrow_mut().remove(&key);
             }
         });
     }
@@ -859,7 +856,7 @@ impl Ring {
             self.count(|s| s.refused += 1);
             return Err(Fault::Failed);
         }
-        self.check_wrap_floor(tenant, generation, wrap.day, rt::wall_ms())
+        self.check_wrap_floor(tenant, generation, wrap.day, wall_day())
             .await?;
         let key = (tenant, generation, shard, id);
         let (reply, mut answer) = rt::channel();
@@ -907,7 +904,7 @@ impl Ring {
         }
         let secret = self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))?;
         self.live(tenant, generation)?;
-        self.check_wrap_floor(tenant, generation, wrap.day, rt::wall_ms())
+        self.check_wrap_floor(tenant, generation, wrap.day, wall_day())
             .await?;
         Ok(secret)
     }
@@ -921,9 +918,21 @@ impl Ring {
             retention,
         };
         let asked = rt::wall_ms();
-        let working = self.answered(tenant, generation, asked, self.call(&request).await, false)?;
-        self.live(tenant, generation)?;
         let key = (tenant, generation);
+        let pending_day = self
+            .inner
+            .tenants
+            .borrow()
+            .peek(&key)
+            .and_then(|working| working.pending_effective_day(day_at(asked)));
+        let working = self.answered(
+            tenant,
+            generation,
+            asked,
+            self.call(&request).await,
+            pending_day,
+        )?;
+        self.live(tenant, generation)?;
         self.record_floor(key, &working);
         let request = Request::RetentionKeys {
             tenant,
@@ -931,7 +940,14 @@ impl Ring {
             days: retention,
         };
         let asked = rt::wall_ms();
-        let working = self.answered(tenant, generation, asked, self.call(&request).await, false)?;
+        let pending_day = working.pending_effective_day(day_at(asked)).or(pending_day);
+        let working = self.answered(
+            tenant,
+            generation,
+            asked,
+            self.call(&request).await,
+            pending_day,
+        )?;
         self.live(tenant, generation)?;
         let working = self.received(Ok(working))?;
         self.cache_working(key, working);
@@ -1151,24 +1167,13 @@ impl Ring {
         &self,
         tenant: u32,
         generation: u32,
-        count_refusal: bool,
-        confirm_pending: bool,
+        pending_day: Option<u32>,
     ) -> Result<Working, Fault> {
         self.count(|s| s.opens += 1);
         let asked = rt::wall_ms();
         let request = Request::Open { tenant, generation };
-        let answer = self.request(&request, count_refusal).await;
-        let working = self.answered(tenant, generation, asked, answer, confirm_pending)?;
-        let wall_ms = rt::wall_ms();
-        if working.search_needs_refresh(wall_ms)
-            || (confirm_pending && !working.confirmation_is_current(wall_ms))
-        {
-            self.count(|s| s.opens += 1);
-            let asked = rt::wall_ms();
-            let answer = self.request(&request, count_refusal).await;
-            return self.answered(tenant, generation, asked, answer, confirm_pending);
-        }
-        Ok(working)
+        let answer = self.request(&request, false).await;
+        self.answered(tenant, generation, asked, answer, pending_day)
     }
 
     fn answered(
@@ -1177,7 +1182,7 @@ impl Ring {
         generation: u32,
         asked_ms: u64,
         answer: Result<Answer, Error>,
-        confirm_pending: bool,
+        pending_day: Option<u32>,
     ) -> Result<Working, Fault> {
         match answer {
             Ok(Answer::Keys {
@@ -1214,14 +1219,15 @@ impl Ring {
                     search: SearchKeys::new(day.saturating_add(1), search),
                     seen: wall,
                 };
-                let forced = forced_day(wall_ms, working.force_after);
-                if (confirm_pending || working.projected_retention_floor(wall).is_some())
-                    && day_at(asked_ms) == wall
-                    && forced == forced_day(asked_ms, working.force_after)
+                let projected_day = wall.max(day);
+                if pending_day.is_some_and(|effective| projected_day >= effective)
+                    || working.pending_at(projected_day).is_some()
                 {
-                    working.search.confirmed_force_day = Some(forced);
+                    working.search.retention_read_day = Some(wall);
+                    working.trim_search(wall, working.search_retention_floor(wall));
+                } else {
+                    working.trim_cached_search(wall_ms);
                 }
-                working.trim_cached_search(wall_ms);
                 Ok(working)
             }
             Ok(Answer::Refused(refused)) => Err(self.fault(None, Some(refused))),
