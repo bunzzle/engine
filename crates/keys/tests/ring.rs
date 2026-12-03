@@ -400,6 +400,164 @@ fn tenant_keys_open_once_on_first_use_and_stay_cached() {
 }
 
 #[test]
+fn expired_working_refetches_a_decrease_scheduled_by_another_ring() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    run(&driver, async {
+        rt::timeout(Duration::from_hours(53), async {
+            let force_after = Duration::from_hours(2);
+            let server = serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    force_after,
+                    tick: Duration::from_mins(15),
+                    ..Settings::default()
+                },
+            )
+            .await;
+            let (started, mut held) = rt::channel();
+            let (release, gate) = rt::channel();
+            let reply_gate = Rc::new(Cell::new(None));
+            hold_reply(server, 0x82, started, Rc::clone(&reply_gate)).await;
+            let settings = RingSettings {
+                force_after,
+                slow: Duration::from_mins(20),
+                ..settings()
+            };
+            let writer = Ring::new(hosts(&[1]).0, settings);
+            let reader = Ring::new(hosts(&[2]).0, settings);
+            writer.create(4, 1, 3).await.expect("create tenant");
+            let old = reader.open(4, 1).await.expect("read original retention");
+            assert_eq!((old.retention, old.pending_retention()), (3, None));
+            assert!(old.search_key(DAY, DAY).is_some());
+            let wrap =
+                seal_batch(&old.today, 4, 1, DAY, 2, 77, &Secret::new([3; 32])).expect("wrap");
+            writer.create(4, 1, 1).await.expect("schedule decrease");
+
+            sleep(Duration::from_hours(51)).await;
+            assert_eq!(wall_day(), DAY + 2);
+            let current = writer.fresh(4, 1).await.expect("read after shredding");
+            assert_eq!((current.oldest, current.retention), (DAY + 1, 1));
+            let opens = reader.stats().opens;
+            let unwraps = reader.stats().unwraps;
+            reply_gate.set(Some(gate));
+            reader.refresh(4, 1);
+            held.recv().await.expect("refresh reply held");
+            assert!(
+                reader.get(4, 1).is_none(),
+                "expired Working served during refresh"
+            );
+            assert!(old.search_key(DAY, wall_day()).is_none());
+
+            let opening = spawn({
+                let reader = reader.clone();
+                async move { reader.open(4, 1).await }
+            });
+            let sealing = spawn({
+                let reader = reader.clone();
+                async move { reader.sealing(4, 1).await }
+            });
+            let fresh = spawn({
+                let reader = reader.clone();
+                async move { reader.fresh(4, 1).await }
+            });
+            let unwrapping = spawn({
+                let reader = reader.clone();
+                async move { reader.unwrap(4, 1, 2, 77, &wrap).await }
+            });
+            sleep(Duration::from_millis(100)).await;
+            release.send(()).expect("release refresh reply");
+            for working in [
+                opening.await.expect("open"),
+                sealing.await.expect("sealing"),
+                fresh.await.expect("fresh"),
+                reader.get(4, 1).expect("cached refresh"),
+            ] {
+                assert_eq!((working.oldest, working.retention), (DAY + 1, 1));
+                assert!(working.search_key(DAY, wall_day()).is_none());
+                assert!(working.search_key(DAY + 1, wall_day()).is_some());
+            }
+            assert_eq!(unwrapping.await.err(), Some(Fault::Gone));
+            assert_eq!(reader.stats().opens - opens, 1);
+            assert_eq!(reader.stats().unwraps, unwraps);
+        })
+        .await
+        .expect("expired policy refresh timed out");
+    });
+}
+
+#[test]
+fn expired_working_is_unavailable_when_the_vault_is_down() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_hours(13), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Closes,
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2, 3]).0, settings());
+            let old = ring.open(4, 1).await.expect("initial open");
+            let floor = ring.floor(4, 1);
+            sleep(Duration::from_hours(12) + Duration::from_mins(1)).await;
+
+            assert_eq!(
+                (ring.open(4, 1).await.err(), ring.get(4, 1).is_none()),
+                (Some(Fault::Unavailable), true)
+            );
+            assert!(old.search_key(DAY, wall_day()).is_none());
+            assert_eq!(ring.floor(4, 1), floor);
+        })
+        .await
+        .expect("expired policy with vault down timed out");
+    });
+}
+
+#[test]
+fn working_stays_cached_until_the_monotonic_age_limit() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(1, config));
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_hours(13), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Answers(DAY, 2),
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            assert!(!ring.fresh_policy(4, 1));
+            let old = ring.open(4, 1).await.expect("initial open");
+            sleep(Duration::from_mins(12 * 60 - 1)).await;
+            assert!(ring.get(4, 1).is_some());
+            assert!(ring.fresh_policy(4, 1));
+            assert!(old.search_key(DAY, wall_day()).is_some());
+            ring.open(4, 1).await.expect("unexpired cached open");
+            assert_eq!(ring.stats().opens, 1);
+
+            sleep(Duration::from_mins(2)).await;
+            clock.jump_wall_clock(-(12 * 60 + 1) * 60_000);
+            assert_eq!(wall_day(), DAY);
+            assert!(
+                ring.get(4, 1).is_none(),
+                "cached past the monotonic age limit"
+            );
+            assert!(!ring.fresh_policy(4, 1));
+            ring.open(4, 1).await.expect("refetch expired working");
+            assert_eq!(ring.stats().opens, 2);
+            assert!(ring.fresh_policy(4, 1));
+        })
+        .await
+        .expect("monotonic age test timed out");
+    });
+}
+
+#[test]
 fn fresh_never_joins_an_open_in_flight() {
     let driver = Rc::new(SimDriver::new(1, quiet()));
     run(&driver, async {
@@ -1092,12 +1250,12 @@ fn check_retention_search_after_settled(another_client: bool) {
             sleep(Duration::from_hours(49)).await;
             assert_eq!(wall_day(), 102);
             ring.create(4, 1, 1).await.expect("schedule decrease");
-            sleep(Duration::from_hours(24)).await;
+            sleep(Duration::from_hours(46)).await;
             let cached = ring.fresh(4, 1).await.expect("fetch on day 103");
             assert_eq!((cached.day, cached.oldest), (103, 100));
             assert!(cached.search_key(100, 103).is_some());
 
-            sleep(Duration::from_hours(24)).await;
+            sleep(Duration::from_hours(2)).await;
             assert_eq!(wall_day(), 104);
             let before = ring.get(4, 1).expect("cached before settled");
             assert_eq!((before.day, before.oldest), (103, 100));
@@ -1310,14 +1468,20 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
                 seal_batch(&cached.tomorrow, 4, 1, decrease_day + 1, 2, 78, &key)
                     .expect("wrap tomorrow"),
             ];
-            for (hours, day, oldest, retention) in [
-                (0, decrease_day, DAY, 3),
-                (24, decrease_day + 1, DAY, 3),
-                (22, decrease_day + 2, DAY, 1),
-                (2, decrease_day + 2, DAY + 3, 1),
-                (24, decrease_day + 3, DAY + 4, 1),
+            for (wait, after_refetch, day, oldest, retention) in [
+                (0, 0, decrease_day, DAY, 3),
+                (24, 0, decrease_day + 1, DAY, 3),
+                (20, 2, decrease_day + 2, DAY, 1),
+                (2, 0, decrease_day + 2, DAY + 3, 1),
+                (24, 0, decrease_day + 3, DAY + 4, 1),
             ] {
-                sleep(Duration::from_hours(hours)).await;
+                let wait = Duration::from_hours(wait);
+                sleep(wait).await;
+                if wait >= keys::MAX_CACHE_AGE {
+                    assert!(ring.get(4, 1).is_none());
+                    ring.open(4, 1).await.expect("refetch expired keys");
+                }
+                sleep(Duration::from_hours(after_refetch)).await;
                 assert_eq!(wall_day(), day);
                 assert!(matches!(
                     ring.call(&Request::Open { tenant: 4, generation: 1 }).await,
@@ -1340,7 +1504,7 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
                     );
                     assert_eq!(
                         cached.search_key(wrap.day, day).is_some(),
-                        above_projection,
+                        day == decrease_day && above_projection,
                         "held search on day {day} at floor {oldest}"
                     );
                     assert_eq!(

@@ -17,6 +17,7 @@ use crate::{Client, Error, PendingRetention, search_floor};
 
 pub type Connecting = Pin<Box<dyn Future<Output = Result<Client, Error>>>>;
 pub type Connect = Rc<dyn Fn() -> Connecting>;
+pub const MAX_CACHE_AGE: Duration = Duration::from_hours(12);
 const SYSTEM: u32 = 0;
 const REFRESH: Duration = Duration::from_secs(600);
 const DAY_MS: u64 = 86_400_000;
@@ -79,6 +80,7 @@ pub struct Floor {
 pub struct SearchKeys {
     first: u32,
     keys: Arc<Vec<Secret<16>>>,
+    fetched: Option<Instant>,
 }
 
 impl SearchKeys {
@@ -87,6 +89,7 @@ impl SearchKeys {
         Self {
             first: last.saturating_add(1).saturating_sub(count),
             keys: Arc::new(keys),
+            fetched: None,
         }
     }
 
@@ -109,6 +112,7 @@ impl SearchKeys {
                 keys.extend(self.keys.iter().skip(skip).map(Secret::copy));
                 keys
             }),
+            fetched: self.fetched,
         }
     }
 }
@@ -146,11 +150,20 @@ impl PendingFloor {
 struct FloorRecord {
     observed: Floor,
     pending: Option<PendingFloor>,
+    fetched: Option<Instant>,
+}
+
+fn expired(fetched: Option<Instant>) -> bool {
+    fetched.is_some_and(|fetched| rt::now().saturating_duration_since(fetched) >= MAX_CACHE_AGE)
 }
 
 impl Working {
     pub fn pending_retention(&self) -> Option<PendingRetention> {
         self.pending_retention
+    }
+
+    fn expired(&self) -> bool {
+        expired(self.search.fetched)
     }
 
     fn pending_floor(&self) -> Option<PendingFloor> {
@@ -186,6 +199,9 @@ impl Working {
     }
 
     fn checked(mut self) -> Result<Self, Fault> {
+        if self.expired() {
+            return Err(Fault::Unavailable);
+        }
         if let Some(pending) = self.pending_floor() {
             let wall_ms = rt::wall_ms();
             let (oldest, retention) = pending.at(wall_ms);
@@ -199,6 +215,9 @@ impl Working {
     }
 
     pub fn search_key(&self, day: u32, wall: u32) -> Option<&Secret<16>> {
+        if self.expired() {
+            return None;
+        }
         let oldest = self
             .pending_floor()
             .map_or(self.oldest, |pending| pending.at(rt::wall_ms()).0);
@@ -554,12 +573,26 @@ impl Ring {
         self.cached_working((tenant, generation))?.checked().ok()
     }
 
+    pub fn fresh_policy(&self, tenant: u32, generation: u32) -> bool {
+        !self.failed()
+            && !self.forgotten(tenant, generation)
+            && self
+                .inner
+                .tenants
+                .borrow()
+                .peek(&(tenant, generation))
+                .is_some_and(|working| !working.expired())
+    }
+
     fn cached_working(&self, key: (u32, u32)) -> Option<Working> {
         let (tenant, generation) = key;
         if self.failed() || self.forgotten(tenant, generation) {
             return None;
         }
         let mut working = self.inner.tenants.borrow_mut().get(&key)?;
+        if working.expired() {
+            return None;
+        }
         if working.trim_cached_search(rt::wall_ms()) {
             self.inner.tenants.borrow_mut().put(key, working.clone());
             self.count(|s| s.search_evicted += 1);
@@ -595,6 +628,17 @@ impl Ring {
         self.floor_record(key)?.pending
     }
 
+    fn policy_expired(&self, key: (u32, u32)) -> bool {
+        self.inner
+            .tenants
+            .borrow()
+            .peek(&key)
+            .is_some_and(Working::expired)
+            || self
+                .floor_record(key)
+                .is_some_and(|record| record.pending.is_some() && expired(record.fetched))
+    }
+
     fn check_wrap_floor(&self, day: u32, oldest: u32) -> Result<(), Fault> {
         if day < oldest {
             self.count(|s| s.gone += 1);
@@ -618,6 +662,7 @@ impl Ring {
             .entry(key)
             .and_modify(|previous| {
                 previous.pending = pending;
+                previous.fetched = working.search.fetched;
                 let previous = &mut previous.observed;
                 previous.oldest = previous.oldest.max(floor.oldest);
                 previous.retention = previous.retention.min(floor.retention);
@@ -627,6 +672,7 @@ impl Ring {
             .or_insert(FloorRecord {
                 observed: floor,
                 pending,
+                fetched: working.search.fetched,
             });
     }
 
@@ -670,7 +716,7 @@ impl Ring {
         if first {
             let ring = self.clone();
             rt::spawn(async move {
-                let mut result = ring.fetch(tenant, generation, false).await;
+                let mut result = ring.fetch(tenant, generation).await;
                 if ring.failed() {
                     result = Err(Fault::Failed);
                 } else if ring.forgotten(tenant, generation) {
@@ -686,6 +732,9 @@ impl Ring {
         }
         let working = self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))?;
         self.live(tenant, generation)?;
+        if working.expired() {
+            return Err(Fault::Unavailable);
+        }
         Ok(working)
     }
 
@@ -776,6 +825,9 @@ impl Ring {
         self.adopt();
         self.live(tenant, generation)?;
         let key = (tenant, generation);
+        if self.policy_expired(key) {
+            return self.read_working(tenant, generation).await?.checked();
+        }
         if let Some(pending) = self.pending_floor(key) {
             let wall_ms = rt::wall_ms();
             if pending.stale_at(wall_ms) {
@@ -792,7 +844,7 @@ impl Ring {
         }
         let ring = self.clone();
         let result = rt::spawn(async move {
-            let result = ring.fetch(tenant, generation, false).await;
+            let result = ring.fetch(tenant, generation).await;
             if ring.failed() {
                 return Err(Fault::Failed);
             }
@@ -849,23 +901,30 @@ impl Ring {
         self.count(|s| s.refreshes += 1);
         let ring = self.clone();
         rt::spawn(async move {
-            let key = (tenant, generation);
-            if ring.pending_floor(key).is_some() {
-                if ring.read_working(tenant, generation).await.is_err() {
-                    ring.inner.refreshed.borrow_mut().remove(&key);
-                }
-                return;
-            }
-            match ring.fetch(tenant, generation, true).await {
-                Ok(working) if !ring.failed() && !ring.forgotten(tenant, generation) => {
-                    ring.cache_working(key, working);
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    ring.inner.refreshed.borrow_mut().remove(&key);
-                }
+            if ring.read_working(tenant, generation).await.is_err() {
+                ring.inner
+                    .refreshed
+                    .borrow_mut()
+                    .remove(&(tenant, generation));
             }
         });
+    }
+
+    async fn unwrap_floor(
+        &self,
+        tenant: u32,
+        generation: u32,
+        day: u32,
+    ) -> Result<Option<FloorRecord>, Fault> {
+        let key = (tenant, generation);
+        let mut record = self.floor_record(key);
+        self.check_wrap_floor(day, record.map_or(0, |floor| floor.observed.oldest))?;
+        if self.policy_expired(key) {
+            self.read_working(tenant, generation).await?;
+            record = self.floor_record(key);
+            self.check_wrap_floor(day, record.map_or(0, |floor| floor.observed.oldest))?;
+        }
+        Ok(record)
     }
 
     pub async fn unwrap(
@@ -886,13 +945,7 @@ impl Ring {
             self.count(|s| s.refused += 1);
             return Err(Fault::Failed);
         }
-        let tenant_key = (tenant, generation);
-        self.check_wrap_floor(
-            wrap.day,
-            self.floor_record(tenant_key)
-                .map_or(0, |floor| floor.observed.oldest),
-        )?;
-        let pending = self.pending_floor(tenant_key);
+        let before = self.unwrap_floor(tenant, generation, wrap.day).await?;
         let key = (tenant, generation, shard, id);
         let (reply, mut answer) = rt::channel();
         let first = {
@@ -939,13 +992,14 @@ impl Ring {
         }
         let secret = self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))?;
         self.live(tenant, generation)?;
-        let record = self.floor_record(tenant_key);
-        self.check_wrap_floor(wrap.day, record.map_or(0, |floor| floor.observed.oldest))?;
-        let policies = [pending, record.and_then(|floor| floor.pending)];
+        let after = self.unwrap_floor(tenant, generation, wrap.day).await?;
+        let records = [before, after];
         let wall_ms = rt::wall_ms();
-        if policies
+        if records
             .into_iter()
             .flatten()
+            .filter(|floor| !expired(floor.fetched))
+            .filter_map(|floor| floor.pending)
             .any(|pending| wrap.day < pending.at(wall_ms).0)
         {
             self.count(|s| s.unavailable += 1);
@@ -1189,16 +1243,11 @@ impl Ring {
         }
     }
 
-    async fn fetch(
-        &self,
-        tenant: u32,
-        generation: u32,
-        count_refusal: bool,
-    ) -> Result<Working, Fault> {
+    async fn fetch(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
         self.count(|s| s.opens += 1);
         let asked = wall_day();
         let answer = self
-            .request(&Request::Open { tenant, generation }, count_refusal)
+            .request(&Request::Open { tenant, generation }, false)
             .await;
         self.answered(tenant, generation, asked, answer)
     }
@@ -1232,6 +1281,8 @@ impl Ring {
                 }
                 self.saw_day(day, asked);
                 let wall_ms = rt::wall_ms();
+                let mut search = SearchKeys::new(day.saturating_add(1), search);
+                search.fetched = Some(rt::now());
                 let mut working = Working {
                     keys: TenantKeys::new(tenant, generation, &data, version, hash, ret),
                     day,
@@ -1241,7 +1292,7 @@ impl Ring {
                     force_after: self.inner.settings.force_after,
                     today,
                     tomorrow,
-                    search: SearchKeys::new(day.saturating_add(1), search),
+                    search,
                     seen: day_at(wall_ms),
                 };
                 working.trim_cached_search(wall_ms);
