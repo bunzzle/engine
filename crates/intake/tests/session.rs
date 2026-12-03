@@ -830,6 +830,60 @@ fn streamed_submission_refuses_forgotten_keys() {
 }
 
 #[test]
+fn inline_submission_refuses_forgotten_keys() {
+    check(0..1, |seed| {
+        let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+        let cluster = started(&driver, 1).expect("start");
+        let nodes = cluster.nodes.clone();
+        let keys = Rc::clone(&cluster.keyrings[0]);
+        cluster.run(async move {
+            timeout(Duration::from_secs(60), async {
+                prepare(&nodes).await;
+                let node = &nodes[0];
+                let grant = Grant {
+                    access: 0,
+                    tenant: 1,
+                    generation: 1,
+                    pool: 1,
+                };
+                let mut draft = node.draft(grant.tenant, Some(grant.pool)).expect("draft");
+                let recipients = ["a@example.com".to_owned()];
+                node.recipient(&mut draft, &recipients[0])
+                    .await
+                    .expect("recipient");
+                let shard = node.spool().shards()[0];
+                let mut submission = Submission::open(node, &mut draft, shard)
+                    .await
+                    .expect("open");
+                let mail = message("ann@example.org", "", 100, seed);
+                assert!(mail.len() + crypto::TAG <= node.spool().limits().inline);
+                submission.push(node, grant, &mail).await.expect("push");
+
+                let origin = Origin {
+                    node: "mx.example.org",
+                    with: "ESMTPSA",
+                    lifetime: 1_000_000,
+                };
+                let envelope = Envelope {
+                    sender: "ann@example.org".to_owned(),
+                    smtp: true,
+                    ..Envelope::default()
+                };
+                keys.forget(grant.tenant, grant.generation);
+                let finished = submission
+                    .finish(node, grant, &origin, draft, envelope, &recipients)
+                    .await;
+                assert_eq!(finished, Err(Failure::Refused(Refusal::Tenant)));
+                assert!(stored(&nodes).is_empty());
+            })
+            .await
+            .expect("submission timed out");
+        });
+        cluster.stop();
+    });
+}
+
+#[test]
 fn accepted_messages_survive_a_restart_and_refusals_store_nothing() {
     check(0..3, |seed| {
         let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));

@@ -2064,7 +2064,9 @@ pub(crate) struct ForgetfulToy {
     toy: Toy,
     forgotten: Cell<Option<(u32, u32)>>,
     forget_during: Option<ForgetDuring>,
+    forget_on_unwrap: Cell<bool>,
     searches_until_forget: Cell<u32>,
+    reads_until_forget: Cell<u32>,
 }
 
 enum ForgetDuring {
@@ -2076,10 +2078,21 @@ impl ForgetfulToy {
     pub(crate) fn forget_on_search(&self, nth: u32) {
         self.searches_until_forget.set(nth);
     }
+
+    pub(crate) fn forget_on_unwrap(&self) {
+        self.forget_on_unwrap.set(true);
+    }
+
+    pub(crate) fn forget_on_ready(&self, nth: u32) {
+        self.reads_until_forget.set(nth);
+    }
 }
 
 impl KeySource for ForgetfulToy {
     fn get(&self, tenant: u32, generation: u32) -> Option<TenantKeys> {
+        if self.reads_until_forget.get() != 0 {
+            return None;
+        }
         self.toy.get(tenant, generation)
     }
 
@@ -2088,7 +2101,18 @@ impl KeySource for ForgetfulToy {
     }
 
     fn ready(&self, tenant: u32, generation: u32) -> Ready<'_> {
-        self.toy.ready(tenant, generation)
+        let remaining = self.reads_until_forget.get();
+        self.reads_until_forget.set(remaining.saturating_sub(1));
+        let keys = self.toy.ready(tenant, generation);
+        if remaining == 1 {
+            return Box::pin(async move {
+                sleep(Duration::from_millis(1)).await;
+                self.forget(tenant, generation);
+                drop(keys);
+                Err(KeyError::Unknown)
+            });
+        }
+        keys
     }
 }
 
@@ -2145,7 +2169,18 @@ impl Keys for ForgetfulToy {
         id: u64,
         wrap: Wrap,
     ) -> Unwrapped<'_> {
-        self.toy.batch_key(tenant, generation, shard, id, wrap)
+        Box::pin(async move {
+            if self.forget_on_unwrap.take() {
+                sleep(Duration::from_millis(1)).await;
+                self.forget(tenant, generation);
+            }
+            if self.forgotten(tenant, generation) {
+                return Err(Unsealable::Gone);
+            }
+            self.toy
+                .batch_key(tenant, generation, shard, id, wrap)
+                .await
+        })
     }
 }
 
