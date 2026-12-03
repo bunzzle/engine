@@ -1,4 +1,7 @@
+use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use rt::sim::{Config, SimDriver};
@@ -233,6 +236,117 @@ fn suppression_forgotten_during_key_read(kind: ReportKind, read: u32) {
         })
         .await
         .expect("forgotten tenant suppression test in time");
+    });
+    cluster.stop();
+}
+
+#[test]
+fn suppression_list_refuses_a_tenant_forgotten_during_key_read() {
+    suppression_list(Some(ForgetWhileListing::ReadingKeys));
+}
+
+#[test]
+fn suppression_list_refuses_a_tenant_forgotten_during_scan() {
+    suppression_list(Some(ForgetWhileListing::Scanning));
+}
+
+#[test]
+fn suppression_list_refuses_a_tenant_forgotten_after_the_reply_is_queued() {
+    struct ReplyQueued(rt::Sender<()>);
+
+    impl Wake for ReplyQueued {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let seed = 104;
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let keys = Rc::new(ForgetfulToy::default());
+    let cluster = started_with_forgetful_keys(&driver, keys.clone());
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(30), async {
+            ready(&nodes).await;
+            let suppressions = nodes[0].suppressions();
+            suppressions
+                .add(1, "user@example.org", Reason::Manual, None)
+                .await
+                .expect("add suppression");
+
+            let (notify, mut reply_queued) = rt::channel();
+            let waker = Waker::from(Arc::new(ReplyQueued(notify)));
+            let mut list = pin!(suppressions.list(1, None, 10));
+            assert!(
+                list.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            reply_queued.recv().await.expect("list reply queued");
+
+            keys.forget(1, 1);
+            assert_eq!(list.await, Err(Refusal::Tenant));
+        })
+        .await
+        .expect("suppression list reply test in time");
+    });
+    cluster.stop();
+}
+
+#[test]
+fn suppression_list_returns_addresses_for_a_live_tenant() {
+    suppression_list(None);
+}
+
+enum ForgetWhileListing {
+    ReadingKeys,
+    Scanning,
+}
+
+fn suppression_list(forget: Option<ForgetWhileListing>) {
+    let seed = 103;
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let keys = Rc::new(ForgetfulToy::default());
+    let cluster = started_with_forgetful_keys(&driver, keys.clone());
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(30), async {
+            ready(&nodes).await;
+            let suppressions = nodes[0].suppressions();
+            let address = "user@example.org";
+            suppressions
+                .add(1, address, Reason::Manual, None)
+                .await
+                .expect("add suppression");
+
+            match forget {
+                Some(ForgetWhileListing::ReadingKeys) => keys.forget_on_ready(1),
+                Some(ForgetWhileListing::Scanning) => {
+                    let mut read = keys.notify_on_key_read();
+                    let keys = keys.clone();
+                    drop(spawn(async move {
+                        let (tenant, generation) = timeout(Duration::from_secs(30), read.recv())
+                            .await
+                            .expect("key read in time")
+                            .expect("key read");
+                        keys.forget(tenant, generation);
+                    }));
+                }
+                None => {}
+            }
+
+            let result = suppressions.list(1, None, 10).await;
+            assert_eq!(keys.forgotten(1, 1), forget.is_some());
+            if forget.is_some() {
+                assert_eq!(result, Err(Refusal::Tenant));
+            } else {
+                let page = result.expect("list suppressions");
+                assert_eq!(page.listed.len(), 1);
+                assert_eq!(page.listed[0].address, address);
+            }
+        })
+        .await
+        .expect("suppression list test in time");
     });
     cluster.stop();
 }

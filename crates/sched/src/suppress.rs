@@ -451,6 +451,8 @@ impl Suppressions {
             full |= found.len() >= limit;
             all.extend(found);
         }
+        self.holds(tenant, generation)?;
+        self.alive(tenant, generation)?;
         all.sort_by_key(|(hash, _)| *hash);
         full |= all.len() > limit;
         all.truncate(limit);
@@ -777,7 +779,10 @@ impl Suppressions {
     ) -> Result<Vec<(Hash, Listed)>, Refusal> {
         self.current(tenant, generation)?;
         let parts = &self.inner.parts;
-        let keys = keys_of(parts.keys.as_ref(), tenant, generation).await?;
+        let keys = keys_of(parts.keys.as_ref(), tenant, generation).await;
+        self.holds(tenant, generation)?;
+        self.alive(tenant, generation)?;
+        let keys = keys?;
         let from = match after {
             Some(hash) => next(index::key(tenant, hash)),
             None => Some(index::key(tenant, [0; 16])),
@@ -793,11 +798,10 @@ impl Suppressions {
             let mut at = from;
             let mut found = 0;
             while found < limit && at < to {
-                let page = parts
-                    .changes
-                    .scan(shard, PARTITION, at..to, limit)
-                    .await
-                    .map_err(|e| refusal(&e))?;
+                let page = parts.changes.scan(shard, PARTITION, at..to, limit).await;
+                self.holds(tenant, generation)?;
+                self.alive(tenant, generation)?;
+                let page = page.map_err(|e| refusal(&e))?;
                 let now = parts.clock.now();
                 for entry in &page {
                     let live = (entry.op == Op::Put)

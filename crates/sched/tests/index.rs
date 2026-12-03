@@ -2067,6 +2067,7 @@ pub(crate) struct ForgetfulToy {
     forget_on_unwrap: Cell<bool>,
     searches_until_forget: Cell<u32>,
     reads_until_forget: Cell<u32>,
+    key_read: Cell<Option<rt::Sender<(u32, u32)>>>,
 }
 
 enum ForgetDuring {
@@ -2086,6 +2087,12 @@ impl ForgetfulToy {
     pub(crate) fn forget_on_ready(&self, nth: u32) {
         self.reads_until_forget.set(nth);
     }
+
+    pub(crate) fn notify_on_key_read(&self) -> rt::Receiver<(u32, u32)> {
+        let (notify, read) = rt::channel();
+        self.key_read.set(Some(notify));
+        read
+    }
 }
 
 impl KeySource for ForgetfulToy {
@@ -2093,7 +2100,11 @@ impl KeySource for ForgetfulToy {
         if self.reads_until_forget.get() != 0 {
             return None;
         }
-        self.toy.get(tenant, generation)
+        let keys = self.toy.get(tenant, generation)?;
+        if let Some(notify) = self.key_read.take() {
+            let _ = notify.send((tenant, generation));
+        }
+        Some(keys)
     }
 
     fn create(&self, tenant: u32, generation: u32) -> Created<'_> {
