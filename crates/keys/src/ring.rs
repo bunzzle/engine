@@ -178,6 +178,7 @@ pub struct RingStats {
     pub tenants: CacheStats,
     pub hooks: CacheStats,
     pub held_tenants: usize,
+    pub held_floors: usize,
     pub held_hooks: usize,
 }
 
@@ -355,6 +356,7 @@ impl Ring {
             tenants: tenants.stats(),
             hooks: hooks.stats(),
             held_tenants: tenants.len(),
+            held_floors: self.inner.floors.borrow().len(),
             held_hooks: hooks.len(),
             ..self.inner.stats.get()
         }
@@ -449,6 +451,9 @@ impl Ring {
     }
 
     pub fn floor(&self, tenant: u32, generation: u32) -> Option<Floor> {
+        if self.failed() {
+            return None;
+        }
         self.inner
             .floors
             .borrow()

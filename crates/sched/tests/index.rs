@@ -3915,12 +3915,14 @@ fn keyring_refuses_cached_batch_keys_after_a_peer_ring_fails() {
             assert_eq!(a.ring().hello().await, Err(keys::Error::Changed));
             assert!(b.ring().failed());
             assert!(b.ring().stats().held_tenants > 0);
+            assert!(b.ring().stats().held_floors > 0);
             assert_eq!(
                 b.batch_key(1, 1, 0, 7, wrap).await.err(),
                 Some(Unsealable::Failed)
             );
             assert_eq!(b.batch_counts().2, 0);
             assert_eq!(b.ring().stats().held_tenants, 0);
+            assert_eq!(b.ring().stats().held_floors, 0);
         })
         .await
         .expect("keyring group failure test timed out");

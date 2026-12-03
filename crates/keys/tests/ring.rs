@@ -1384,6 +1384,7 @@ fn a_changed_naming_key_fails_the_ring_for_good() {
         assert!(ring.ids().is_some());
         sleep(Duration::from_millis(200)).await;
         assert!(ring.get(4, 1).is_some());
+        assert!(ring.stats().held_floors > 0);
         rt::timeout(Duration::from_secs(5), async {
             let reconnecting = ring.clone();
             let opening = spawn(async move { reconnecting.open(4, 2).await });
@@ -1404,6 +1405,7 @@ fn a_changed_naming_key_fails_the_ring_for_good() {
         assert!(ring.system().is_none());
         assert!(ring.ids().is_none());
         assert!(ring.get(4, 1).is_none());
+        assert_eq!(ring.stats().held_floors, 0);
         assert_eq!(ring.open(4, 1).await.err(), Some(Fault::Failed));
         sleep(Duration::from_secs(10)).await;
         assert_eq!(ring.open(4, 1).await.err(), Some(Fault::Failed));
