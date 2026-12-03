@@ -80,7 +80,7 @@ pub struct Floor {
 pub struct SearchKeys {
     first: u32,
     keys: Arc<Vec<Secret<16>>>,
-    fetched: Option<Instant>,
+    fetched: Option<FetchTime>,
 }
 
 impl SearchKeys {
@@ -118,6 +118,23 @@ impl SearchKeys {
 }
 
 #[derive(Clone, Copy)]
+struct FetchTime {
+    wall_ms: u64,
+    instant: Instant,
+}
+
+impl FetchTime {
+    fn age(self) -> Duration {
+        rt::now().saturating_duration_since(self.instant)
+    }
+
+    fn projected_day(self) -> u32 {
+        let elapsed_ms = u64::try_from(self.age().as_millis()).unwrap_or(u64::MAX);
+        day_at(self.wall_ms.saturating_add(elapsed_ms))
+    }
+}
+
+#[derive(Clone, Copy)]
 struct PendingFloor {
     oldest: u32,
     day: u32,
@@ -125,13 +142,15 @@ struct PendingFloor {
     retention: u16,
     pending: PendingRetention,
     force_after: Duration,
+    fetched: Option<FetchTime>,
 }
 
 impl PendingFloor {
     fn at(self, wall_ms: u64) -> (u32, u16) {
         let day = forced_day(wall_ms, self.force_after)
             .max(self.day)
-            .max(day_at(wall_ms));
+            .max(day_at(wall_ms))
+            .max(self.fetched.map_or(0, FetchTime::projected_day));
         let retention = if day >= self.pending.effective_day {
             self.pending.days
         } else {
@@ -150,11 +169,11 @@ impl PendingFloor {
 struct FloorRecord {
     observed: Floor,
     pending: Option<PendingFloor>,
-    fetched: Option<Instant>,
+    fetched: Option<FetchTime>,
 }
 
-fn expired(fetched: Option<Instant>) -> bool {
-    fetched.is_some_and(|fetched| rt::now().saturating_duration_since(fetched) >= MAX_CACHE_AGE)
+fn expired(fetched: Option<FetchTime>) -> bool {
+    fetched.is_some_and(|fetched| fetched.age() >= MAX_CACHE_AGE)
 }
 
 impl Working {
@@ -174,6 +193,7 @@ impl Working {
             retention: self.retention,
             pending: self.pending_retention?,
             force_after: self.force_after,
+            fetched: self.search.fetched,
         })
     }
 
@@ -582,6 +602,12 @@ impl Ring {
                 .borrow()
                 .peek(&(tenant, generation))
                 .is_some_and(|working| !working.expired())
+    }
+
+    pub fn recent_policy(&self, tenant: u32, generation: u32) -> bool {
+        self.floor_record((tenant, generation))
+            .and_then(|record| record.fetched)
+            .is_some_and(|fetched| fetched.age() < MAX_CACHE_AGE)
     }
 
     fn cached_working(&self, key: (u32, u32)) -> Option<Working> {
@@ -1282,7 +1308,10 @@ impl Ring {
                 self.saw_day(day, asked);
                 let wall_ms = rt::wall_ms();
                 let mut search = SearchKeys::new(day.saturating_add(1), search);
-                search.fetched = Some(rt::now());
+                search.fetched = Some(FetchTime {
+                    wall_ms,
+                    instant: rt::now(),
+                });
                 let mut working = Working {
                     keys: TenantKeys::new(tenant, generation, &data, version, hash, ret),
                     day,

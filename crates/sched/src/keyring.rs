@@ -153,9 +153,11 @@ impl Keyring {
     fn refresh_pending(&self, tenant: u32, generation: u32) {
         let day = keys::wall_day();
         let mut attempts = self.pending_refreshes.borrow_mut();
-        if attempts.get(&(tenant, generation)) == Some(&day)
+        if attempts
+            .get(&(tenant, generation))
+            .is_some_and(|&highest| day <= highest)
             || self.ring.floor(tenant, generation).is_some_and(|floor| {
-                floor.seen == day
+                floor.seen >= day
                     && floor
                         .projected
                         .is_some_and(|projected| floor.day < projected)
@@ -543,7 +545,7 @@ impl Keys for Keyring {
                 return Err(Unsealable::Gone);
             }
             self.refuse_failed()?;
-            let mut refetch_failed = false;
+            let mut refetch_fault = None;
             let mut cacheable = if let Some(mark) = self.stepped_back() {
                 self.check_pending_floor(tenant, generation, wrap.day, Some(mark.0))?;
                 let fresh = if self.ring.fresh_policy(tenant, generation) {
@@ -551,8 +553,8 @@ impl Keys for Keyring {
                 } else {
                     self.ring.open(tenant, generation).await
                 };
-                refetch_failed = fresh.is_err();
-                if !refetch_failed {
+                refetch_fault = fresh.as_ref().err().copied();
+                if refetch_fault.is_none() {
                     self.mark.set(Some((rt::wall_ms(), rt::now())));
                 }
                 if self.ring.forgotten(tenant, generation) {
@@ -580,7 +582,12 @@ impl Keys for Keyring {
             };
             self.check_pending_floor(tenant, generation, wrap.day, None)?;
             if let Some(key) = self.cached_batch(tenant, generation, shard, id) {
-                if refetch_failed {
+                if let Some(fault) = refetch_fault {
+                    if matches!(fault, Fault::Unavailable | Fault::Busy)
+                        && self.ring.recent_policy(tenant, generation)
+                    {
+                        return Ok(key);
+                    }
                     return Err(Unsealable::Unavailable);
                 }
                 if self.ring.fresh_policy(tenant, generation) {
@@ -613,7 +620,7 @@ impl Keys for Keyring {
             self.refuse_failed()?;
             self.check_pending_floor(tenant, generation, wrap.day, None)?;
             if self.stepped_back().is_some()
-                || refetch_failed
+                || refetch_fault.is_some()
                 || !cacheable
                 || !self.ring.fresh_policy(tenant, generation)
                 || !self
