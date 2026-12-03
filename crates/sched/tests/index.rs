@@ -2065,6 +2065,7 @@ pub(crate) struct ForgetfulToy {
     forgotten: Cell<Option<(u32, u32)>>,
     forget_during: Option<ForgetDuring>,
     searches_until_forget: Cell<u32>,
+    reads_until_forget: Cell<u32>,
 }
 
 enum ForgetDuring {
@@ -2076,10 +2077,17 @@ impl ForgetfulToy {
     pub(crate) fn forget_on_search(&self, nth: u32) {
         self.searches_until_forget.set(nth);
     }
+
+    pub(crate) fn forget_on_ready(&self, nth: u32) {
+        self.reads_until_forget.set(nth);
+    }
 }
 
 impl KeySource for ForgetfulToy {
     fn get(&self, tenant: u32, generation: u32) -> Option<TenantKeys> {
+        if self.reads_until_forget.get() != 0 {
+            return None;
+        }
         self.toy.get(tenant, generation)
     }
 
@@ -2088,7 +2096,18 @@ impl KeySource for ForgetfulToy {
     }
 
     fn ready(&self, tenant: u32, generation: u32) -> Ready<'_> {
-        self.toy.ready(tenant, generation)
+        let remaining = self.reads_until_forget.get();
+        self.reads_until_forget.set(remaining.saturating_sub(1));
+        let keys = self.toy.ready(tenant, generation);
+        if remaining == 1 {
+            return Box::pin(async move {
+                sleep(Duration::from_millis(1)).await;
+                self.forget(tenant, generation);
+                drop(keys);
+                Err(KeyError::Unknown)
+            });
+        }
+        keys
     }
 }
 
