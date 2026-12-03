@@ -738,7 +738,6 @@ impl Suppressions {
             partition: PARTITION.1,
             entry: Entry::put(index::key(tenant, hash), value.encode(), sealed),
         };
-        self.alive(tenant, generation)?;
         parts
             .changes
             .index(shard, Claim::Control, vec![record])

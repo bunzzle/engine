@@ -2103,7 +2103,8 @@ impl KeySource for ForgetfulToy {
             return Box::pin(async move {
                 sleep(Duration::from_millis(1)).await;
                 self.forget(tenant, generation);
-                keys.await
+                drop(keys);
+                Err(KeyError::Unknown)
             });
         }
         keys
