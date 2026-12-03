@@ -9,7 +9,7 @@ use crypto::{
 use rt::{Buf, File, OpenOptions};
 
 use crate::file::{self, MASTER, Master};
-use crate::state::PendingRetention;
+use crate::state::{LOWERING_DELAY_DAYS, PendingRetention};
 use crate::{Entry, Error, State};
 
 pub const VERSION: u8 = 1;
@@ -17,7 +17,6 @@ pub const MAX_RETENTION: u16 = 3660;
 pub const EVENT_DAYS: u32 = 7;
 pub const SEARCH_KEYS: usize = EVENT_DAYS as usize + 1;
 pub const MODE: u32 = 0o600;
-const LOWERING_DELAY_DAYS: u32 = 2;
 const MASTERS: [&str; 2] = ["master.0", "master.1"];
 const SLOTS: [&str; 2] = ["keys.0", "keys.1"];
 const PHASE: &str = "phase";
@@ -337,11 +336,13 @@ impl Vault {
         let day = self.state.day;
         let entry = self.entry_mut(tenant, generation)?;
         let pending_retention = if days < entry.retention {
-            let effective_day = day.checked_add(LOWERING_DELAY_DAYS).ok_or(Error::Bad)?;
-            Some(PendingRetention {
-                days,
-                effective_day,
-            })
+            match entry.pending_retention {
+                Some(pending) if pending.days == days => Some(pending),
+                _ => Some(PendingRetention {
+                    days,
+                    effective_day: day.checked_add(LOWERING_DELAY_DAYS).ok_or(Error::Bad)?,
+                }),
+            }
         } else {
             None
         };

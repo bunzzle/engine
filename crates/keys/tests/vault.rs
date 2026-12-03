@@ -560,6 +560,15 @@ fn retention_state_format_three_refuses_corrupt_or_truncated_entries() {
 }
 
 #[test]
+fn retention_state_refuses_effective_days_outside_the_pending_window() {
+    let errors = [100, 103].map(|day| State::decode(&format_three_state([(5, day), (0, 0)])).err());
+    assert_eq!(errors, [Some(Error::Corrupt("pending retention")); 2]);
+    for day in [101, 102] {
+        assert!(State::decode(&format_three_state([(5, day), (0, 0)])).is_ok());
+    }
+}
+
+#[test]
 fn retention_decrease_waits_two_days_before_shredding() {
     let driver = Rc::new(SimDriver::new(14, quiet()));
     run_retention(&driver, async {

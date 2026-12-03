@@ -181,6 +181,8 @@ impl Keys for Toy {
                     day: TOY_DAY,
                     oldest: TOY_DAY,
                     retention: 30,
+                    pending_retention: None,
+                    force_after: Duration::ZERO,
                     today: public(TOY_DAY),
                     tomorrow: public(TOY_DAY + 1),
                     search: SearchKeys::default(),

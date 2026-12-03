@@ -33,6 +33,11 @@ pub enum Request {
         generation: u32,
         days: u16,
     },
+    RetentionKeys {
+        tenant: u32,
+        generation: u32,
+        days: u16,
+    },
     Settled {
         day: u32,
     },
@@ -251,9 +256,18 @@ impl Request {
                 tenant,
                 generation,
                 days,
+            }
+            | Self::RetentionKeys {
+                tenant,
+                generation,
+                days,
             } => frame(
                 out,
-                5,
+                if matches!(self, Self::Retention { .. }) {
+                    5
+                } else {
+                    12
+                },
                 id,
                 &[
                     &tenant.to_le_bytes(),
@@ -402,6 +416,11 @@ impl Request {
                 generation: r.u32()?,
                 hook: r.u32()?,
                 version: r.u8()?,
+            },
+            12 => Self::RetentionKeys {
+                tenant: r.u32()?,
+                generation: r.u32()?,
+                days: r.u16()?,
             },
             _ => return Err(Error::Bad),
         };
@@ -660,6 +679,11 @@ mod tests {
                 },
             },
             Request::Retention {
+                tenant: 2,
+                generation: 3,
+                days: 7,
+            },
+            Request::RetentionKeys {
                 tenant: 2,
                 generation: 3,
                 days: 7,

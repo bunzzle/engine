@@ -9,6 +9,7 @@ const FORMAT: u8 = 3;
 const FIXED: usize = 1 + 4 + 16 + 32 + 4;
 const ENTRY_V2: usize = 4 + 4 + 2 + 4 + 32 + 32;
 const ENTRY: usize = ENTRY_V2 + 2 + 4;
+pub(crate) const LOWERING_DELAY_DAYS: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingRetention {
@@ -68,6 +69,7 @@ impl State {
         };
         let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().expect("2 bytes"));
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+        let day = u32_at(1);
         let count = u32_at(53) as usize;
         if count.checked_mul(entry_len) != Some(bytes.len() - FIXED) {
             return Err(Error::Corrupt("state length"));
@@ -89,7 +91,10 @@ impl State {
                         if days > 0
                             && days < retention
                             && days <= MAX_RETENTION
-                            && effective_day > 0 =>
+                            && matches!(
+                                effective_day.checked_sub(day),
+                                Some(1..=LOWERING_DELAY_DAYS)
+                            ) =>
                     {
                         Some(PendingRetention {
                             days,
@@ -112,7 +117,7 @@ impl State {
             tenants.insert(tenant, entry);
         }
         Ok(Self {
-            day: u32_at(1),
+            day,
             naming: Secret::from_slice(&bytes[5..21])?,
             system: Secret::from_slice(&bytes[21..53])?,
             tenants,
