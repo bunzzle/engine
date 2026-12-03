@@ -48,8 +48,21 @@ pub struct BatchStats {
     pub cache: CacheStats,
 }
 
+#[derive(Clone, Copy)]
+struct Floor {
+    day: u32,
+    id: u64,
+}
+
+impl Floor {
+    fn allows(self, floor_id: u64, day: u32) -> bool {
+        self.id == floor_id && day >= self.day
+    }
+}
+
 struct Opened {
     batch: Rc<Batch>,
+    floor_id: u64,
     seals: u32,
     since: Instant,
 }
@@ -59,14 +72,15 @@ struct Cached {
     tenant: u32,
     generation: u32,
     day: u32,
+    floor_id: u64,
     key: Rc<BatchKey>,
 }
 
 pub struct Batches {
     settings: BatchSettings,
     next_sweep: Option<Instant>,
-    floors: Cache<(u32, u32), u32>,
-    max_evicted_floor: u32,
+    floors: Cache<(u32, u32), Floor>,
+    next_floor_id: u64,
     open: HashMap<(u32, u32, u16), Opened>,
     cache: Cache<(u16, u64), Cached>,
     stats: BatchStats,
@@ -78,7 +92,7 @@ impl Batches {
             settings,
             next_sweep: None,
             floors: Cache::new(settings.cache),
-            max_evicted_floor: 0,
+            next_floor_id: 0,
             open: HashMap::new(),
             cache: Cache::new(settings.cache),
             stats: BatchStats::default(),
@@ -117,6 +131,10 @@ impl Batches {
         }
         let (tenant, generation) = (working.keys.tenant(), working.keys.generation());
         self.advance(tenant, generation, working.oldest);
+        let floor = self.floors.peek(&(tenant, generation)).copied();
+        if floor.is_some_and(|floor| working.day < floor.day) {
+            return Err(crypto::Error::Key);
+        }
         let slot = (tenant, generation, shard);
         if let Some(opened) = self.open.get_mut(&slot) {
             if now.saturating_duration_since(opened.since) >= self.settings.age {
@@ -125,7 +143,7 @@ impl Batches {
                 self.stats.day += 1;
             } else if opened.seals >= self.settings.seals {
                 self.stats.full += 1;
-            } else {
+            } else if floor.is_some_and(|floor| floor.allows(opened.floor_id, opened.batch.day)) {
                 opened.seals += 1;
                 return Ok(Rc::clone(&opened.batch));
             }
@@ -157,11 +175,12 @@ impl Batches {
             working.day,
             Rc::clone(&batch.key),
         );
-        if self.settings.cache != 0 {
+        if let Some(floor) = floor {
             self.open.insert(
                 slot,
                 Opened {
                     batch: Rc::clone(&batch),
+                    floor_id: floor.id,
                     seals: 1,
                     since: now,
                 },
@@ -181,15 +200,16 @@ impl Batches {
         let floor = self.floor(tenant, generation);
         if let Some(opened) = self.open.get(&(tenant, generation, shard))
             && opened.batch.id == id
+            && floor.is_some_and(|floor| floor.allows(opened.floor_id, opened.batch.day))
         {
-            return (opened.batch.day >= floor).then(|| Rc::clone(&opened.batch.key));
+            return Some(Rc::clone(&opened.batch.key));
         }
         let found = self.cache.get(&(shard, id))?;
         if (found.tenant, found.generation) != (tenant, generation) {
             self.stats.mismatched += 1;
             return None;
         }
-        if found.day < floor {
+        if !floor.is_some_and(|floor| floor.allows(found.floor_id, found.day)) {
             self.cache.remove(&(shard, id));
             return None;
         }
@@ -211,7 +231,10 @@ impl Batches {
             self.stats.mismatched += 1;
             return;
         }
-        if self.settings.cache == 0 || day < self.floor(tenant, generation) {
+        let Some(floor) = self.floor(tenant, generation) else {
+            return;
+        };
+        if day < floor.day {
             return;
         }
         self.cache.put(
@@ -220,15 +243,14 @@ impl Batches {
                 tenant,
                 generation,
                 day,
+                floor_id: floor.id,
                 key,
             },
         );
     }
 
-    fn floor(&mut self, tenant: u32, generation: u32) -> u32 {
-        self.floors
-            .get(&(tenant, generation))
-            .unwrap_or(self.max_evicted_floor)
+    fn floor(&mut self, tenant: u32, generation: u32) -> Option<Floor> {
+        self.floors.get(&(tenant, generation))
     }
 
     pub fn advance(&mut self, tenant: u32, generation: u32, oldest: u32) {
@@ -236,14 +258,22 @@ impl Batches {
             return;
         }
         let owner = (tenant, generation);
-        let previous = self.floors.get(&owner);
-        let oldest = oldest.max(previous.unwrap_or(self.max_evicted_floor));
-        if previous == Some(oldest) {
+        if let Some(mut floor) = self.floors.get(&owner) {
+            if oldest > floor.day {
+                floor.day = oldest;
+                self.floors.put(owner, floor);
+            }
             return;
         }
-        if let Some((_, floor)) = self.floors.put_with_eviction(owner, oldest) {
-            self.max_evicted_floor = self.max_evicted_floor.max(floor);
-        }
+        let floor = Floor {
+            day: oldest,
+            id: self.next_floor_id,
+        };
+        self.next_floor_id = self
+            .next_floor_id
+            .checked_add(1)
+            .expect("floor ids exhausted");
+        self.floors.put(owner, floor);
     }
 
     pub fn sweep(&mut self, now: Instant) {
@@ -253,12 +283,19 @@ impl Batches {
         self.open.retain(|_, opened| {
             let young = now.saturating_duration_since(opened.since) < age;
             if !young {
-                closed.push(Rc::clone(&opened.batch));
+                closed.push((Rc::clone(&opened.batch), opened.floor_id));
             }
             young
         });
         self.stats.aged += closed.len() as u64;
-        for batch in closed {
+        for (batch, floor_id) in closed {
+            if self
+                .floors
+                .peek(&(batch.tenant, batch.generation))
+                .is_none_or(|floor| floor.id != floor_id)
+            {
+                continue;
+            }
             self.remember(
                 batch.tenant,
                 batch.generation,

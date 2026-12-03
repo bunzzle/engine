@@ -3033,6 +3033,79 @@ fn keyring_refuses_a_shredded_batch_key_after_its_floor_is_evicted() {
 }
 
 #[test]
+fn keyring_refuses_to_seal_with_a_stale_day_after_floor_eviction() {
+    use keys::proto::{Answer, Request};
+
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let clock = Rc::new(SimDriver::new(50, config));
+    let machine = Machine::new(Rc::clone(&clock), 1, Stalls::default());
+    keys_up(
+        &machine,
+        KeySettings {
+            tick: Duration::from_secs(10),
+            ..KeySettings::default()
+        },
+    );
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(73), async {
+            keys_listening().await;
+            let batches = BatchSettings {
+                cache: 1,
+                ..BatchSettings::default()
+            };
+            let keyring = keyring_with_batches(1, RingSettings::new(1), batches);
+            let ring = keyring.ring();
+            keyring.create(1, 1).await.expect("create tenant");
+            sleep(Duration::from_hours(24)).await;
+            ring.fresh(1, 1).await.expect("open on the next day");
+            let batch = keyring.batch(1, 1, 0, 7).await.expect("seal live batch");
+            let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+            assert_eq!(wrap.day, 20_001);
+
+            renew_before_vault_rollover(ring, &clock, wrap.day - 1, 1).await;
+            assert_eq!(keys::wall_day(), wrap.day + 1);
+            keyring
+                .create(2, 1)
+                .await
+                .expect("observe the new vault day");
+            keyring
+                .batch(2, 1, 0, 2)
+                .await
+                .expect("evict the first floor");
+            assert_eq!(keyring.batch_stats().floors_evicted, 1);
+            assert_eq!((ring.day(), ring.day_seen()), (wrap.day + 1, wrap.day + 1));
+
+            clock.jump_wall_clock(DAY_MS);
+            let working = ring.get(1, 1).expect("stale working is still held");
+            assert_eq!((working.day, working.seen), (wrap.day, wrap.day + 2));
+            assert!(ring.fresh_policy(1, 1));
+            let sealed = keyring.batch(1, 1, 0, 8).await;
+            clock.jump_wall_clock(-DAY_MS);
+
+            sleep(Duration::from_hours(24)).await;
+            assert!(matches!(
+                ring.call(&Request::Settled { day: wrap.day }).await,
+                Ok(Answer::Done)
+            ));
+            assert_eq!(
+                ring.unwrap(1, 1, 0, 7, &wrap).await.err(),
+                Some(keys::Fault::Gone)
+            );
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Gone)
+            );
+            assert_eq!(sealed.err(), Some(KeyError::Unavailable));
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+#[test]
 fn keyring_drops_a_shredded_batch_key_with_working() {
     shredded_batch_key(Shred::Working, 1);
 }
