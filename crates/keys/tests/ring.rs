@@ -1567,6 +1567,105 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
     });
 }
 
+#[test]
+fn a_retention_lowered_on_another_ring_trims_search_keys_on_every_ring() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_hours(130), async {
+            let force_after = Duration::from_hours(2);
+            let _server = serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    force_after,
+                    tick: Duration::from_mins(15),
+                    ..Settings::default()
+                },
+            )
+            .await;
+            let ring_settings = || RingSettings {
+                force_after,
+                slow: Duration::from_mins(20),
+                ..settings()
+            };
+            let a = Ring::new(hosts(&[1]).0, ring_settings());
+            let b = Ring::new(hosts(&[1]).0, ring_settings());
+
+            a.create(4, 1, 3).await.expect("create tenant on a");
+            let first = a.get(4, 1).expect("initial keys on a");
+            assert_eq!(first.retention, 3);
+            assert!(first.pending_retention().is_none());
+            let key = Secret::new([3; 32]);
+            let old = seal_batch(&first.today, 4, 1, DAY, 2, 77, &key).expect("wrap old batch");
+            let next = seal_batch(&first.tomorrow, 4, 1, DAY + 1, 2, 78, &key)
+                .expect("wrap batch on day after create");
+
+            sleep(Duration::from_hours(51)).await;
+            let decrease_day = DAY + 2;
+            let effective_day = decrease_day + 2;
+            assert_eq!(wall_day(), decrease_day);
+            b.create(4, 1, 1).await.expect("schedule decrease on b");
+            assert!(a.get(4, 1).is_none(), "initial cache expired");
+            let pending = a.open(4, 1).await.expect("refetch expired keys on a");
+            let decrease = pending.pending_retention().expect("pending decrease on a");
+            assert_eq!((decrease.days, decrease.effective_day), (1, effective_day));
+            let lowered = seal_batch(&pending.today, 4, 1, decrease_day, 2, 79, &key)
+                .expect("wrap batch on decrease day");
+            let kept = seal_batch(&pending.tomorrow, 4, 1, effective_day - 1, 2, 80, &key)
+                .expect("wrap retained batch");
+
+            for (wait, jump, after_refetch, day, oldest, retention) in [
+                (0, 0, 0, decrease_day, DAY, 3),
+                (24, 0, 0, effective_day - 1, DAY, 3),
+                (16, 5, 1, effective_day, DAY, 1),
+                (2, 0, 0, effective_day, effective_day - 1, 1),
+                (24, 0, 0, effective_day + 1, effective_day, 1),
+            ] {
+                let wait = Duration::from_hours(wait);
+                sleep(wait).await;
+                clock.jump_wall_clock(jump * 3_600_000);
+                if wait >= keys::MAX_CACHE_AGE {
+                    assert!(a.get(4, 1).is_none(), "cache expired on wall day {day}");
+                    a.open(4, 1).await.expect("refetch expired keys on a");
+                }
+                sleep(Duration::from_hours(after_refetch)).await;
+                assert_eq!(wall_day(), day);
+
+                let vault = b.call(&Request::Open { tenant: 4, generation: 1 }).await;
+                assert!(
+                    matches!(vault, Ok(Answer::Keys { oldest: vault_oldest, .. }) if vault_oldest == oldest),
+                    "vault floor on wall day {day} should be {oldest}"
+                );
+                let floor = oldest.max(day - u32::from(retention));
+                let cached = a.get(4, 1).expect("cached keys on a");
+                assert_eq!(cached.retention, retention, "retention on wall day {day}");
+                let sealing = a.sealing(4, 1).await.expect("sealing keys on a");
+                for (id, wrap) in [(77, &old), (78, &next), (79, &lowered), (80, &kept)] {
+                    let live = wrap.day >= floor;
+                    assert_eq!(
+                        cached.search.days().contains(&wrap.day),
+                        live,
+                        "cached search for batch day {} on wall day {day} at floor {floor}",
+                        wrap.day
+                    );
+                    assert_eq!(
+                        sealing.search_key(wrap.day, day).is_some(),
+                        live,
+                        "sealing search for batch day {} on wall day {day} at floor {floor}",
+                        wrap.day
+                    );
+                    check_retention_batch(&a, id, wrap, oldest, floor, &key).await;
+                }
+            }
+        })
+        .await
+        .expect("two-ring retention test timed out");
+    });
+}
+
 async fn check_retention_batch(
     ring: &Ring,
     id: u64,
