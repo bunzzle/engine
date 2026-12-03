@@ -13,7 +13,7 @@ use rt::{Instant, Sender};
 use crate::cache::{Cache, CacheStats};
 use crate::proto::{Answer, Request};
 use crate::server::FORCE_AFTER;
-use crate::{Client, Error, search_floor};
+use crate::{Client, Error, PendingRetention, search_floor};
 
 pub type Connecting = Pin<Box<dyn Future<Output = Result<Client, Error>>>>;
 pub type Connect = Rc<dyn Fn() -> Connecting>;
@@ -76,6 +76,8 @@ pub struct Floor {
 pub struct SearchKeys {
     first: u32,
     keys: Arc<Vec<Secret<16>>>,
+    pending_retention: Option<PendingRetention>,
+    force_after: Duration,
 }
 
 impl SearchKeys {
@@ -84,6 +86,8 @@ impl SearchKeys {
         Self {
             first: last.saturating_add(1).saturating_sub(count),
             keys: Arc::new(keys),
+            pending_retention: None,
+            force_after: Duration::ZERO,
         }
     }
 
@@ -106,14 +110,50 @@ impl SearchKeys {
                 keys.extend(self.keys.iter().skip(skip).map(Secret::copy));
                 keys
             }),
+            pending_retention: self.pending_retention,
+            force_after: self.force_after,
         }
     }
 }
 
 impl Working {
+    pub fn pending_retention(&self) -> Option<PendingRetention> {
+        self.search.pending_retention
+    }
+
+    fn pending_at(&self, day: u32) -> Option<PendingRetention> {
+        self.pending_retention()
+            .filter(|pending| day >= pending.effective_day)
+    }
+
+    fn retention_at(&self, day: u32) -> u16 {
+        self.pending_at(day)
+            .map_or(self.retention, |pending| pending.days)
+    }
+
+    fn pending_floor(&self, day: u32) -> Option<u32> {
+        self.pending_at(day)
+            .map(|pending| day.saturating_sub(u32::from(pending.days)))
+    }
+
     pub fn search_key(&self, day: u32, wall: u32) -> Option<&Secret<16>> {
         if day < search_floor(self.oldest, wall) {
             return None;
+        }
+        if self.pending_at(wall).is_some() {
+            let mut shred_day = wall;
+            if rt::in_runtime() {
+                let wall_ms = rt::wall_ms();
+                if day_at(wall_ms) == wall {
+                    shred_day = forced_day(wall_ms, self.search.force_after);
+                }
+            }
+            if self
+                .pending_floor(shred_day)
+                .is_some_and(|floor| day < floor)
+            {
+                return None;
+            }
         }
         self.search.get(day)
     }
@@ -136,10 +176,9 @@ fn day_at(wall_ms: u64) -> u32 {
     u32::try_from(wall_ms / DAY_MS).unwrap_or(u32::MAX)
 }
 
-fn cached_search_floor(oldest: u32, retention: u16, wall_ms: u64, force_after: Duration) -> u32 {
+fn forced_day(wall_ms: u64, force_after: Duration) -> u32 {
     let force_ms = u64::try_from(force_after.as_millis()).unwrap_or(u64::MAX);
-    let forced_day = day_at(wall_ms.saturating_sub(force_ms));
-    search_floor(oldest, day_at(wall_ms)).max(forced_day.saturating_sub(u32::from(retention)))
+    day_at(wall_ms.saturating_sub(force_ms))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,10 +506,13 @@ impl Ring {
         }
         let key = (tenant, generation);
         let mut working = self.inner.tenants.borrow_mut().get(&key)?;
-        if self.trim_search_keys(&mut working, rt::wall_ms()) {
+        let wall_ms = rt::wall_ms();
+        if self.trim_search_keys(&mut working, wall_ms) {
             self.cache_working(key, working.clone());
             self.count(|s| s.search_evicted += 1);
         }
+        working.retention =
+            working.retention_at(forced_day(wall_ms, self.inner.settings.force_after));
         Some(working)
     }
 
@@ -492,6 +534,16 @@ impl Ring {
         {
             self.count(|s| s.gone += 1);
             return Err(Fault::Gone);
+        }
+        let tenants = self.inner.tenants.borrow();
+        let shred_day = forced_day(rt::wall_ms(), self.inner.settings.force_after);
+        if tenants
+            .peek(&(tenant, generation))
+            .and_then(|working| working.pending_floor(shred_day))
+            .is_some_and(|floor| day < floor)
+        {
+            self.count(|s| s.unavailable += 1);
+            return Err(Fault::Unavailable);
         }
         Ok(())
     }
@@ -522,12 +574,9 @@ impl Ring {
     }
 
     fn trim_search_keys(&self, working: &mut Working, wall_ms: u64) -> bool {
-        let floor = cached_search_floor(
-            working.oldest,
-            working.retention,
-            wall_ms,
-            self.inner.settings.force_after,
-        );
+        let shred_day = forced_day(wall_ms, self.inner.settings.force_after);
+        let floor = search_floor(working.oldest, day_at(wall_ms))
+            .max(shred_day.saturating_sub(u32::from(working.retention_at(shred_day))));
         let days = working.search.days();
         if days.start >= floor || days.is_empty() {
             return false;
@@ -795,7 +844,7 @@ impl Ring {
             retention,
         };
         let asked = wall_day();
-        let mut working = self.answered(tenant, generation, asked, self.call(&request).await)?;
+        let working = self.answered(tenant, generation, asked, self.call(&request).await)?;
         self.live(tenant, generation)?;
         let key = (tenant, generation);
         self.record_floor(key, &working);
@@ -811,10 +860,11 @@ impl Ring {
             Err(error) => return Err(self.fault(Some(error), None)),
         }
         self.live(tenant, generation)?;
-        if !self.failed() {
-            working.retention = retention;
-            self.cache_working(key, working);
-        }
+        let request = Request::Open { tenant, generation };
+        let asked = wall_day();
+        let working = self.answered(tenant, generation, asked, self.call(&request).await)?;
+        self.live(tenant, generation)?;
+        self.cache_working(key, working);
         Ok(())
     }
 
@@ -1053,6 +1103,7 @@ impl Ring {
                 day,
                 oldest,
                 retention,
+                pending_retention,
                 version,
                 data,
                 hash,
@@ -1069,6 +1120,9 @@ impl Ring {
                 }
                 self.saw_day(day, asked);
                 let wall_ms = rt::wall_ms();
+                let mut search = SearchKeys::new(day.saturating_add(1), search);
+                search.pending_retention = pending_retention;
+                search.force_after = self.inner.settings.force_after;
                 let mut working = Working {
                     keys: TenantKeys::new(tenant, generation, &data, version, hash, ret),
                     day,
@@ -1076,7 +1130,7 @@ impl Ring {
                     retention,
                     today,
                     tomorrow,
-                    search: SearchKeys::new(day.saturating_add(1), search),
+                    search,
                     seen: day_at(wall_ms),
                 };
                 self.trim_search_keys(&mut working, wall_ms);

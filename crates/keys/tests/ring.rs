@@ -12,8 +12,8 @@ use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use crypto::{BatchKey, DkimAlg, Plain, Secret, Wrap, seal_batch};
 use keys::proto::{Answer, Frames, Request};
 use keys::{
-    Audit, BatchSettings, Batches, Client, Connect, EVENT_DAYS, Error, Fault, Floor, Group, Ring,
-    RingSettings, Server, Settings, Vault, wall_day,
+    Audit, BatchSettings, Batches, Client, Connect, EVENT_DAYS, Error, Fault, Floor, Group,
+    PendingRetention, Ring, RingSettings, Server, Settings, Vault, wall_day,
 };
 use rt::sim::{Config, SimDriver};
 use rt::{Buf, Runtime, TcpListener, TcpStream, sleep, spawn};
@@ -136,6 +136,7 @@ impl Fake {
             day,
             oldest,
             retention,
+            pending_retention: None,
             version: 1,
             data: Secret::new([5; 32]),
             hash: Secret::new([6; 16]),
@@ -634,13 +635,133 @@ fn create_retry_updates_cached_retention() {
             ring.create(4, 1, 30).await.expect("create");
             assert_eq!(ring.get(4, 1).expect("cached").retention, 30);
             ring.create(4, 1, 7).await.expect("create retry");
-            assert_eq!(ring.get(4, 1).expect("cached").retention, 7);
+            let pending = Some(PendingRetention {
+                days: 7,
+                effective_day: DAY + 2,
+            });
+            let cached = ring.get(4, 1).expect("cached retry");
+            assert_eq!(
+                (cached.retention, cached.pending_retention()),
+                (30, pending)
+            );
             let fresh = ring.fresh(4, 1).await.expect("fresh");
-            assert_eq!(fresh.retention, 7);
-            assert_eq!(fresh.next_day().retention, 7);
+            assert_eq!((fresh.retention, fresh.pending_retention()), (30, pending));
+            let next = fresh.next_day();
+            assert_eq!((next.retention, next.pending_retention()), (30, pending));
+
+            ring.create(4, 1, 60).await.expect("raise retention");
+            let raised = ring.get(4, 1).expect("cached raise");
+            assert_eq!((raised.retention, raised.pending_retention()), (60, None));
+            let fresh = ring.fresh(4, 1).await.expect("fresh raise");
+            assert_eq!((fresh.retention, fresh.pending_retention()), (60, None));
         })
         .await
         .expect("retention test timed out");
+    });
+}
+
+#[test]
+fn cached_working_keeps_keys_until_the_vault_shreds_on_the_lower_retention() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(8, config));
+    run(&driver, async {
+        rt::timeout(Duration::from_hours(130), async {
+            let force_after = Duration::from_hours(2);
+            let _server = serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    force_after,
+                    tick: Duration::from_mins(15),
+                    ..Settings::default()
+                },
+            )
+            .await;
+            let ring = Ring::new(
+                hosts(&[1]).0,
+                RingSettings {
+                    force_after,
+                    slow: Duration::from_mins(20),
+                    ..settings()
+                },
+            );
+            ring.create(4, 1, 3).await.expect("create tenant");
+            let first = ring.get(4, 1).expect("initial keys");
+            let key = Secret::new([3; 32]);
+            let first_wrap = seal_batch(&first.today, 4, 1, DAY, 2, 77, &key).expect("wrap");
+
+            sleep(Duration::from_hours(51)).await;
+            let decrease_day = DAY + 2;
+            assert_eq!(wall_day(), decrease_day);
+            assert!(matches!(
+                ring.call(&Request::Retention {
+                    tenant: 4,
+                    generation: 1,
+                    days: 1,
+                })
+                .await
+                .expect("schedule decrease"),
+                Answer::Done
+            ));
+            let cached = ring.fresh(4, 1).await.expect("fetch pending decrease");
+            assert_eq!(cached.day, decrease_day);
+            let wraps = [
+                first_wrap,
+                seal_batch(&cached.tomorrow, 4, 1, decrease_day + 1, 2, 78, &key)
+                    .expect("wrap tomorrow"),
+            ];
+            let opens = ring.stats().opens;
+            for (hours, day, oldest, retention) in [
+                (0, decrease_day, DAY, 3),
+                (24, decrease_day + 1, DAY, 3),
+                (22, decrease_day + 2, DAY, 3),
+                (2, decrease_day + 2, DAY + 3, 1),
+                (24, decrease_day + 3, DAY + 4, 1),
+            ] {
+                sleep(Duration::from_hours(hours)).await;
+                assert_eq!(wall_day(), day);
+                assert!(matches!(
+                    ring.call(&Request::Open { tenant: 4, generation: 1 }).await,
+                    Ok(Answer::Keys { oldest: vault_oldest, .. }) if vault_oldest == oldest
+                ));
+                let working = ring.get(4, 1).expect("still cached");
+                assert_eq!(working.day, decrease_day);
+                assert_eq!(working.retention, retention);
+                for (id, wrap) in (77..).zip(&wraps) {
+                    let live = wrap.day >= oldest;
+                    let unwraps = ring.stats().unwraps;
+                    let result = ring.unwrap(4, 1, 2, id, wrap).await;
+                    if live {
+                        assert_eq!(result.expect("live batch").expose(), key.expose());
+                    } else {
+                        assert_eq!(
+                            result.err(),
+                            Some(Fault::Unavailable),
+                            "batch on day {day} at floor {oldest}"
+                        );
+                        assert_eq!(
+                            ring.stats().unwraps,
+                            unwraps,
+                            "sent a request for a shredded batch on day {day}"
+                        );
+                    }
+                    assert_eq!(
+                        working.search.days().contains(&wrap.day),
+                        live,
+                        "cached search on day {day} at floor {oldest}"
+                    );
+                    assert_eq!(
+                        cached.search_key(wrap.day, day).is_some(),
+                        live,
+                        "held search on day {day} at floor {oldest}"
+                    );
+                }
+            }
+            assert_eq!(ring.stats().opens, opens);
+        })
+        .await
+        .expect("cached retention test timed out");
     });
 }
 

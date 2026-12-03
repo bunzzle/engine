@@ -197,6 +197,7 @@ fn keys_answer(keys: Keys) -> Answer {
         day: keys.day,
         oldest: keys.oldest,
         retention: keys.retention,
+        pending_retention: keys.pending_retention,
         version: keys.version,
         data: keys.data,
         hash: keys.hash,

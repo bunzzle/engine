@@ -1,12 +1,12 @@
 use crypto::{DkimAlg, Plain, Secret, WRAP, Wrap};
 
-use crate::Error;
+use crate::{Error, MAX_RETENTION, PendingRetention, SEARCH_KEYS};
 
 pub const MAX_FRAME: usize = 4096;
-use crate::SEARCH_KEYS;
 const _: () = assert!(SEARCH_KEYS <= u8::MAX as usize);
-const _: () = assert!(HEAD + KEYS_BODY + 16 * SEARCH_KEYS <= MAX_FRAME);
+const _: () = assert!(HEAD + KEYS_BODY + 16 * SEARCH_KEYS + PENDING_RETENTION <= MAX_FRAME);
 const KEYS_BODY: usize = 140;
+const PENDING_RETENTION: usize = 6;
 const HEAD: usize = 9;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +82,7 @@ pub enum Answer {
         day: u32,
         oldest: u32,
         retention: u16,
+        pending_retention: Option<PendingRetention>,
         version: u8,
         data: Secret<32>,
         hash: Secret<16>,
@@ -439,6 +440,7 @@ impl Answer {
                 day,
                 oldest,
                 retention,
+                pending_retention,
                 version,
                 data,
                 hash,
@@ -466,6 +468,13 @@ impl Answer {
                     &count,
                 ];
                 body.extend(search.iter().map(|key| &key.expose()[..]));
+                let pending_days;
+                let effective_day;
+                if let Some(pending) = pending_retention {
+                    pending_days = pending.days.to_le_bytes();
+                    effective_day = pending.effective_day.to_le_bytes();
+                    body.extend([&pending_days[..], &effective_day[..]]);
+                }
                 frame(out, 0x82, id, &body);
             }
             Self::Key(key) => frame(out, 0x83, id, &[key.expose()]),
@@ -496,28 +505,50 @@ impl Answer {
                 system: r.secret()?,
                 system_hash: r.secret()?,
             },
-            0x82 => Self::Keys {
-                day: r.u32()?,
-                oldest: r.u32()?,
-                retention: r.u16()?,
-                version: r.u8()?,
-                data: r.secret()?,
-                hash: r.secret()?,
-                ret: r.secret()?,
-                today: r.array()?,
-                tomorrow: r.array()?,
-                search: {
-                    let count = usize::from(r.u8()?);
-                    if count > SEARCH_KEYS {
-                        return Err(Error::Bad);
-                    }
-                    let mut keys = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        keys.push(r.secret()?);
-                    }
-                    keys
-                },
-            },
+            0x82 => {
+                let day = r.u32()?;
+                let oldest = r.u32()?;
+                let retention = r.u16()?;
+                Self::Keys {
+                    day,
+                    oldest,
+                    retention,
+                    version: r.u8()?,
+                    data: r.secret()?,
+                    hash: r.secret()?,
+                    ret: r.secret()?,
+                    today: r.array()?,
+                    tomorrow: r.array()?,
+                    search: {
+                        let count = usize::from(r.u8()?);
+                        if count > SEARCH_KEYS {
+                            return Err(Error::Bad);
+                        }
+                        let mut keys = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            keys.push(r.secret()?);
+                        }
+                        keys
+                    },
+                    pending_retention: if r.bytes.is_empty() {
+                        None
+                    } else {
+                        let days = r.u16()?;
+                        let effective_day = r.u32()?;
+                        if days == 0
+                            || days >= retention
+                            || days > MAX_RETENTION
+                            || effective_day == 0
+                        {
+                            return Err(Error::Bad);
+                        }
+                        Some(PendingRetention {
+                            days,
+                            effective_day,
+                        })
+                    },
+                }
+            }
             0x83 => Self::Key(r.secret()?),
             0x84 => Self::Dkim {
                 public: r.bytes()?,
@@ -535,7 +566,15 @@ impl Answer {
         HEAD + match self {
             Self::Done => 0,
             Self::Hello { .. } => 85,
-            Self::Keys { search, .. } => KEYS_BODY + 16 * search.len(),
+            Self::Keys {
+                search,
+                pending_retention,
+                ..
+            } => {
+                KEYS_BODY
+                    + 16 * search.len()
+                    + PENDING_RETENTION * usize::from(pending_retention.is_some())
+            }
             Self::Key(_) => 32,
             Self::Dkim { public, blob } => 4 + public.len() + blob.len(),
             Self::Signature(signature) => 2 + signature.len(),
@@ -595,7 +634,7 @@ mod tests {
     use crypto::{DkimAlg, Plain, Secret, Wrap};
 
     use super::{Answer, Frames, Request};
-    use crate::Error;
+    use crate::{Error, PendingRetention};
 
     fn requests() -> Vec<Request> {
         vec![
@@ -692,6 +731,7 @@ mod tests {
                 day: 1,
                 oldest: 8,
                 retention: 7,
+                pending_retention: None,
                 version: 1,
                 data: Secret::new([3; 32]),
                 hash: Secret::new([4; 16]),
@@ -704,6 +744,10 @@ mod tests {
                 day: 9,
                 oldest: 2,
                 retention: 7,
+                pending_retention: Some(PendingRetention {
+                    days: 3,
+                    effective_day: 11,
+                }),
                 version: 1,
                 data: Secret::new([3; 32]),
                 hash: Secret::new([4; 16]),
@@ -742,6 +786,7 @@ mod tests {
             day: 9,
             oldest: 1,
             retention: 7,
+            pending_retention: None,
             version: 1,
             data: Secret::new([3; 32]),
             hash: Secret::new([4; 16]),

@@ -26,7 +26,7 @@ pub use ring::{
 };
 pub use server::{Server, Settings, Stats, Stream};
 pub use signers::Signers;
-pub use state::{Entry, State};
+pub use state::{Entry, PendingRetention, State};
 pub use vault::{
     EVENT_DAYS, Keys, Listed, MAX_RETENTION, MODE, SEARCH_KEYS, VERSION, Vault, search_floor,
 };

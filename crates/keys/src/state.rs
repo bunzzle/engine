@@ -10,10 +10,10 @@ const FIXED: usize = 1 + 4 + 16 + 32 + 4;
 const ENTRY_V2: usize = 4 + 4 + 2 + 4 + 32 + 32;
 const ENTRY: usize = ENTRY_V2 + 2 + 4;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PendingRetention {
-    pub(crate) days: u16,
-    pub(crate) effective_day: u32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingRetention {
+    pub days: u16,
+    pub effective_day: u32,
 }
 
 pub struct Entry {
