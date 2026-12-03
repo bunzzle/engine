@@ -276,10 +276,11 @@ impl Batches {
     }
 
     pub fn forget(&mut self, tenant: u32, generation: u32) {
-        self.floors.remove(&(tenant, generation));
+        self.floors
+            .retain(|&(t, g), _| t != tenant || g > generation);
         self.open
-            .retain(|&(t, g, _), _| (t, g) != (tenant, generation));
+            .retain(|&(t, g, _), _| t != tenant || g > generation);
         self.cache
-            .retain(|_, cached| (cached.tenant, cached.generation) != (tenant, generation));
+            .retain(|_, cached| cached.tenant != tenant || cached.generation > generation);
     }
 }

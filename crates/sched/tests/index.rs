@@ -3628,6 +3628,35 @@ fn keyring_seals_after_a_failed_open_after_midnight() {
 }
 
 #[test]
+fn keyring_forget_clears_every_older_generation() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(55, config));
+    let machine = Machine::new(driver, 1, Stalls::default());
+    keys_up(&machine, KeySettings::default());
+    machine.block_on(0, async move {
+        timeout(Duration::from_secs(30), async {
+            keys_listening().await;
+            let keyring = keyring_with(30, RingSettings::new(1));
+            keyring.create(1, 1).await.expect("create tenant");
+            keyring.batch(1, 1, 0, 7).await.expect("seal batch");
+            assert!(keyring.ring().get(1, 1).is_some());
+            assert_eq!(keyring.retention_count(), 1);
+            assert_ne!(keyring.batch_counts(), (0, 0, 0));
+            keyring.forget(1, 2);
+            assert!(keyring.ring().forgotten(1, 1));
+            assert_eq!(keyring.batch_counts(), (0, 0, 0));
+            assert_eq!(keyring.retention_count(), 0);
+            assert_eq!(keyring.ring().stats().held_tenants, 0);
+        })
+        .await
+        .expect("keyring test timed out");
+    });
+}
+
+#[test]
 fn keyring_refuses_a_batch_for_a_tenant_forgotten_while_sealing() {
     let config = Config {
         wall_start_ms: 20_000 * DAY + 3_600_000,

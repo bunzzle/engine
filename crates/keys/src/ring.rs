@@ -359,9 +359,14 @@ impl Ring {
         let through = gone.entry(tenant).or_insert(generation);
         *through = (*through).max(generation);
         drop(gone);
-        let key = (tenant, generation);
-        self.inner.tenants.borrow_mut().remove(&key);
-        self.inner.refreshed.borrow_mut().remove(&key);
+        self.inner
+            .tenants
+            .borrow_mut()
+            .retain(|&(t, g), _| t != tenant || g > generation);
+        self.inner
+            .refreshed
+            .borrow_mut()
+            .retain(|&(t, g), _| t != tenant || g > generation);
         self.inner
             .hooks
             .borrow_mut()
