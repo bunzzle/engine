@@ -158,6 +158,47 @@ fn bounce_forgotten_during_search(search: u32, expected_suppression: Option<Reas
 }
 
 #[test]
+fn an_any_report_refuses_a_tenant_forgotten_during_lookup() {
+    bounce_forgotten_during_lookup(crypto::ANY);
+}
+
+#[test]
+fn a_single_recipient_report_refuses_a_tenant_forgotten_during_lookup() {
+    bounce_forgotten_during_lookup(0);
+}
+
+fn bounce_forgotten_during_lookup(recipient: u32) {
+    let seed = 101;
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let keys = Rc::new(ForgetfulToy::default());
+    let cluster = started_with_forgetful_keys(&driver, keys.clone());
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(120), async {
+            ready(&nodes).await;
+            answering(&nodes);
+            let node = &nodes[0];
+            let address = "user@example.org";
+            let id = source(node, &[address]).await;
+            let mut report = inbound(
+                id,
+                ReportKind::Bounce,
+                vec![block(address, (5, 1, 1), "550 mailbox gone")],
+            );
+            report.recipient = recipient;
+            assert!(!keys.forgotten(1, 1));
+            keys.forget_on_unwrap();
+            let result = node.report(report).await;
+            assert!(keys.forgotten(1, 1));
+            assert_eq!(result, Err(Refusal::Tenant));
+        })
+        .await
+        .expect("forgotten tenant report lookup test in time");
+    });
+    cluster.stop();
+}
+
+#[test]
 fn bounce_suppression_is_refused_when_the_tenant_is_forgotten_during_hashing() {
     suppression_forgotten_during_key_read(ReportKind::Bounce, 1);
 }
