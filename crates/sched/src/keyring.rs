@@ -514,6 +514,8 @@ impl Keys for Keyring {
             if !self.ring.fresh_policy(tenant, generation) {
                 return Err(KeyError::Unavailable);
             }
+            self.advance(tenant, generation)
+                .map_err(|_| KeyError::Unavailable)?;
             let mut batches = self.batches.borrow_mut();
             if let Some(projected) = self
                 .ring

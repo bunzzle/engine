@@ -109,11 +109,12 @@ fn cached_keys_answer_only_their_own_tenant_and_generation() {
         assert!(batches.cached(5, 1, 2, 77).is_none());
         assert!(batches.cached(4, 2, 2, 77).is_none());
         assert!(batches.cached(4, 1, 3, 77).is_none());
+        batches.advance(9, 1, DAY);
         for id in 1..10 {
             batches.remember(9, 1, 2, id, DAY, Rc::clone(&batch.key));
         }
         assert!(batches.cached(4, 1, 2, 77).is_some(), "open batch evicted");
-        batches.remember(5, 1, 6, 900, DAY, Rc::clone(&batch.key));
+        batches.remember(9, 1, 6, 900, DAY, Rc::clone(&batch.key));
         assert!(batches.cached(4, 1, 6, 900).is_none());
         assert!(batches.stats().mismatched >= 3);
         batches.forget(4, 1);
@@ -148,6 +149,8 @@ fn a_batch_rotates_on_its_own_age_between_sweeps_and_keeps_its_cache_owner() {
 fn advance_drops_the_keys_of_older_days_for_that_tenant_only() {
     let mut batches = Batches::new(BatchSettings::default());
     let key = Rc::new(BatchKey::new(&secret(4, DAY)));
+    batches.advance(4, 1, DAY - 1);
+    batches.advance(6, 1, DAY - 1);
     batches.remember(4, 1, 2, 77, DAY - 1, Rc::clone(&key));
     batches.remember(4, 1, 2, 78, DAY, Rc::clone(&key));
     batches.remember(6, 1, 3, 79, DAY - 1, Rc::clone(&key));
@@ -166,6 +169,7 @@ fn a_sealed_batch_advances_the_floor_and_a_lower_floor_is_ignored() {
     run(async {
         let mut batches = Batches::new(BatchSettings::default());
         let key = Rc::new(BatchKey::new(&secret(4, DAY)));
+        batches.advance(4, 1, DAY - 1);
         batches.remember(4, 1, 2, 77, DAY - 1, Rc::clone(&key));
         let today = working(4, 1, DAY);
         let batch = batches.seal(&today, 2, 78, now()).expect("seal");
@@ -192,9 +196,6 @@ fn old_days_are_not_remembered_and_other_tenants_still_count_as_mismatched() {
     assert_eq!(Rc::strong_count(&key), 2);
     assert!(batches.cached(4, 1, 2, 77).is_none());
     assert_eq!(batches.stats().mismatched, 1);
-    batches.forget(4, 1);
-    batches.remember(4, 1, 2, 79, DAY - 1, Rc::clone(&key));
-    assert!(batches.cached(4, 1, 2, 79).is_some());
 }
 
 #[test]
@@ -230,45 +231,155 @@ fn floors_stay_at_the_cache_bound_and_count_evictions() {
 }
 
 #[test]
+fn a_returning_tenant_caches_live_keys_using_its_own_floor() {
+    let mut batches = Batches::new(BatchSettings {
+        cache: 2,
+        ..BatchSettings::default()
+    });
+    batches.advance(4, 1, DAY - 1);
+    batches.advance(5, 1, DAY - 30);
+    batches.advance(6, 1, DAY - 30);
+    batches.advance(7, 1, DAY - 30);
+    assert_eq!(batches.stats().floors_evicted, 2);
+
+    batches.advance(5, 1, DAY - 30);
+    let key = Rc::new(BatchKey::new(&secret(5, DAY - 10)));
+    batches.remember(5, 1, 2, 77, DAY - 10, Rc::clone(&key));
+    let found = batches.cached(5, 1, 2, 77).expect("live key cached");
+    assert!(Rc::ptr_eq(&found, &key));
+
+    let shredded = Rc::new(BatchKey::new(&secret(5, DAY - 31)));
+    batches.remember(5, 1, 2, 78, DAY - 31, Rc::clone(&shredded));
+    assert_eq!(Rc::strong_count(&shredded), 1);
+    assert!(batches.cached(5, 1, 2, 78).is_none());
+}
+
+#[test]
 fn an_evicted_floor_never_serves_or_caches_an_older_day() {
     run(async {
         let mut batches = Batches::new(BatchSettings {
-            cache: 4,
+            cache: 1,
             ..BatchSettings::default()
         });
-        let mut previous_day = working(4, 1, DAY - 1);
-        previous_day.oldest = DAY - 1;
-        let opened = batches.seal(&previous_day, 2, 77, now()).expect("seal");
-        let key = Rc::new(BatchKey::new(&secret(4, DAY)));
-        batches.remember(4, 1, 2, 78, DAY - 1, Rc::clone(&key));
-        batches.remember(4, 1, 2, 79, DAY, Rc::clone(&key));
         batches.advance(4, 1, DAY);
-        assert!(batches.cached(4, 1, 2, 77).is_none());
-        assert_eq!(Rc::strong_count(&key), 3);
-
-        for tenant in 5..8 {
-            batches.advance(tenant, 1, DAY);
-            batches.advance(tenant, 1, DAY);
-        }
-        batches.advance(8, 1, DAY);
-
+        batches.advance(5, 1, DAY);
         assert_eq!(batches.stats().floors_evicted, 1);
-        assert!(batches.cached(4, 1, 2, 77).is_none());
-        assert!(batches.cached(4, 1, 2, 78).is_none());
-        assert!(batches.cached(4, 1, 2, 79).is_some());
-        batches.remember(4, 1, 2, 80, DAY - 1, Rc::clone(&key));
-        assert_eq!(Rc::strong_count(&key), 2);
-        assert!(batches.cached(4, 1, 2, 80).is_none());
-        drop(opened);
-
-        batches.advance(4, 1, DAY - 1);
-        batches.remember(4, 1, 2, 81, DAY - 1, Rc::clone(&key));
-        assert!(batches.cached(4, 1, 2, 81).is_none());
         batches.advance(4, 1, DAY);
-        batches.remember(4, 1, 2, 82, DAY - 1, Rc::clone(&key));
-        batches.remember(4, 1, 2, 83, DAY, Rc::clone(&key));
-        assert!(batches.cached(4, 1, 2, 82).is_none());
-        assert!(batches.cached(4, 1, 2, 83).is_some());
+
+        let key = Rc::new(BatchKey::new(&secret(4, DAY - 1)));
+        batches.remember(4, 1, 2, 77, DAY - 1, Rc::clone(&key));
+        assert_eq!(Rc::strong_count(&key), 1);
+        assert!(batches.cached(4, 1, 2, 77).is_none());
+
+        let mut stale = working(4, 1, DAY - 1);
+        stale.oldest = DAY - 1;
+        let sealed = batches.seal(&stale, 2, 78, now());
+        assert!(sealed.is_err(), "sealed a batch below the restored floor");
+        assert!(batches.cached(4, 1, 2, 78).is_none());
+        assert_eq!(batches.open_count(), 0);
+        assert_eq!(batches.cached_count(), 0);
+    });
+}
+
+#[test]
+fn a_returning_tenant_cannot_use_a_key_cached_before_eviction() {
+    let mut batches = Batches::new(BatchSettings {
+        cache: 1,
+        ..BatchSettings::default()
+    });
+    let key = Rc::new(BatchKey::new(&secret(4, DAY)));
+    batches.advance(4, 1, DAY - 1);
+    batches.remember(4, 1, 2, 77, DAY, Rc::clone(&key));
+    assert!(batches.cached(4, 1, 2, 77).is_some());
+
+    batches.advance(5, 1, DAY - 1);
+    batches.advance(4, 1, DAY - 5);
+    assert_eq!(batches.stats().floors_evicted, 2);
+    assert_eq!(batches.cached_count(), 1);
+    assert!(batches.cached(4, 1, 2, 77).is_none());
+    assert_eq!(batches.cached_count(), 0);
+
+    batches.remember(4, 1, 2, 78, DAY - 6, key);
+    assert!(batches.cached(4, 1, 2, 78).is_none());
+    assert_eq!(batches.cached_count(), 0);
+}
+
+#[test]
+fn a_key_without_a_current_floor_is_neither_served_nor_remembered() {
+    let mut batches = Batches::new(BatchSettings {
+        cache: 1,
+        ..BatchSettings::default()
+    });
+    let key = Rc::new(BatchKey::new(&secret(4, DAY)));
+    batches.advance(4, 1, DAY);
+    batches.remember(4, 1, 2, 77, DAY, Rc::clone(&key));
+    batches.advance(5, 1, DAY);
+
+    assert!(batches.cached(4, 1, 2, 77).is_none());
+    assert_eq!(batches.cached_count(), 0);
+    batches.forget(4, 1);
+    batches.remember(4, 1, 2, 78, DAY, key);
+    assert_eq!(batches.cached_count(), 0);
+}
+
+#[test]
+fn a_returning_tenant_cannot_read_its_previous_open_batch() {
+    run(async {
+        let mut batches = Batches::new(BatchSettings {
+            cache: 1,
+            ..BatchSettings::default()
+        });
+        batches
+            .seal(&working(4, 1, DAY), 2, 77, now())
+            .expect("seal");
+        assert!(batches.cached(4, 1, 2, 77).is_some());
+        batches.advance(5, 1, DAY);
+        batches.advance(4, 1, DAY - 5);
+
+        assert!(batches.cached(4, 1, 2, 77).is_none());
+        assert_eq!(batches.open_count(), 1);
+    });
+}
+
+#[test]
+fn sweep_does_not_remember_an_open_batch_from_an_evicted_floor() {
+    run(async {
+        let settings = BatchSettings {
+            cache: 1,
+            ..BatchSettings::default()
+        };
+        let mut batches = Batches::new(settings);
+        let start = now();
+        let opened = batches
+            .seal(&working(4, 1, DAY), 2, 77, start)
+            .expect("seal");
+        batches.advance(5, 1, DAY);
+        batches.remember(5, 1, 2, 78, DAY, Rc::clone(&opened.key));
+        batches.advance(4, 1, DAY - 5);
+
+        batches.sweep(start + settings.age);
+
+        assert_eq!(batches.open_count(), 0);
+        assert!(batches.cached(4, 1, 2, 77).is_none());
+    });
+}
+
+#[test]
+fn sealing_after_eviction_opens_a_new_batch() {
+    run(async {
+        let mut batches = Batches::new(BatchSettings {
+            cache: 1,
+            ..BatchSettings::default()
+        });
+        let today = working(4, 1, DAY);
+        let start = now();
+        batches.seal(&today, 2, 77, start).expect("seal");
+        batches.advance(5, 1, DAY);
+
+        let fresh = batches.seal(&today, 2, 78, start).expect("seal");
+
+        assert_eq!(fresh.id, 78);
+        assert!(batches.cached(4, 1, 2, 78).is_some());
     });
 }
 
