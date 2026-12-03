@@ -451,6 +451,8 @@ impl Suppressions {
             full |= found.len() >= limit;
             all.extend(found);
         }
+        self.holds(tenant, generation)?;
+        self.alive(tenant, generation)?;
         all.sort_by_key(|(hash, _)| *hash);
         full |= all.len() > limit;
         all.truncate(limit);

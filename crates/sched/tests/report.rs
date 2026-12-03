@@ -1,4 +1,7 @@
+use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use rt::sim::{Config, SimDriver};
@@ -245,6 +248,49 @@ fn suppression_list_refuses_a_tenant_forgotten_during_key_read() {
 #[test]
 fn suppression_list_refuses_a_tenant_forgotten_during_scan() {
     suppression_list(Some(ForgetWhileListing::Scanning));
+}
+
+#[test]
+fn suppression_list_refuses_a_tenant_forgotten_after_the_reply_is_queued() {
+    struct ReplyQueued(rt::Sender<()>);
+
+    impl Wake for ReplyQueued {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let seed = 104;
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let keys = Rc::new(ForgetfulToy::default());
+    let cluster = started_with_forgetful_keys(&driver, keys.clone());
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(30), async {
+            ready(&nodes).await;
+            let suppressions = nodes[0].suppressions();
+            suppressions
+                .add(1, "user@example.org", Reason::Manual, None)
+                .await
+                .expect("add suppression");
+
+            let (notify, mut reply_queued) = rt::channel();
+            let waker = Waker::from(Arc::new(ReplyQueued(notify)));
+            let mut list = pin!(suppressions.list(1, None, 10));
+            assert!(
+                list.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            reply_queued.recv().await.expect("list reply queued");
+
+            keys.forget(1, 1);
+            assert_eq!(list.await, Err(Refusal::Tenant));
+        })
+        .await
+        .expect("suppression list reply test in time");
+    });
+    cluster.stop();
 }
 
 #[test]
