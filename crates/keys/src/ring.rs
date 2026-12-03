@@ -171,6 +171,7 @@ pub struct RingStats {
     pub hooks: CacheStats,
     pub held_tenants: usize,
     pub held_hooks: usize,
+    pub gone_hooks: usize,
 }
 
 enum Link {
@@ -203,6 +204,7 @@ struct Inner {
     tenants: RefCell<Cache<(u32, u32), Working>>,
     hooks: RefCell<Cache<HookKey, Arc<Secret<32>>>>,
     hooking: RefCell<HashMap<HookKey, HookWaiters>>,
+    hook_calls: RefCell<HashMap<(u32, u32), usize>>,
     hooks_gone: RefCell<HashMap<(u32, u32), u32>>,
     opening: RefCell<HashMap<(u32, u32), Waiters>>,
     unwrapping: RefCell<HashMap<(u32, u32, u16, u64), Unwrapping>>,
@@ -237,6 +239,23 @@ impl Drop for Pending<'_> {
     }
 }
 
+struct HookCall<'a> {
+    inner: &'a Inner,
+    id: (u32, u32),
+}
+
+impl Drop for HookCall<'_> {
+    fn drop(&mut self) {
+        let mut calls = self.inner.hook_calls.borrow_mut();
+        let count = calls.get_mut(&self.id).expect("active hook call");
+        *count -= 1;
+        if *count == 0 {
+            calls.remove(&self.id);
+            self.inner.hooks_gone.borrow_mut().remove(&self.id);
+        }
+    }
+}
+
 impl Ring {
     pub fn new(connect: Connect, settings: RingSettings) -> Self {
         Self::grouped(connect, settings, Group::default())
@@ -260,6 +279,7 @@ impl Ring {
                 tenants: RefCell::new(Cache::new(settings.tenants)),
                 hooks: RefCell::new(Cache::new(settings.hooks)),
                 hooking: RefCell::new(HashMap::new()),
+                hook_calls: RefCell::new(HashMap::new()),
                 hooks_gone: RefCell::new(HashMap::new()),
                 opening: RefCell::new(HashMap::new()),
                 unwrapping: RefCell::new(HashMap::new()),
@@ -345,6 +365,7 @@ impl Ring {
             hooks: hooks.stats(),
             held_tenants: tenants.len(),
             held_hooks: hooks.len(),
+            gone_hooks: self.inner.hooks_gone.borrow().len(),
             ..self.inner.stats.get()
         }
     }
@@ -378,13 +399,16 @@ impl Ring {
     }
 
     pub fn forget_hook(&self, tenant: u32, generation: u32, hook: u32) {
-        let mut gone = self.inner.hooks_gone.borrow_mut();
-        let through = gone.entry((tenant, hook)).or_insert(generation);
-        *through = (*through).max(generation);
+        let id = (tenant, hook);
+        if self.inner.hook_calls.borrow().contains_key(&id) {
+            let mut gone = self.inner.hooks_gone.borrow_mut();
+            let through = gone.entry(id).or_insert(generation);
+            *through = (*through).max(generation);
+        }
         self.inner
             .hooks
             .borrow_mut()
-            .retain(|id, _| (id.0, id.2) != (tenant, hook));
+            .retain(|key, _| (key.0, key.2) != id);
     }
 
     fn hook_live(&self, tenant: u32, generation: u32, hook: u32) -> Result<(), Fault> {
@@ -842,6 +866,12 @@ impl Ring {
         version: u8,
     ) -> Result<Arc<Secret<32>>, Fault> {
         self.adopt();
+        let id = (tenant, hook);
+        *self.inner.hook_calls.borrow_mut().entry(id).or_default() += 1;
+        let _call = HookCall {
+            inner: &self.inner,
+            id,
+        };
         self.hook_live(tenant, generation, hook)?;
         if self.failed() {
             self.count(|s| s.refused += 1);
@@ -868,26 +898,38 @@ impl Ring {
                     hook,
                     version,
                 };
-                let mut result = match ring.checked_request(&request, false).await {
-                    Ok(Answer::Key(secret)) => ring
-                        .hook_live(tenant, generation, hook)
-                        .map(|()| Arc::new(secret)),
-                    Ok(_) => Err(ring.fault(None, None)),
-                    Err(fault) => Err(fault),
+                let response = ring.checked_request(&request, false).await;
+                let result = if ring.failed() {
+                    Err(Fault::Failed)
+                } else {
+                    ring.hook_live(tenant, generation, hook)
+                        .and_then(|()| match response {
+                            Ok(Answer::Key(secret)) => Ok(Arc::new(secret)),
+                            Ok(_) => Err(ring.fault(None, None)),
+                            Err(fault) => Err(fault),
+                        })
                 };
-                if ring.failed() {
-                    result = Err(Fault::Failed);
-                } else if let Ok(secret) = &result {
+                let waiting = ring
+                    .inner
+                    .hooking
+                    .borrow_mut()
+                    .remove(&key)
+                    .unwrap_or_default();
+                if let Ok(secret) = &result
+                    && waiting.iter().any(|waiter| !waiter.is_closed())
+                {
                     ring.inner.hooks.borrow_mut().put(key, Arc::clone(secret));
                 }
-                let waiting = ring.inner.hooking.borrow_mut().remove(&key);
-                for waiter in waiting.unwrap_or_default() {
+                for waiter in waiting {
                     let _ = waiter.send(result.clone());
                 }
             });
         }
-        let secret = self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))?;
-        self.hook_live(tenant, generation, hook)?;
+        let result = self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)));
+        if !self.failed() && !matches!(result, Err(Fault::Gone)) {
+            self.hook_live(tenant, generation, hook)?;
+        }
+        let secret = result?;
         self.received(Ok(secret))
     }
 
