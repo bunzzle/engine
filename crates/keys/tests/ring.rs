@@ -211,23 +211,7 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                                 Answer::Key(Secret::new([9; 32]))
                             }
                             Ok(Request::Unwrap { .. }) => {
-                                if let Fake::HoldsUnwrap { started, finish } = &mode {
-                                    let mut finish = finish.take().expect("unwrap gate");
-                                    let stream = Rc::clone(&stream);
-                                    started.send(()).expect("unwrap started");
-                                    spawn(async move {
-                                        rt::timeout(Duration::from_secs(5), finish.recv())
-                                            .await
-                                            .expect("unwrap gate timed out")
-                                            .expect("finish unwrap");
-                                        write_fake_answer(
-                                            &stream,
-                                            id,
-                                            &Answer::Key(Secret::new([9; 32])),
-                                        )
-                                        .await;
-                                    });
-                                }
+                                hold_unwrap(&mode, &stream, id);
                                 continue;
                             }
                             Ok(Request::DkimNew { .. }) if matches!(mode, Fake::Closes) => {
@@ -256,6 +240,21 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
         }
     });
     closed
+}
+
+fn hold_unwrap(mode: &Fake, stream: &Rc<TcpStream>, id: u32) {
+    if let Fake::HoldsUnwrap { started, finish } = mode {
+        let mut finish = finish.take().expect("unwrap gate");
+        let stream = Rc::clone(stream);
+        started.send(()).expect("unwrap started");
+        spawn(async move {
+            rt::timeout(Duration::from_secs(5), finish.recv())
+                .await
+                .expect("unwrap gate timed out")
+                .expect("finish unwrap");
+            write_fake_answer(&stream, id, &Answer::Key(Secret::new([9; 32]))).await;
+        });
+    }
 }
 
 async fn write_fake_answer(stream: &TcpStream, id: u32, answer: &Answer) {
