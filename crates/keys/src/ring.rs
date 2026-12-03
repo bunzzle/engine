@@ -121,6 +121,7 @@ impl SearchKeys {
 struct FetchTime {
     wall_ms: u64,
     instant: Instant,
+    read_day: u32,
 }
 
 impl FetchTime {
@@ -131,6 +132,10 @@ impl FetchTime {
     fn projected_day(self) -> u32 {
         let elapsed_ms = u64::try_from(self.age().as_millis()).unwrap_or(u64::MAX);
         day_at(self.wall_ms.saturating_add(elapsed_ms))
+    }
+
+    fn fresh(self) -> bool {
+        self.age() < MAX_CACHE_AGE && wall_day().max(self.projected_day()) <= self.read_day
     }
 }
 
@@ -173,7 +178,7 @@ struct FloorRecord {
 }
 
 fn expired(fetched: Option<FetchTime>) -> bool {
-    fetched.is_some_and(|fetched| fetched.age() >= MAX_CACHE_AGE)
+    fetched.is_some_and(|fetched| !fetched.fresh())
 }
 
 impl Working {
@@ -607,7 +612,7 @@ impl Ring {
     pub fn recent_policy(&self, tenant: u32, generation: u32) -> bool {
         self.floor_record((tenant, generation))
             .and_then(|record| record.fetched)
-            .is_some_and(|fetched| fetched.age() < MAX_CACHE_AGE)
+            .is_some_and(FetchTime::fresh)
     }
 
     fn cached_working(&self, key: (u32, u32)) -> Option<Working> {
@@ -616,14 +621,11 @@ impl Ring {
             return None;
         }
         let mut working = self.inner.tenants.borrow_mut().get(&key)?;
-        if working.expired() {
-            return None;
-        }
         if working.trim_cached_search(rt::wall_ms()) {
             self.inner.tenants.borrow_mut().put(key, working.clone());
             self.count(|s| s.search_evicted += 1);
         }
-        Some(working)
+        (!working.expired()).then_some(working)
     }
 
     pub fn floor(&self, tenant: u32, generation: u32) -> Option<Floor> {
@@ -715,7 +717,7 @@ impl Ring {
         self.live(tenant, generation)?;
         if let Some(found) = self.cached_working((tenant, generation)) {
             let wall_ms = rt::wall_ms();
-            if found.seen == day_at(wall_ms)
+            if found.seen >= day_at(wall_ms)
                 || !found
                     .pending_floor()
                     .is_some_and(|pending| pending.stale_at(wall_ms))
@@ -812,15 +814,30 @@ impl Ring {
         let key = (tenant, generation);
         let cached = self.cached_working(key);
         let from_cache = cached.is_some();
+        let rollover = if from_cache {
+            None
+        } else {
+            self.inner.tenants.borrow().peek(&key).and_then(|working| {
+                let wall = wall_day();
+                (wall == working.seen.saturating_add(1) && working.pending_retention.is_none())
+                    .then_some(wall)
+            })
+        };
+        if rollover.is_some() {
+            self.refresh(tenant, generation);
+        }
         let mut working = match cached {
             Some(working) => working,
             None => self.read_working(tenant, generation).await?,
         };
         let wall_ms = rt::wall_ms();
         let wall = day_at(wall_ms);
-        self.count(|s| s.behind = wall.saturating_sub(working.seen));
+        self.count(|s| {
+            let seen = rollover.map_or(working.seen, |day| day.saturating_sub(1));
+            s.behind = wall.saturating_sub(seen);
+        });
         if let Some(pending) = working.pending_floor() {
-            if !from_cache || working.seen == wall {
+            if !from_cache || working.seen >= wall {
                 return working.checked();
             }
             if pending.stale_at(wall_ms) {
@@ -841,7 +858,7 @@ impl Ring {
         } else if wall > working.seen {
             self.refresh(tenant, generation);
         }
-        if wall > working.seen {
+        if wall > working.day && (wall > working.seen || rollover == Some(wall)) {
             working = working.next_day();
         }
         working.checked()
@@ -857,7 +874,7 @@ impl Ring {
         if let Some(pending) = self.pending_floor(key) {
             let wall_ms = rt::wall_ms();
             if pending.stale_at(wall_ms) {
-                if pending.seen == day_at(wall_ms) {
+                if pending.seen >= day_at(wall_ms) {
                     return Err(Fault::Unavailable);
                 }
                 return self.read_working(tenant, generation).await?.checked();
@@ -1311,6 +1328,7 @@ impl Ring {
                 search.fetched = Some(FetchTime {
                     wall_ms,
                     instant: rt::now(),
+                    read_day: day.max(day_at(wall_ms)),
                 });
                 let mut working = Working {
                     keys: TenantKeys::new(tenant, generation, &data, version, hash, ret),

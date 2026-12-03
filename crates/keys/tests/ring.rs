@@ -400,6 +400,46 @@ fn tenant_keys_open_once_on_first_use_and_stay_cached() {
 }
 
 #[test]
+fn a_new_wall_day_refetches_a_lagging_vault_once() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let clock = Rc::new(SimDriver::new(1, config));
+    run(&Rc::clone(&clock), async move {
+        rt::timeout(Duration::from_secs(5), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Answers(DAY, 2),
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            let held = ring.open(4, 1).await.expect("open on D");
+            let opens = ring.stats().opens;
+            clock.jump_wall_clock(2 * DAY_MS);
+            let prior_policy = (ring.fresh_policy(4, 1), ring.recent_policy(4, 1));
+
+            let working = ring.open(4, 1).await.expect("open on D+2");
+            assert_eq!(
+                (working.day, working.seen, ring.stats().opens - opens),
+                (DAY, DAY + 2, 1)
+            );
+            assert_eq!(prior_policy, (false, false));
+            assert!(held.search_key(DAY, DAY + 2).is_none());
+            assert!(ring.fresh_policy(4, 1));
+            assert!(ring.recent_policy(4, 1));
+            for _ in 0..3 {
+                assert_eq!(ring.open(4, 1).await.expect("cached open").day, DAY);
+                assert_eq!(ring.sealing(4, 1).await.expect("cached sealing").day, DAY);
+                assert!(ring.get(4, 1).is_some());
+            }
+            assert_eq!(ring.stats().opens - opens, 1);
+        })
+        .await
+        .expect("lagging vault test timed out");
+    });
+}
+
+#[test]
 fn expired_working_refetches_a_decrease_scheduled_by_another_ring() {
     let mut config = quiet();
     config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
@@ -1224,6 +1264,7 @@ fn check_retention_search_after_settled(another_client: bool) {
     let mut config = quiet();
     config.wall_start_ms = 100 * DAY_MS as u64;
     let driver = Rc::new(SimDriver::new(8, config));
+    let clock = Rc::clone(&driver);
     run(&driver, async move {
         rt::timeout(Duration::from_hours(122), async {
             let force_after = Duration::from_hours(2);
@@ -1250,12 +1291,16 @@ fn check_retention_search_after_settled(another_client: bool) {
             sleep(Duration::from_hours(49)).await;
             assert_eq!(wall_day(), 102);
             ring.create(4, 1, 1).await.expect("schedule decrease");
-            sleep(Duration::from_hours(46)).await;
+            sleep(Duration::from_hours(42)).await;
             let cached = ring.fresh(4, 1).await.expect("fetch on day 103");
             assert_eq!((cached.day, cached.oldest), (103, 100));
             assert!(cached.search_key(100, 103).is_some());
 
-            sleep(Duration::from_hours(2)).await;
+            clock.jump_wall_clock(5 * 3_600_000);
+            ring.open(4, 1)
+                .await
+                .expect("read pending policy on wall day 104");
+            sleep(Duration::from_hours(1)).await;
             assert_eq!(wall_day(), 104);
             let before = ring.get(4, 1).expect("cached before settled");
             assert_eq!((before.day, before.oldest), (103, 100));
@@ -1422,7 +1467,8 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
     let mut config = quiet();
     config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
     let driver = Rc::new(SimDriver::new(8, config));
-    run(&driver, async {
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
         rt::timeout(Duration::from_hours(130), async {
             let force_after = Duration::from_hours(2);
             let _server = serve_with_settings(
@@ -1468,15 +1514,16 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
                 seal_batch(&cached.tomorrow, 4, 1, decrease_day + 1, 2, 78, &key)
                     .expect("wrap tomorrow"),
             ];
-            for (wait, after_refetch, day, oldest, retention) in [
-                (0, 0, decrease_day, DAY, 3),
-                (24, 0, decrease_day + 1, DAY, 3),
-                (20, 2, decrease_day + 2, DAY, 1),
-                (2, 0, decrease_day + 2, DAY + 3, 1),
-                (24, 0, decrease_day + 3, DAY + 4, 1),
+            for (wait, jump, after_refetch, day, oldest, retention) in [
+                (0, 0, 0, decrease_day, DAY, 3),
+                (24, 0, 0, decrease_day + 1, DAY, 3),
+                (16, 5, 1, decrease_day + 2, DAY, 1),
+                (2, 0, 0, decrease_day + 2, DAY + 3, 1),
+                (24, 0, 0, decrease_day + 3, DAY + 4, 1),
             ] {
                 let wait = Duration::from_hours(wait);
                 sleep(wait).await;
+                clock.jump_wall_clock(jump * 3_600_000);
                 if wait >= keys::MAX_CACHE_AGE {
                     assert!(ring.get(4, 1).is_none());
                     ring.open(4, 1).await.expect("refetch expired keys");
@@ -2517,11 +2564,17 @@ fn search_keys_are_cached_and_evicted_by_the_ring_itself() {
         assert!(opened.search_key(DAY + 1, DAY + EVENT_DAYS).is_some());
 
         jumps.jump_wall_clock(i64::from(EVENT_DAYS - 1) * DAY_MS);
+        ring.open(4, 1)
+            .await
+            .expect("revalidate cached search policy");
         let kept = ring.get(4, 1).expect("cached");
         assert_eq!(kept.search.days(), DAY..DAY + 2);
         assert_eq!(ring.stats().search_evicted, 0);
 
         jumps.jump_wall_clock(DAY_MS);
+        ring.open(4, 1)
+            .await
+            .expect("revalidate and trim search keys");
         let evicted = ring.get(4, 1).expect("cached");
         assert_eq!(evicted.search.days(), DAY + 1..DAY + 2);
         assert_eq!(
@@ -2536,6 +2589,9 @@ fn search_keys_are_cached_and_evicted_by_the_ring_itself() {
         assert_eq!(ring.stats().search_evicted, 1);
 
         jumps.jump_wall_clock(DAY_MS);
+        ring.open(4, 1)
+            .await
+            .expect("revalidate after the last search key expires");
         let empty = ring.get(4, 1).expect("cached");
         assert!(empty.search.days().is_empty());
         assert_eq!(ring.stats().search_evicted, 2);

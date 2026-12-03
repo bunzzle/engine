@@ -3376,9 +3376,7 @@ fn batch_key_after_vault_day_advance(
                 sleep(Duration::from_hours(20)).await;
                 clock.jump_wall_clock(4 * 3_600_000);
             } else {
-                sleep(Duration::from_hours(20)).await;
-                ring.open(1, 1).await.expect("renew policy on day D+1");
-                sleep(Duration::from_hours(4)).await;
+                renew_before_vault_rollover(ring, &clock, wrap.day, 0).await;
             }
             assert_eq!(keys::wall_day(), wrap.day + 2);
             if observe_vault_day {
@@ -3783,6 +3781,77 @@ fn expired_batch_key_requires_vault_access() {
 }
 
 #[test]
+fn a_vault_restart_requires_revalidating_the_batch_policy_on_the_new_day() {
+    use keys::proto::{Answer, Request};
+
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let clock = Rc::new(SimDriver::new(50, config));
+    let settings = KeySettings {
+        tick: Duration::from_secs(10),
+        ..KeySettings::default()
+    };
+    let machine = Machine::new(Rc::clone(&clock), 1, Stalls::default());
+    keys_up(&machine, settings);
+    let jumps = Rc::clone(&clock);
+    let (reader, wrap, held) = machine.block_on(0, async move {
+        timeout(Duration::from_mins(2), async {
+            keys_listening().await;
+            let stream = Rc::default();
+            let disconnected = Rc::new(Cell::new(false));
+            let reader = cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected));
+            let (wrap, _) = cached_batch_for_step_back(&reader, 3).await;
+            let held = reader.ring().get(1, 1).expect("cached initial policy");
+            let writer = keyring_with(1, RingSettings::new(2));
+            writer
+                .ring()
+                .create(1, 1, 1)
+                .await
+                .expect("schedule decrease");
+            assert_eq!((held.retention, held.pending_retention()), (3, None));
+            jumps.jump_wall_clock(DAY_MS);
+            sleep(2 * settings.tick).await;
+            assert_eq!(
+                writer.ring().fresh(1, 1).await.expect("read D+1").day,
+                wrap.day + 1
+            );
+            disconnect_vault(&stream, &disconnected).await;
+            disconnected.set(false);
+            (reader, wrap, held)
+        })
+        .await
+        .expect("initial vault timed out")
+    });
+    drop(machine);
+    clock.jump_wall_clock(DAY_MS);
+    let machine = Machine::new(clock, 1, Stalls::default());
+    keys_up(&machine, settings);
+    machine.block_on(0, async move {
+        timeout(Duration::from_secs(60), async {
+            keys_listening().await;
+            sleep(2 * settings.tick).await;
+            let client = KeyClient::new(TcpStream::connect(KEYS_AT).await.expect("connect after restart"));
+            assert!(matches!(client.call(&Request::Settled { day: wrap.day }).await, Ok(Answer::Done)));
+            let reply = client.call(&Request::Open { tenant: 1, generation: 1 }).await;
+            assert!(matches!(reply, Ok(Answer::Keys { day, oldest, retention: 1, .. }) if (day, oldest) == (wrap.day + 2, wrap.day + 1)));
+            let ring = reader.ring();
+            ring.hello().await.expect("reconnect reader");
+            let opens = ring.stats().opens;
+            let held_search_refused = held.search_key(wrap.day, keys::wall_day()).is_none();
+            let batch_fault = reader.batch_key(1, 1, 0, 7, wrap).await.err();
+            assert_eq!(
+                (held_search_refused, batch_fault, ring.stats().opens - opens),
+                (true, Some(Unsealable::Gone), 1)
+            );
+        })
+        .await
+        .expect("restarted vault timed out");
+    });
+}
+
+#[test]
 fn pending_retention_blocks_cached_keys_after_an_unseen_rollback() {
     use keys::proto::{Answer, Request};
 
@@ -3822,6 +3891,7 @@ fn pending_retention_blocks_cached_keys_after_an_unseen_rollback() {
             assert_eq!((held.day, held.oldest), (wrap.day + 1, wrap.day));
             assert!(held.pending_retention().is_some());
             assert!(held.search_key(wrap.day, keys::wall_day()).is_some());
+            assert!(ring.fresh_policy(1, 1));
 
             sleep(Duration::from_hours(3)).await;
             let client = KeyClient::new(TcpStream::connect(KEYS_AT).await.expect("connect"));
@@ -3829,7 +3899,7 @@ fn pending_retention_blocks_cached_keys_after_an_unseen_rollback() {
             assert!(matches!(reply, Ok(Answer::Keys { day, oldest, .. }) if (day, oldest) == (wrap.day + 2, wrap.day + 1)));
             clock.jump_wall_clock(-3 * 3_600_000);
             assert_eq!(keys::wall_day(), wrap.day + 1);
-            assert!(ring.fresh_policy(1, 1));
+            assert!(!ring.fresh_policy(1, 1));
             assert_eq!(ring.day(), wrap.day + 1);
 
             let projected = ring.floor(1, 1).expect("tenant floor").projected;
@@ -4418,6 +4488,11 @@ fn keyring_seals_after_a_failed_open_after_midnight() {
             let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
 
             clock.jump_wall_clock(DAY_MS);
+            sleep(2 * KeySettings::default().tick).await;
+            clock.jump_wall_clock(-DAY_MS);
+            let ahead = ring.fresh(1, 1).await.expect("read ahead of midnight");
+            assert_eq!((ahead.day, ahead.seen), (wrap.day + 1, wrap.day));
+            clock.jump_wall_clock(DAY_MS);
             assert_eq!(keys::wall_day(), wrap.day + 1);
             disconnected.set(true);
             let first = stream.borrow_mut().take().expect("first connection");
@@ -4619,19 +4694,22 @@ async fn advance_to_shred_day(shred: Shred, ring: &Ring, clock: &SimDriver, day:
         sleep(Duration::from_hours(24)).await;
         return;
     }
-    sleep(Duration::from_hours(20)).await;
-    if shred == Shred::JumpedAhead {
-        clock.jump_wall_clock(4 * DAY_MS);
-        let working = ring
-            .fresh(1, 1)
-            .await
-            .expect("renew policy during the jump");
-        assert_eq!((working.day, working.seen), (day + 1, day + 5));
-        clock.jump_wall_clock(-4 * DAY_MS);
-    } else {
-        ring.open(1, 1).await.expect("renew policy on day D+1");
-    }
-    sleep(Duration::from_hours(4)).await;
+    let days_ahead = if shred == Shred::JumpedAhead { 3 } else { 0 };
+    renew_before_vault_rollover(ring, clock, day, days_ahead).await;
+}
+
+async fn renew_before_vault_rollover(ring: &Ring, clock: &SimDriver, day: u32, days_ahead: u32) {
+    sleep(Duration::from_hours(18)).await;
+    let jump = i64::from(days_ahead) * DAY_MS;
+    clock.jump_wall_clock(5 * 3_600_000 + jump);
+    let working = ring
+        .fresh(1, 1)
+        .await
+        .expect("renew policy before vault rollover");
+    assert_eq!((working.day, working.seen), (day + 1, day + 2 + days_ahead));
+    clock.jump_wall_clock(-jump);
+    sleep(Duration::from_hours(6)).await;
+    clock.jump_wall_clock(-5 * 3_600_000);
 }
 
 fn shredded_batch_key(shred: Shred, keyring_retention: u16) {
@@ -5242,7 +5320,11 @@ const DAY_MS: i64 = 86_400_000;
 
 #[test]
 fn a_day_change_starts_a_new_batch_and_both_days_open_after_a_restart() {
-    let driver = Rc::new(SimDriver::with_disk(39, Config::default(), created(39)));
+    let mut config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::with_disk(39, config.clone(), created(39)));
     let cluster = started_with_keys(&driver, 2);
     let nodes = cluster.nodes.clone();
     let jumps = Rc::clone(&driver);
@@ -5253,6 +5335,7 @@ fn a_day_change_starts_a_new_batch_and_both_days_open_after_a_restart() {
         let shard = owned_shard(node).await;
         let first = seal_one(node, shard, 0).await;
         jumps.jump_wall_clock(DAY_MS);
+        sleep(2 * KeySettings::default().tick).await;
         let second = seal_one(node, shard, 1).await;
         assert_eq!(second.clear.day, first.clear.day + 1);
         assert_ne!(second.clear.batch_key, first.clear.batch_key);
@@ -5263,7 +5346,8 @@ fn a_day_change_starts_a_new_batch_and_both_days_open_after_a_restart() {
     });
     assert_eq!(unwraps(&driver), 0);
     drop(cluster);
-    let driver = Rc::new(SimDriver::with_disk(40, Config::default(), driver.crash()));
+    config.wall_start_ms += DAY;
+    let driver = Rc::new(SimDriver::with_disk(40, config, driver.crash()));
     let restarted = started_with_keys(&driver, 2);
     let nodes = restarted.nodes.clone();
     restarted.run(async move {
