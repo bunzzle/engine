@@ -5321,7 +5321,7 @@ const DAY_MS: i64 = 86_400_000;
 #[test]
 fn a_day_change_starts_a_new_batch_and_both_days_open_after_a_restart() {
     let mut config = Config {
-        wall_start_ms: 20_000 * DAY + 3_600_000,
+        wall_start_ms: 20_001 * DAY + 3_600_000,
         ..Config::default()
     };
     let driver = Rc::new(SimDriver::with_disk(39, config.clone(), created(39)));
@@ -5330,12 +5330,12 @@ fn a_day_change_starts_a_new_batch_and_both_days_open_after_a_restart() {
     let jumps = Rc::clone(&driver);
     let sealed = cluster.run(async move {
         keys_listening().await;
+        sleep(2 * KeySettings::default().tick).await;
         ready(&nodes).await;
         let node = &nodes[0];
         let shard = owned_shard(node).await;
         let first = seal_one(node, shard, 0).await;
         jumps.jump_wall_clock(DAY_MS);
-        sleep(2 * KeySettings::default().tick).await;
         let second = seal_one(node, shard, 1).await;
         assert_eq!(second.clear.day, first.clear.day + 1);
         assert_ne!(second.clear.batch_key, first.clear.batch_key);

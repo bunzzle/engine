@@ -239,6 +239,13 @@ impl Working {
         Ok(self)
     }
 
+    fn checked_for_sealing(self) -> Result<Self, Fault> {
+        if wall_day().checked_sub(self.day) == Some(1) {
+            return self.next_day().checked();
+        }
+        self.checked()
+    }
+
     pub fn search_key(&self, day: u32, wall: u32) -> Option<&Secret<16>> {
         if self.expired() {
             return None;
@@ -838,10 +845,13 @@ impl Ring {
         });
         if let Some(pending) = working.pending_floor() {
             if !from_cache || working.seen >= wall {
-                return working.checked();
+                return working.checked_for_sealing();
             }
             if pending.stale_at(wall_ms) {
-                return self.read_working(tenant, generation).await?.checked();
+                return self
+                    .read_working(tenant, generation)
+                    .await?
+                    .checked_for_sealing();
             }
         }
         if wall > working.seen.saturating_add(1) {
@@ -853,15 +863,16 @@ impl Ring {
                 self.fresh(tenant, generation).await?
             };
             if working.pending_retention.is_some() {
-                return Ok(working);
+                return working.checked_for_sealing();
             }
         } else if wall > working.seen {
             self.refresh(tenant, generation);
         }
+        let wall = wall_day();
         if wall > working.day && (wall > working.seen || rollover == Some(wall)) {
-            working = working.next_day();
+            return working.next_day().checked();
         }
-        working.checked()
+        working.checked_for_sealing()
     }
 
     pub async fn fresh(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {

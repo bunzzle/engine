@@ -2485,6 +2485,58 @@ fn a_cancelled_open_leaves_the_ring_usable() {
 const DAY_MS: i64 = 86_400_000;
 
 #[test]
+fn sealing_uses_tomorrow_after_open_refetches_at_midnight() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let clock = Rc::new(SimDriver::new(1, config));
+    run(&Rc::clone(&clock), async move {
+        rt::timeout(Duration::from_secs(30), async {
+            let server = serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    tick: Duration::from_secs(5),
+                    ..Settings::default()
+                },
+            )
+            .await;
+            create(1, 4).await;
+            create(1, 5).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            ring.create(5, 1, 1)
+                .await
+                .expect("schedule a retention decrease");
+            let cached = ring.open(4, 1).await.expect("open before midnight");
+            assert_eq!(cached.day, DAY);
+
+            clock.jump_wall_clock(DAY_MS);
+            assert_eq!(wall_day(), DAY + 1);
+            let opened = ring
+                .open(4, 1)
+                .await
+                .expect("refetch before the vault tick");
+            assert_eq!((opened.day, opened.seen), (DAY, DAY + 1));
+            let sealed = ring.sealing(4, 1).await.expect("seal from cached reply");
+            assert_eq!(sealed.day, DAY + 1);
+            assert_eq!(sealed.today, opened.tomorrow);
+            assert_eq!(ring.get(4, 1).expect("cached vault reply").day, DAY);
+
+            let sealed = ring.sealing(5, 1).await.expect("seal from a fresh reply");
+            assert_eq!(sealed.day, DAY + 1);
+            assert!(sealed.pending_retention().is_some());
+            assert_eq!(
+                sealed.today,
+                ring.get(5, 1).expect("cached fresh reply").tomorrow
+            );
+            assert_eq!(server.stats().days, 0);
+            assert_eq!(ring.stats().opens, 3);
+        })
+        .await
+        .expect("midnight sealing test timed out");
+    });
+}
+
+#[test]
 fn sealing_labels_with_the_vault_day_when_the_answer_crosses_midnight() {
     let mut config = quiet();
     config.wall_start_ms = u64::from(DAY + 1) * DAY_MS as u64 - 5_000;
