@@ -12,6 +12,7 @@ use crate::clock::Clock;
 use crate::error::Refusal;
 use crate::gate::Gate;
 use crate::normal::normalize;
+use crate::sealing::Keys;
 
 pub const KIND_SUPPRESS: u8 = 1;
 pub const SEAL_SUPPRESS: u8 = 0x81;
@@ -194,7 +195,7 @@ enum Message {
 
 #[derive(Clone)]
 pub struct Inputs {
-    pub keys: Rc<dyn KeySource>,
+    pub keys: Rc<dyn Keys>,
     pub changes: Changes,
     pub table: Rc<RefCell<Table>>,
     pub clock: Clock,
@@ -358,7 +359,9 @@ impl Suppressions {
         mode: AddMode,
     ) -> Result<(), Refusal> {
         let address = normalize(address).ok_or(Refusal::Address)?;
-        let hash = self.hash(tenant, generation, &address).await?;
+        let hash = self.hash(tenant, generation, &address).await;
+        self.alive(tenant, generation)?;
+        let hash = hash?;
         let shard = self.owner(tenant, &hash);
         let request = Request::Add {
             tenant,
@@ -577,6 +580,13 @@ impl Suppressions {
             .ok_or(Refusal::Tenant)
     }
 
+    fn alive(&self, tenant: u32, generation: u32) -> Result<(), Refusal> {
+        if self.inner.parts.keys.forgotten(tenant, generation) {
+            return Err(Refusal::Tenant);
+        }
+        Ok(())
+    }
+
     async fn values(
         &self,
         tenant: u32,
@@ -646,7 +656,9 @@ impl Suppressions {
         address: &str,
     ) -> Result<(), Refusal> {
         self.holds(tenant, generation)?;
-        if self.stored(tenant, generation, &[(shard, hash)]).await?[0].is_some() {
+        let stored = self.stored(tenant, generation, &[(shard, hash)]).await;
+        self.alive(tenant, generation)?;
+        if stored?[0].is_some() {
             return Ok(());
         }
         self.added(
@@ -670,7 +682,9 @@ impl Suppressions {
         address: &str,
     ) -> Result<(), Refusal> {
         self.holds(tenant, generation)?;
-        if let Some(value) = &self.stored(tenant, generation, &[(shard, hash)]).await?[0]
+        let stored = self.stored(tenant, generation, &[(shard, hash)]).await;
+        self.alive(tenant, generation)?;
+        if let Some(value) = &stored?[0]
             && value.suppression.reason != Reason::Bounce
         {
             return Ok(());
@@ -700,7 +714,9 @@ impl Suppressions {
     ) -> Result<(), Refusal> {
         self.holds(tenant, generation)?;
         let parts = &self.inner.parts;
-        let keys = keys_of(parts.keys.as_ref(), tenant, generation).await?;
+        let keys = keys_of(parts.keys.as_ref(), tenant, generation).await;
+        self.alive(tenant, generation)?;
+        let keys = keys?;
         let value = Value {
             generation,
             suppression: Suppression {

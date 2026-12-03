@@ -160,10 +160,6 @@ impl Table {
         self.hooks.values()
     }
 
-    pub fn hook_owner(&self, id: u32) -> Option<u32> {
-        self.hook_by_id(id).map(|h| h.tenant)
-    }
-
     pub fn hook_by_id(&self, id: u32) -> Option<&Hook> {
         self.hooks.get(&id)
     }

@@ -11,7 +11,7 @@ use crypto::Secret;
 use deliver::Hooks;
 use dns::Resolver;
 use intake::{Ask, Guard, LOADS, Listener, Reports, Watch, listen, watch};
-use keys::{BatchSettings, Client, Connect, Ring, RingSettings};
+use keys::{BatchSettings, Client, Connect, Group, Ring, RingSettings};
 use rt::{
     JoinHandle, Mesh, Notify, Peers, Signal, Signals, TcpListener, UnixListener, spawn, timeout,
 };
@@ -42,6 +42,7 @@ pub struct Plan {
     certs: Arc<Certs>,
     provider: Arc<CryptoProvider>,
     naming: [u8; 16],
+    key_group: Group,
     guard: [u8; 16],
     roots: Option<Vec<u8>>,
     meshes: Meshes,
@@ -71,6 +72,7 @@ impl Plan {
             certs,
             provider,
             naming,
+            key_group: Group::default(),
             guard,
             roots: None,
             meshes: Meshes::new(cores),
@@ -105,19 +107,19 @@ impl Plan {
 }
 
 pub async fn naming(config: &Config) -> Result<[u8; 16], Error> {
-    let ring = ring(config);
+    let ring = ring(config, Group::default());
     ring.hello().await.map_err(Error::Keys)?;
     ring.naming().ok_or(Error::Keys(keys::Error::Bad))
 }
 
-fn ring(config: &Config) -> Ring {
+fn ring(config: &Config, group: Group) -> Ring {
     let socket = config.keys.socket.clone();
     let server = config.keys.server;
     let connect: Connect = Rc::new(move || {
         let socket = socket.clone();
         Box::pin(async move { Client::connect(&socket, server).await })
     });
-    Ring::new(connect, RingSettings::new(config.id))
+    Ring::grouped(connect, RingSettings::new(config.id), group)
 }
 
 #[derive(Default)]
@@ -409,7 +411,7 @@ async fn start<T: Transport + 'static>(
     };
     let links = plan.meshes.take(index).expect("links of each core");
     let keys = Rc::new(Keyring::new(
-        ring(config),
+        ring(config, plan.key_group.clone()),
         RETENTION,
         BatchSettings::default(),
     ));

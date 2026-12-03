@@ -199,6 +199,45 @@ fn bounce_forgotten_during_lookup(recipient: u32) {
 }
 
 #[test]
+fn bounce_suppression_is_refused_when_the_tenant_is_forgotten_during_hashing() {
+    suppression_forgotten_during_key_read(ReportKind::Bounce, 1);
+}
+
+#[test]
+fn complaint_suppression_is_refused_when_the_tenant_is_forgotten_before_sealing() {
+    suppression_forgotten_during_key_read(ReportKind::Complaint, 2);
+}
+
+fn suppression_forgotten_during_key_read(kind: ReportKind, read: u32) {
+    let seed = 102;
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let keys = Rc::new(ForgetfulToy::default());
+    let cluster = started_with_forgetful_keys(&driver, keys.clone());
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(30), async {
+            ready(&nodes).await;
+            let node = &nodes[0];
+            let suppressions = node.suppressions();
+            let address = "user@example.org";
+            assert_eq!(record_count(node, KIND_SUPPRESS).await, 0);
+
+            keys.forget_on_ready(read);
+            let result = match kind {
+                ReportKind::Bounce => suppressions.bounce(1, 1, address).await,
+                ReportKind::Complaint => suppressions.complain(1, 1, address).await,
+            };
+            assert!(keys.forgotten(1, 1));
+            assert_eq!(record_count(node, KIND_SUPPRESS).await, 0);
+            assert_eq!(result, Err(Refusal::Tenant));
+        })
+        .await
+        .expect("forgotten tenant suppression test in time");
+    });
+    cluster.stop();
+}
+
+#[test]
 fn an_identical_report_is_duplicate_after_a_restart() {
     let (driver, cluster) = setup(110);
     let nodes = cluster.nodes.clone();
