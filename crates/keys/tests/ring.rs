@@ -12,8 +12,8 @@ use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use crypto::{BatchKey, DkimAlg, Plain, Secret, Wrap, seal_batch};
 use keys::proto::{Answer, Frames, Request};
 use keys::{
-    Audit, BatchSettings, Batches, Client, Connect, EVENT_DAYS, Error, Fault, Ring, RingSettings,
-    Server, Settings, Vault, wall_day,
+    Audit, BatchSettings, Batches, Client, Connect, EVENT_DAYS, Error, Fault, Group, Ring,
+    RingSettings, Server, Settings, Vault, wall_day,
 };
 use rt::sim::{Config, SimDriver};
 use rt::{Buf, Runtime, TcpListener, TcpStream, sleep, spawn};
@@ -592,6 +592,74 @@ async fn closing_ring() -> Ring {
     )
     .await;
     Ring::new(hosts(&[2, 3]).0, settings())
+}
+
+#[test]
+fn a_changed_naming_key_fails_other_rings_in_the_group() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            fake(
+                1,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Answers(DAY, 2),
+            )
+            .await;
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Closes,
+            )
+            .await;
+            fake(
+                3,
+                (Secret::new([3; 16]), Secret::new([2; 16])),
+                Fake::Silent,
+            )
+            .await;
+            let group = Group::default();
+            let a = Ring::grouped(hosts(&[2, 3]).0, settings(), group.clone());
+            let (connect, tries) = hosts(&[1]);
+            let b = Ring::grouped(connect, settings(), group);
+            assert_eq!(a.hello().await, Ok(()));
+            assert_eq!(b.hello().await, Ok(()));
+            b.open(4, 1).await.expect("cache tenant");
+            assert_eq!(b.stats().held_tenants, 1);
+            assert!(!b.failed());
+
+            a.open(4, 1).await.expect("open before link closes");
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(a.hello().await, Err(Error::Changed));
+            assert!(b.failed());
+            assert_eq!(b.open(4, 1).await.err(), Some(Fault::Failed));
+            assert_eq!(b.stats().held_tenants, 0);
+            assert_eq!(b.stats().drops, 1);
+            assert_eq!(tries.get(), 1);
+        })
+        .await
+        .expect("group failure test timed out");
+    });
+}
+
+#[test]
+fn a_changed_naming_key_leaves_other_groups_live() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let a = closing_ring().await;
+            let b = Ring::grouped(hosts(&[2]).0, settings(), Group::default());
+            assert_eq!(a.hello().await, Ok(()));
+            assert_eq!(b.hello().await, Ok(()));
+
+            a.open(4, 1).await.expect("open before link closes");
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(a.hello().await, Err(Error::Changed));
+            assert!(!b.failed());
+            assert_eq!(b.hello().await, Ok(()));
+        })
+        .await
+        .expect("group isolation test timed out");
+    });
 }
 
 #[test]
