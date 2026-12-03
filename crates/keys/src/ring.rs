@@ -69,6 +69,7 @@ pub struct Working {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Floor {
     pub oldest: u32,
+    pub projected: Option<u32>,
     pub retention: u16,
     pub day: u32,
     pub seen: u32,
@@ -116,6 +117,7 @@ impl SearchKeys {
 struct PendingFloor {
     oldest: u32,
     day: u32,
+    seen: u32,
     retention: u16,
     pending: PendingRetention,
     force_after: Duration,
@@ -140,6 +142,12 @@ impl PendingFloor {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FloorRecord {
+    observed: Floor,
+    pending: Option<PendingFloor>,
+}
+
 impl Working {
     pub fn pending_retention(&self) -> Option<PendingRetention> {
         self.pending_retention
@@ -149,6 +157,7 @@ impl Working {
         Some(PendingFloor {
             oldest: self.oldest,
             day: self.day,
+            seen: self.seen,
             retention: self.retention,
             pending: self.pending_retention?,
             force_after: self.force_after,
@@ -183,7 +192,6 @@ impl Working {
             if self.day < oldest {
                 return Err(Fault::Unavailable);
             }
-            self.oldest = oldest;
             self.retention = retention;
             self.trim_search(day_at(wall_ms), oldest);
         }
@@ -292,7 +300,7 @@ struct Inner {
     day_seen: Cell<u32>,
     failed: Cell<bool>,
     tenants: RefCell<Cache<(u32, u32), Working>>,
-    floors: RefCell<HashMap<(u32, u32), Floor>>,
+    floors: RefCell<HashMap<(u32, u32), FloorRecord>>,
     hooks: RefCell<Cache<HookKey, Arc<Secret<32>>>>,
     hooking: RefCell<HashMap<HookKey, HookWaiters>>,
     hook_calls: RefCell<HashMap<(u32, u32), usize>>,
@@ -560,17 +568,23 @@ impl Ring {
     }
 
     pub fn floor(&self, tenant: u32, generation: u32) -> Option<Floor> {
-        let key = (tenant, generation);
-        let mut floor = self.observed_floor(key)?;
-        if let Some(pending) = self.pending_floor(key) {
+        let record = self.floor_record((tenant, generation))?;
+        let mut floor = record.observed;
+        if let Some(pending) = record.pending {
             let (oldest, retention) = pending.at(rt::wall_ms());
-            floor.oldest = floor.oldest.max(oldest);
+            floor.projected = Some(floor.oldest.max(oldest));
             floor.retention = floor.retention.min(retention);
         }
         Some(floor)
     }
 
-    fn observed_floor(&self, key: (u32, u32)) -> Option<Floor> {
+    pub fn projected_floor_at(&self, tenant: u32, generation: u32, wall_ms: u64) -> Option<u32> {
+        let record = self.floor_record((tenant, generation))?;
+        let pending = record.pending?;
+        Some(record.observed.oldest.max(pending.at(wall_ms).0))
+    }
+
+    fn floor_record(&self, key: (u32, u32)) -> Option<FloorRecord> {
         if self.failed() {
             return None;
         }
@@ -578,11 +592,7 @@ impl Ring {
     }
 
     fn pending_floor(&self, key: (u32, u32)) -> Option<PendingFloor> {
-        self.inner
-            .tenants
-            .borrow()
-            .peek(&key)
-            .and_then(Working::pending_floor)
+        self.floor_record(key)?.pending
     }
 
     fn check_wrap_floor(&self, day: u32, oldest: u32) -> Result<(), Fault> {
@@ -596,21 +606,28 @@ impl Ring {
     fn record_floor(&self, key: (u32, u32), working: &Working) {
         let floor = Floor {
             oldest: working.oldest,
+            projected: None,
             retention: working.retention,
             day: working.day,
             seen: working.seen,
         };
+        let pending = working.pending_floor();
         self.inner
             .floors
             .borrow_mut()
             .entry(key)
             .and_modify(|previous| {
+                previous.pending = pending;
+                let previous = &mut previous.observed;
                 previous.oldest = previous.oldest.max(floor.oldest);
                 previous.retention = previous.retention.min(floor.retention);
                 (previous.day, previous.seen) =
                     (previous.day, previous.seen).max((floor.day, floor.seen));
             })
-            .or_insert(floor);
+            .or_insert(FloorRecord {
+                observed: floor,
+                pending,
+            });
     }
 
     fn cache_working(&self, key: (u32, u32), mut working: Working) {
@@ -624,8 +641,15 @@ impl Ring {
     pub async fn open(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
         self.adopt();
         self.live(tenant, generation)?;
-        if let Some(found) = self.get(tenant, generation) {
-            return Ok(found);
+        if let Some(found) = self.cached_working((tenant, generation)) {
+            let wall_ms = rt::wall_ms();
+            if found.seen == day_at(wall_ms)
+                || !found
+                    .pending_floor()
+                    .is_some_and(|pending| pending.stale_at(wall_ms))
+            {
+                return found.checked();
+            }
         }
         self.read_working(tenant, generation).await?.checked()
     }
@@ -721,7 +745,7 @@ impl Ring {
         let wall = day_at(wall_ms);
         self.count(|s| s.behind = wall.saturating_sub(working.seen));
         if let Some(pending) = working.pending_floor() {
-            if !from_cache {
+            if !from_cache || working.seen == wall {
                 return working.checked();
             }
             if pending.stale_at(wall_ms) {
@@ -752,11 +776,14 @@ impl Ring {
         self.adopt();
         self.live(tenant, generation)?;
         let key = (tenant, generation);
-        if self
-            .pending_floor(key)
-            .is_some_and(|pending| pending.stale_at(rt::wall_ms()))
-        {
-            return self.read_working(tenant, generation).await?.checked();
+        if let Some(pending) = self.pending_floor(key) {
+            let wall_ms = rt::wall_ms();
+            if pending.stale_at(wall_ms) {
+                if pending.seen == day_at(wall_ms) {
+                    return Err(Fault::Unavailable);
+                }
+                return self.read_working(tenant, generation).await?.checked();
+            }
         }
         self.inner.tenants.borrow_mut().remove(&key);
         if self.failed() {
@@ -862,8 +889,8 @@ impl Ring {
         let tenant_key = (tenant, generation);
         self.check_wrap_floor(
             wrap.day,
-            self.observed_floor(tenant_key)
-                .map_or(0, |floor| floor.oldest),
+            self.floor_record(tenant_key)
+                .map_or(0, |floor| floor.observed.oldest),
         )?;
         let pending = self.pending_floor(tenant_key);
         let key = (tenant, generation, shard, id);
@@ -912,17 +939,18 @@ impl Ring {
         }
         let secret = self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))?;
         self.live(tenant, generation)?;
-        let oldest = self
-            .observed_floor(tenant_key)
-            .map_or(0, |floor| floor.oldest);
-        let policies = [pending, self.pending_floor(tenant_key)];
+        let record = self.floor_record(tenant_key);
+        self.check_wrap_floor(wrap.day, record.map_or(0, |floor| floor.observed.oldest))?;
+        let policies = [pending, record.and_then(|floor| floor.pending)];
         let wall_ms = rt::wall_ms();
-        let oldest = policies
+        if policies
             .into_iter()
             .flatten()
-            .map(|pending| pending.at(wall_ms).0)
-            .fold(oldest, u32::max);
-        self.check_wrap_floor(wrap.day, oldest)?;
+            .any(|pending| wrap.day < pending.at(wall_ms).0)
+        {
+            self.count(|s| s.unavailable += 1);
+            return Err(Fault::Unavailable);
+        }
         Ok(secret)
     }
 

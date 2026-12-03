@@ -3699,6 +3699,87 @@ fn keyring_keeps_the_floor_after_working_is_evicted_and_the_mark_resets() {
 }
 
 #[test]
+fn pending_retention_blocks_cached_batch_after_working_eviction() {
+    use keys::proto::{Answer, Request};
+
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(50, config));
+    let machine = Machine::new(driver, 1, Stalls::default());
+    let force_after = Duration::from_hours(2);
+    keys_up(
+        &machine,
+        KeySettings {
+            force_after,
+            tick: Duration::from_mins(15),
+            ..KeySettings::default()
+        },
+    );
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(53), async {
+            keys_listening().await;
+            let keyring = keyring_with(
+                3,
+                RingSettings {
+                    force_after,
+                    slow: Duration::from_mins(20),
+                    tenants: 1,
+                    ..RingSettings::new(1)
+                },
+            );
+            let ring = keyring.ring();
+            keyring.create(1, 1).await.expect("create tenant");
+            ring.create(1, 1, 1).await.expect("schedule decrease");
+            assert!(
+                ring.get(1, 1)
+                    .expect("working")
+                    .pending_retention()
+                    .is_some()
+            );
+            let batch = keyring.batch(1, 1, 0, 7).await.expect("seal batch");
+            let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+            sleep(BatchSettings::default().age).await;
+            keyring.tick();
+            let cached = keyring
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("cached batch key");
+            assert!(Rc::ptr_eq(&cached, &batch.key));
+            keyring.create(2, 1).await.expect("evict working");
+            assert!(ring.get(1, 1).is_none());
+
+            sleep(Duration::from_hours(51)).await;
+            assert_eq!(keys::wall_day(), wrap.day + 2);
+            let client = KeyClient::new(TcpStream::connect(KEYS_AT).await.expect("connect"));
+            let reply = client
+                .call(&Request::Open {
+                    tenant: 1,
+                    generation: 1,
+                })
+                .await;
+            assert!(matches!(reply, Ok(Answer::Keys { oldest, .. }) if oldest == wrap.day + 1));
+            assert_eq!(keyring.batch_counts().2, 1);
+
+            let unwraps = ring.stats().unwraps;
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap.clone()).await.err(),
+                Some(Unsealable::Unavailable)
+            );
+            let floor = ring.floor(1, 1).expect("retained floor");
+            assert_eq!(
+                (floor.oldest, floor.projected),
+                (wrap.day, Some(wrap.day + 1))
+            );
+            assert_eq!(ring.stats().unwraps, unwraps);
+        })
+        .await
+        .expect("pending retention eviction test timed out");
+    });
+}
+
+#[test]
 fn keyring_retries_a_batch_key_blocked_by_local_time_with_the_vault_down() {
     let config = Config {
         wall_start_ms: 20_000 * DAY + 3_600_000,

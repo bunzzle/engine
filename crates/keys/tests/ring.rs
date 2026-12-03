@@ -500,6 +500,7 @@ fn floor_survives_fresh_failing_with_the_vault_down() {
             ring.open(4, 1).await.expect("open");
             let floor = Floor {
                 oldest: DAY,
+                projected: None,
                 retention: 30,
                 day: DAY,
                 seen: DAY,
@@ -864,10 +865,17 @@ fn stale_key_reads_share_one_open_when_the_vault_is_behind() {
             assert_eq!(fresh.await.err(), Some(Fault::Unavailable));
             assert_eq!(ring.stats().opens - opens, 1);
             assert!(ring.get(4, 1).is_none());
+            assert_eq!(ring.open(4, 1).await.err(), Some(Fault::Unavailable));
+            assert_eq!(ring.sealing(4, 1).await.err(), Some(Fault::Unavailable));
+            assert_eq!(ring.fresh(4, 1).await.err(), Some(Fault::Unavailable));
+            assert_eq!(ring.stats().opens - opens, 1, "same-day Open count");
             assert_eq!(
                 ring.unwrap(4, 1, 2, 77, &wrap).await.err(),
-                Some(Fault::Gone)
+                Some(Fault::Unavailable)
             );
+            clock.jump_wall_clock(DAY_MS);
+            assert_eq!(ring.open(4, 1).await.err(), Some(Fault::Unavailable));
+            assert_eq!(ring.stats().opens - opens, 2);
         })
         .await
         .expect("stale reply test timed out");
@@ -928,6 +936,7 @@ fn pending_retention_rejects_an_unwrap_reply_after_force_time() {
 
             let unwrapping = {
                 let ring = ring.clone();
+                let wrap = wrap.clone();
                 spawn(async move { ring.unwrap(4, 1, 2, 77, &wrap).await })
             };
             held.recv().await.expect("successful unwrap reply held");
@@ -939,7 +948,11 @@ fn pending_retention_rejects_an_unwrap_reply_after_force_time() {
                 Ok(Answer::Keys { day, oldest, .. }) if (day, oldest) == (DAY + 2, DAY + 1)
             ));
             release.send(()).expect("release unwrap reply");
-            assert_eq!(unwrapping.await.err(), Some(Fault::Gone));
+            assert_eq!(unwrapping.await.err(), Some(Fault::Unavailable));
+            assert_eq!(
+                ring.unwrap(4, 1, 2, 77, &wrap).await.err(),
+                Some(Fault::Gone)
+            );
         })
         .await
         .expect("late unwrap test timed out");
@@ -1025,6 +1038,7 @@ fn a_retention_raise_at_rollover_keeps_search_keys_until_force_time() {
             let raised = ring.get(4, 1).expect("cached raise");
             assert_eq!((raised.day, raised.oldest, raised.retention), (104, 100, 3));
             assert_eq!(raised.pending_retention(), None);
+            assert_eq!(ring.floor(4, 1).expect("raised floor").projected, None);
             assert!(raised.search_key(100, 104).is_some(), "lost live day 100");
 
             sleep(Duration::from_hours(1)).await;
@@ -1086,7 +1100,9 @@ fn check_retention_search_after_settled(another_client: bool) {
             sleep(Duration::from_hours(24)).await;
             assert_eq!(wall_day(), 104);
             let before = ring.get(4, 1).expect("cached before settled");
-            assert_eq!((before.day, before.oldest), (103, 103));
+            assert_eq!((before.day, before.oldest), (103, 100));
+            let floor = ring.floor(4, 1).expect("tenant floor");
+            assert_eq!((floor.oldest, floor.projected), (100, Some(103)));
             assert!(before.pending_retention().is_some());
             assert!(before.search_key(100, 104).is_none());
             let settled = Request::Settled { day: 102 };
@@ -1184,7 +1200,13 @@ fn pending_retention_filters_unwraps_and_searches_without_extra_opens() {
             clock.jump_wall_clock(DAY_MS);
             assert_eq!(wall_day(), DAY + 2);
             let working = ring.fresh(4, 1).await.expect("fetch on the gap day");
-            assert_eq!((working.day, working.oldest), (DAY + 1, DAY + 1));
+            assert_eq!(working.day, DAY + 1);
+            let oldest = ring.floor(4, 1).expect("tenant floor").oldest;
+            let fault = ring.unwrap(4, 1, 2, 77, &wrap).await.err();
+            assert_eq!(
+                (working.oldest, oldest, fault),
+                (DAY, DAY, Some(Fault::Unavailable))
+            );
 
             let before = ring.stats().opens;
             let mut unwraps = Vec::new();
@@ -1199,7 +1221,7 @@ fn pending_retention_filters_unwraps_and_searches_without_extra_opens() {
                 searches.push(spawn(async move { reader.sealing(4, 1).await }));
             }
             for unwrapped in unwraps {
-                assert_eq!(unwrapped.await.err(), Some(Fault::Gone));
+                assert_eq!(unwrapped.await.err(), Some(Fault::Unavailable));
             }
             for searched in searches {
                 let found = searched.await.expect("search keys");
@@ -1213,7 +1235,7 @@ fn pending_retention_filters_unwraps_and_searches_without_extra_opens() {
             for _ in 0..8 {
                 assert_eq!(
                     ring.unwrap(4, 1, 2, 77, &wrap).await.err(),
-                    Some(Fault::Gone)
+                    Some(Fault::Unavailable)
                 );
                 assert_eq!(
                     ring.unwrap(4, 1, 2, 78, &kept)
@@ -1310,7 +1332,7 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
                     .expect("search keys for current day");
                 for (id, wrap) in (77..).zip(&wraps) {
                     let above_projection = wrap.day >= floor;
-                    check_retention_batch(&ring, id, wrap, floor, &key).await;
+                    check_retention_batch(&ring, id, wrap, oldest, floor, &key).await;
                     assert_eq!(
                         working.search.days().contains(&wrap.day),
                         above_projection,
@@ -1334,15 +1356,27 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
     });
 }
 
-async fn check_retention_batch(ring: &Ring, id: u64, wrap: &Wrap, oldest: u32, key: &Secret<32>) {
+async fn check_retention_batch(
+    ring: &Ring,
+    id: u64,
+    wrap: &Wrap,
+    oldest: u32,
+    projected: u32,
+    key: &Secret<32>,
+) {
     let result = ring.unwrap(4, 1, 2, id, wrap).await;
-    if wrap.day >= oldest {
+    if wrap.day >= projected {
         assert_eq!(result.expect("live batch").expose(), key.expose());
     } else {
+        let fault = if wrap.day < oldest {
+            Fault::Gone
+        } else {
+            Fault::Unavailable
+        };
         assert_eq!(
             result.err(),
-            Some(Fault::Gone),
-            "batch day {} at floor {oldest}",
+            Some(fault),
+            "batch day {} at observed floor {oldest} and projected floor {projected}",
             wrap.day
         );
     }
