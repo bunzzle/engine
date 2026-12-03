@@ -115,7 +115,7 @@ impl Fake {
         matches!(self, Self::Closes)
             && matches!(
                 answer,
-                Answer::Keys { .. } | Answer::Key(_) | Answer::Dkim { .. }
+                Answer::Keys { .. } | Answer::Key(_) | Answer::Dkim { .. } | Answer::Done
             )
     }
 }
@@ -195,6 +195,9 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                                     public: vec![1; 32],
                                     blob: vec![2; 48],
                                 }
+                            }
+                            Ok(Request::Load { .. }) if matches!(mode, Fake::Closes) => {
+                                Answer::Done
                             }
                             _ => continue,
                         };
@@ -1663,6 +1666,56 @@ fn a_dkim_new_answer_queued_before_ring_failure_and_tenant_forget_is_failed() {
         })
         .await
         .expect("queued dkim new test timed out");
+    });
+}
+
+#[test]
+fn a_load_answer_queued_before_ring_failure_and_tenant_forget_is_failed() {
+    let driver = Rc::new(SimDriver::new(5, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let ring = closing_ring().await;
+            ring.hello().await.expect("initial connection");
+            let blob = [2; 48];
+            let mut pending = pin!(ring.load(4, 1, 1, DkimAlg::Ed25519Sha256, &blob));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            sleep(Duration::from_millis(200)).await;
+
+            check_failed_after_forget(&ring, pending).await;
+        })
+        .await
+        .expect("queued load test timed out");
+    });
+}
+
+#[test]
+fn a_load_answer_queued_before_tenant_forget_is_refused() {
+    let driver = Rc::new(SimDriver::new(5, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let _server = serve("/a", 1).await;
+            create(1, 4).await;
+            let ring = Ring::new(hosts(&[1]).0, settings());
+            let ed = DkimAlg::Ed25519Sha256;
+            let (_, blob) = ring.dkim_new(4, 1, 1, ed).await.expect("new");
+            let mut pending = pin!(ring.load(4, 1, 1, ed, &blob));
+            poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            sleep(Duration::from_millis(200)).await;
+            ring.forget(4, 1);
+
+            assert_eq!(pending.await, Err(Fault::Gone));
+            assert_eq!(ring.load(4, 1, 1, ed, &blob).await, Err(Fault::Gone));
+        })
+        .await
+        .expect("queued load test timed out");
     });
 }
 

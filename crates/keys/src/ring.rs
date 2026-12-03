@@ -827,11 +827,8 @@ impl Ring {
                 }
             });
         }
-        let result = answer.recv().await.unwrap_or(Err(Fault::Unavailable));
-        if self.failed() && result == Err(Fault::Failed) {
-            self.count(|s| s.refused += 1);
-        }
-        result
+        self.received(answer.recv().await.unwrap_or(Err(Fault::Unavailable)))?;
+        self.live(tenant, generation)
     }
 
     pub async fn sign(
