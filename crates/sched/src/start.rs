@@ -696,7 +696,7 @@ const LOW_EVERY: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy)]
 pub(crate) struct KeyTick {
     at: rt::Instant,
-    pub(crate) gap: Option<rt::Instant>,
+    gap: Option<rt::Instant>,
 }
 
 thread_local! {
@@ -708,8 +708,16 @@ impl KeyTick {
         KEY_TICK.get()
     }
 
-    pub(crate) fn overdue(self, now: rt::Instant) -> bool {
+    fn overdue(self, now: rt::Instant) -> bool {
         now.saturating_duration_since(self.at) > TICK * 2
+    }
+
+    pub(crate) fn gap_at(self, now: rt::Instant) -> Option<rt::Instant> {
+        if self.overdue(now) {
+            Some(self.at + TICK * 2)
+        } else {
+            self.gap
+        }
     }
 
     fn run(self, keys: &dyn Keys) {
@@ -769,8 +777,8 @@ fn maintain<T: Transport + 'static>(inner: Weak<Inner<T>>, ticker: Rc<Ticker>) -
             let now = rt::now();
             if tick.overdue(now) {
                 ticker.late.set(ticker.late.get() + 1);
-                tick.gap = Some(now);
             }
+            tick.gap = tick.gap_at(now);
             tick.at = now;
             tick.run(&*inner.keys);
             if now >= low_at {
