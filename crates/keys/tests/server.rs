@@ -245,6 +245,7 @@ fn the_day_moves_once_per_day_and_never_jumps() {
         async move {
             let settings = Settings {
                 tick: Duration::from_secs(60),
+                day_hold: Duration::from_secs(122),
                 ..Settings::default()
             };
             let server = start(settings).await;
@@ -270,6 +271,7 @@ fn shreds_wait_for_settled_days_or_the_deadline() {
     run(&driver, async {
         let settings = Settings {
             tick: Duration::from_secs(60),
+            day_hold: Duration::from_secs(122),
             force_after: Duration::from_hours(10),
             ..Settings::default()
         };
@@ -317,6 +319,7 @@ fn shreds_wait_for_settled_days_or_the_deadline() {
     run(&driver, async {
         let settings = Settings {
             tick: Duration::from_secs(60),
+            day_hold: Duration::from_secs(122),
             force_after: Duration::from_hours(1),
             ..Settings::default()
         };

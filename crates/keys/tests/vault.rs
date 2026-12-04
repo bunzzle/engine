@@ -658,15 +658,61 @@ fn retention_pending_decrease_and_its_replacement_survive_restarts() {
 #[test]
 fn clock_moves_one_day_at_a_time() {
     let start = rt::Instant::default();
-    let mut clock = Clock::default();
+    let hold = Duration::from_secs(5);
+    let second = Duration::from_secs(1);
+    let mut clock = Clock::new(hold);
     assert_eq!(clock.step(100, 100, start), Step::Wait);
     assert_eq!(clock.step(100, 99, start), Step::Behind);
     assert_eq!(clock.step(100, 102, start), Step::Ahead);
-    assert_eq!(clock.step(100, 101, start), Step::Move);
-    clock.moved(start);
-    let soon = start + MIN_GAP.saturating_sub(Duration::from_secs(1));
-    assert_eq!(clock.step(101, 102, soon), Step::Wait);
-    assert_eq!(clock.step(101, 102, start + MIN_GAP), Step::Move);
+    assert_eq!(clock.step(100, 101, start), Step::Wait);
+    let before_hold = hold.saturating_sub(second);
+    assert_eq!(clock.step(100, 101, start + hold / 2), Step::Wait);
+    assert_eq!(clock.step(100, 101, start + before_hold), Step::Wait);
+    assert_eq!(clock.step(100, 100, start + before_hold), Step::Wait);
+    let restarted = start + hold;
+    assert_eq!(clock.step(100, 101, restarted), Step::Wait);
+    assert_eq!(clock.step(100, 101, restarted + hold / 2), Step::Wait);
+    assert_eq!(clock.step(100, 101, restarted + before_hold), Step::Wait);
+    let moved = restarted + hold;
+    assert_eq!(clock.step(100, 101, moved), Step::Move);
+    clock.moved(moved);
+
+    let first_seen = moved + MIN_GAP.saturating_sub(hold + 2 * second);
+    let before_gap = moved + MIN_GAP.saturating_sub(second);
+    for offset in [0, 2, 4] {
+        assert_eq!(
+            clock.step(101, 102, first_seen + offset * second),
+            Step::Wait
+        );
+    }
+    assert_eq!(
+        clock.step(101, 102, before_gap),
+        Step::Wait,
+        "hold elapsed before MIN_GAP"
+    );
+    assert_eq!(clock.step(101, 102, moved + MIN_GAP), Step::Move);
+}
+
+#[test]
+fn clock_restarts_the_hold_after_a_gap_between_samples() {
+    let start = rt::Instant::default();
+    let hold = Duration::from_secs(5);
+    let second = Duration::from_secs(1);
+    let mut clock = Clock::new(hold);
+    assert_eq!(clock.step(100, 101, start), Step::Wait);
+    assert_eq!(clock.step(100, 101, start + hold / 2 + second), Step::Wait);
+    assert_eq!(
+        clock.step(100, 101, start + hold + second),
+        Step::Wait,
+        "a long gap restarts the hold"
+    );
+
+    let mut clock = Clock::new(hold);
+    for sample in 0..50 {
+        let now = start + Duration::from_millis(sample * 100);
+        assert_eq!(clock.step(100, 101, now), Step::Wait);
+    }
+    assert_eq!(clock.step(100, 101, start + hold), Step::Move);
 }
 
 #[derive(Clone, Debug)]
