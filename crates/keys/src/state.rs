@@ -5,11 +5,28 @@ use crypto::{Plain, Secret};
 use crate::{Error, MAX_RETENTION};
 
 const FORMAT_V2: u8 = 2;
-const FORMAT: u8 = 3;
-const FIXED: usize = 1 + 4 + 16 + 32 + 4;
+const FORMAT_V3: u8 = 3;
+const FORMAT: u8 = 4;
+const FIXED_V3: usize = 1 + 4 + 16 + 32 + 4;
+const FIXED: usize = FIXED_V3 + 4 + 8;
 const ENTRY_V2: usize = 4 + 4 + 2 + 4 + 32 + 32;
 const ENTRY: usize = ENTRY_V2 + 2 + 4;
 pub(crate) const LOWERING_DELAY_DAYS: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatchUp {
+    pub from_day: u32,
+    pub wall_ms: u64,
+}
+
+impl CatchUp {
+    pub(crate) fn validate(self, day: u32) -> Result<Self, Error> {
+        if self.wall_ms == 0 || self.from_day > day {
+            return Err(Error::Corrupt("catch up"));
+        }
+        Ok(self)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingRetention {
@@ -30,6 +47,7 @@ pub struct State {
     pub day: u32,
     pub naming: Secret<16>,
     pub system: Secret<32>,
+    pub catch_up: Option<CatchUp>,
     pub tenants: BTreeMap<u32, Entry>,
 }
 
@@ -42,6 +60,11 @@ impl State {
         out.extend_from_slice(self.system.expose());
         let count = u32::try_from(self.tenants.len()).expect("tenant count fits in u32");
         out.extend_from_slice(&count.to_le_bytes());
+        let (from_day, wall_ms) = self
+            .catch_up
+            .map_or((0, 0), |record| (record.from_day, record.wall_ms));
+        out.extend_from_slice(&from_day.to_le_bytes());
+        out.extend_from_slice(&wall_ms.to_le_bytes());
         for (tenant, entry) in &self.tenants {
             out.extend_from_slice(&tenant.to_le_bytes());
             out.extend_from_slice(&entry.generation.to_le_bytes());
@@ -59,32 +82,48 @@ impl State {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() < FIXED {
-            return Err(Error::Corrupt("state format"));
-        }
-        let entry_len = match bytes[0] {
-            FORMAT_V2 => ENTRY_V2,
-            FORMAT => ENTRY,
+        let format = bytes
+            .first()
+            .copied()
+            .ok_or(Error::Corrupt("state format"))?;
+        let (header_len, entry_len) = match format {
+            FORMAT_V2 => (FIXED_V3, ENTRY_V2),
+            FORMAT_V3 => (FIXED_V3, ENTRY),
+            FORMAT => (FIXED, ENTRY),
             _ => return Err(Error::Corrupt("state format")),
         };
+        if bytes.len() < header_len {
+            return Err(Error::Corrupt("state format"));
+        }
         let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().expect("2 bytes"));
         let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
         let day = u32_at(1);
         let count = u32_at(53) as usize;
-        if count.checked_mul(entry_len) != Some(bytes.len() - FIXED) {
+        if count.checked_mul(entry_len) != Some(bytes.len() - header_len) {
             return Err(Error::Corrupt("state length"));
         }
+        let catch_up = if format == FORMAT {
+            let from_day = u32_at(FIXED_V3);
+            let wall_ms =
+                u64::from_le_bytes(bytes[FIXED_V3 + 4..FIXED].try_into().expect("8 bytes"));
+            match (from_day, wall_ms) {
+                (0, 0) => None,
+                _ => Some(CatchUp { from_day, wall_ms }.validate(day)?),
+            }
+        } else {
+            None
+        };
         let mut tenants = BTreeMap::new();
         let mut last = None;
         for i in 0..count {
-            let at = FIXED + entry_len * i;
+            let at = header_len + entry_len * i;
             let tenant = u32_at(at);
             if last.is_some_and(|last| tenant <= last) {
                 return Err(Error::Corrupt("state order"));
             }
             last = Some(tenant);
             let retention = u16_at(at + 8);
-            let pending_retention = if bytes[0] == FORMAT {
+            let pending_retention = if matches!(format, FORMAT_V3 | FORMAT) {
                 match (u16_at(at + ENTRY_V2), u32_at(at + ENTRY_V2 + 2)) {
                     (0, 0) => None,
                     (days, effective_day)
@@ -120,6 +159,7 @@ impl State {
             day,
             naming: Secret::from_slice(&bytes[5..21])?,
             system: Secret::from_slice(&bytes[21..53])?,
+            catch_up,
             tenants,
         })
     }
@@ -131,7 +171,7 @@ mod tests {
 
     use crypto::Secret;
 
-    use super::{Entry, State};
+    use super::{Entry, FIXED, State};
     use crate::Error;
 
     fn state() -> State {
@@ -153,6 +193,7 @@ mod tests {
             day: 120,
             naming: Secret::new([5; 16]),
             system: Secret::new([6; 32]),
+            catch_up: None,
             tenants,
         }
     }
@@ -188,7 +229,7 @@ mod tests {
             Some(Error::Corrupt("state format"))
         );
         let mut swapped = bytes.to_vec();
-        swapped[57..61].copy_from_slice(&5u32.to_le_bytes());
+        swapped[FIXED..FIXED + 4].copy_from_slice(&5u32.to_le_bytes());
         assert_eq!(
             State::decode(&swapped).err(),
             Some(Error::Corrupt("state order"))

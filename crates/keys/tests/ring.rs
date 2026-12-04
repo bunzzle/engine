@@ -3635,12 +3635,18 @@ fn stale_ring_after_catch_up(send_settled: bool) -> Result<Secret<32>, Error> {
         ));
         assert_eq!(wall_day(), DAY + 2);
 
-        sleep(Duration::from_hours(19)).await;
+        sleep(Duration::from_secs(60)).await;
         let fetched = ring.sealing(4, 1).await.expect("sealing before the move");
         assert_eq!(fetched.day, DAY);
         assert_eq!(server.stats().days, 0);
 
-        sleep(Duration::from_hours(1) + Duration::from_mins(5)).await;
+        rt::timeout(Duration::from_mins(10), async {
+            while server.stats().days < 1 {
+                sleep(Duration::from_secs(10)).await;
+            }
+        })
+        .await
+        .expect("first catch-up move timed out");
         assert_eq!(server.stats().days, 1, "catch-up move to DAY + 1");
         assert_eq!(wall_day(), DAY + 2);
         let moved_at = rt::now();

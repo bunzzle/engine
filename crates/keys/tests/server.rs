@@ -6,7 +6,7 @@ use std::time::Duration;
 use aws_lc_rs::signature::{ED25519, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use crypto::{DkimAlg, Plain, Secret, seal_batch};
 use keys::proto::{Answer, Frames, Request};
-use keys::{Audit, Client, Error, MAX_CACHE_AGE, MIN_GAP, Rate, Server, Settings, Vault};
+use keys::{Audit, CatchUp, Client, Error, MAX_CACHE_AGE, MIN_GAP, Rate, Server, Settings, Vault};
 use rt::sim::{Config, SimDriver};
 use rt::{Buf, Runtime, TcpListener, TcpStream, UnixListener, sleep, spawn};
 
@@ -302,16 +302,13 @@ fn a_vault_opened_late_catches_up_and_arms_the_forced_shred() {
             assert_eq!(day(&client).await, DAY);
             assert_eq!(server.stats().days, 0);
 
-            let after_hold = Duration::from_secs(185);
-            sleep(after_hold).await;
+            sleep(Duration::from_secs(125)).await;
             assert_eq!(rt::wall_ms() / 86_400_000, u64::from(DAY + 2));
             assert_eq!(day(&client).await, DAY);
-            sleep(MIN_GAP.saturating_sub(after_hold) + Duration::from_secs(5)).await;
+            sleep(settings.tick).await;
             assert_eq!(day(&client).await, DAY + 1);
             assert_eq!(server.stats().days, 1);
 
-            let elapsed_ms = i64::try_from(MIN_GAP.as_millis()).expect("gap fits in milliseconds");
-            driver.jump_wall_clock(-elapsed_ms);
             sleep(MIN_GAP.saturating_sub(settings.tick)).await;
             assert_eq!(day(&client).await, DAY + 1);
             sleep(settings.tick).await;
@@ -524,64 +521,90 @@ fn shreds_wait_for_settled_days_or_the_deadline() {
 }
 
 #[test]
-fn settled_right_after_start_keeps_the_previous_days_key() {
-    let (driver, unwrap) = previous_day_batch_before_restart();
+fn settled_after_restart_preserves_the_catch_up_day_when_the_wall_moves_back() {
+    let (disk, unwrap, record) = batch_before_catch_up_restart();
+    let config = Config {
+        wall_start_ms: record.wall_ms - 1_000,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(18, config, disk));
     run(&driver, async move {
-        let server = start_before_rollover().await;
+        let vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        assert_eq!(vault.catch_up(), Some(record));
+        let server = serve_vault(vault, Settings::default()).await;
         let client = client().await;
-        assert_eq!(day(&client).await, DAY);
-        let settled = Request::Settled { day: DAY - 1 };
+        assert_eq!(day(&client).await, DAY + 2);
+        assert!(rt::wall_ms() < record.wall_ms);
+        let settled = Request::Settled { day: DAY };
         assert!(done(&client.call(&settled).await.expect("settled")));
-
-        sleep(Duration::from_mins(5)).await;
-        assert_eq!(day(&client).await, DAY + 1);
-        assert_eq!(server.stats().days, 1);
+        assert_eq!(server.stats().days, 0);
         assert_eq!(server.stats().forced, 0);
-        match client.call(&unwrap).await.expect("unwrap") {
-            Answer::Key(_) => {}
-            Answer::Refused(error) => panic!("unwrap refused: {error:?}"),
-            _ => panic!("expected a key"),
-        }
+        assert!(matches!(
+            client.call(&unwrap).await.expect("unwrap"),
+            Answer::Key(_)
+        ));
     });
 }
 
 #[test]
-fn settled_shreds_the_previous_days_key_after_the_startup_cache_window() {
-    let (driver, unwrap) = previous_day_batch_before_restart();
-    run(&driver, async move {
-        let server = start_before_rollover().await;
-        let client = client().await;
-        let settled = Request::Settled { day: DAY - 1 };
+fn settled_shreds_after_the_catch_up_cache_window_expires_on_the_wall() {
+    let (disk, unwrap, record) = batch_before_catch_up_restart();
+    let config = Config {
+        wall_start_ms: record.wall_ms,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(18, config, disk));
+    run(&driver, {
+        let driver = Rc::clone(&driver);
+        async move {
+            let vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+            let settings = Settings {
+                tick: Duration::from_secs(60),
+                day_hold: Duration::from_secs(122),
+                ..Settings::default()
+            };
+            let server = serve_vault(vault, settings).await;
+            let client = client().await;
+            let settled = Request::Settled { day: DAY };
 
-        sleep(MAX_CACHE_AGE.saturating_sub(Duration::from_mins(1))).await;
-        assert_eq!(day(&client).await, DAY + 1);
-        assert_eq!(server.stats().days, 1);
-        assert!(done(&client.call(&settled).await.expect("settled")));
-        match client.call(&unwrap).await.expect("unwrap") {
-            Answer::Key(_) => {}
-            Answer::Refused(error) => panic!("unwrap refused: {error:?}"),
-            _ => panic!("expected a key"),
+            assert!(done(&client.call(&settled).await.expect("settled")));
+            assert!(matches!(
+                client.call(&unwrap).await.expect("unwrap"),
+                Answer::Key(_)
+            ));
+
+            let age_ms =
+                i64::try_from(MAX_CACHE_AGE.as_millis()).expect("cache age fits in milliseconds");
+            driver.jump_wall_clock(age_ms);
+            assert!(done(&client.call(&settled).await.expect("settled again")));
+            assert_eq!(
+                refused(&client.call(&unwrap).await.expect("unwrap")),
+                Error::Gone
+            );
+            assert_eq!(day(&client).await, DAY + 2);
+            assert_eq!(server.stats().days, 0);
+            assert_eq!(server.stats().forced, 0);
         }
-
-        sleep(Duration::from_mins(2)).await;
-        assert!(done(&client.call(&settled).await.expect("settled again")));
-        assert_eq!(
-            refused(&client.call(&unwrap).await.expect("unwrap")),
-            Error::Gone
-        );
-        assert_eq!(server.stats().forced, 0);
     });
 }
 
-fn previous_day_batch_before_restart() -> (Rc<SimDriver>, Request) {
+fn batch_before_catch_up_restart() -> (rt::sim::Disk, Request, CatchUp) {
+    let record = CatchUp {
+        from_day: DAY,
+        wall_ms: u64::from(DAY + 2) * 86_400_000,
+    };
     let driver = Rc::new(SimDriver::new(17, quiet()));
-    let unwrap = run(&driver, async {
-        let mut vault = Vault::init(Path::new(DIR), DAY - 1).await.expect("init");
+    let unwrap = run(&driver, async move {
+        let mut vault = Vault::init(Path::new(DIR), DAY).await.expect("init");
         vault.create(1, 1, 1).expect("create");
         vault.flush().await.expect("flush");
         let keys = vault.keys(1, 1).expect("keys");
         let batch = Secret::new([9; 32]);
         let wrap = seal_batch(&keys.today, 1, 1, keys.day, 0, 7, &batch).expect("wrap");
+        vault
+            .catch_up_day(None, false, record)
+            .await
+            .expect("catch-up day");
         vault.new_day(None, false).await.expect("new day");
         Request::Unwrap {
             tenant: 1,
@@ -589,26 +612,79 @@ fn previous_day_batch_before_restart() -> (Rc<SimDriver>, Request) {
             wrap,
         }
     });
-    let config = Config {
-        wall_start_ms: u64::from(DAY + 1) * 86_400_000 - 10_000,
-        ..quiet()
-    };
-    let restarted = Rc::new(SimDriver::with_disk(18, config, driver.crash()));
-    (restarted, unwrap)
+    (driver.crash(), unwrap, record)
 }
 
-async fn start_before_rollover() -> Rc<Server> {
-    let vault = Vault::open(Path::new(DIR)).await.expect("open");
-    serve_vault(
-        vault,
-        Settings {
+#[test]
+fn a_restart_waits_for_the_remainder_of_the_gap_before_catching_up() {
+    let record = CatchUp {
+        from_day: DAY,
+        wall_ms: u64::from(DAY + 3) * 86_400_000 - 3_600_000,
+    };
+    let driver = Rc::new(SimDriver::new(17, quiet()));
+    run(&driver, async move {
+        let mut vault = Vault::init(Path::new(DIR), DAY).await.expect("init");
+        vault
+            .catch_up_day(None, false, record)
+            .await
+            .expect("catch-up day");
+    });
+    let config = Config {
+        wall_start_ms: record.wall_ms,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(18, config, driver.crash()));
+    run(&driver, async {
+        let elapsed = Duration::from_hours(2);
+        sleep(elapsed).await;
+        let vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        let settings = Settings {
             tick: Duration::from_secs(60),
             day_hold: Duration::from_secs(122),
-            force_after: Duration::from_hours(18),
             ..Settings::default()
-        },
-    )
-    .await
+        };
+        let server = serve_vault(vault, settings).await;
+        let started = rt::now();
+        let client = client().await;
+        let remaining = MIN_GAP.saturating_sub(elapsed);
+        rt::sleep_until(started + remaining.saturating_sub(settings.tick)).await;
+        assert_eq!(keys::wall_day(), DAY + 3);
+        assert_eq!(day(&client).await, DAY + 1);
+        assert_eq!(server.stats().days, 0);
+        rt::sleep_until(started + remaining + settings.tick).await;
+        assert_eq!(day(&client).await, DAY + 2);
+        assert_eq!(server.stats().days, 1);
+    });
+}
+
+#[test]
+fn a_restart_without_a_catch_up_record_moves_after_the_hold() {
+    let driver = Rc::new(SimDriver::new(17, quiet()));
+    run(&driver, async {
+        Vault::init(Path::new(DIR), DAY).await.expect("init");
+    });
+    let config = Config {
+        wall_start_ms: u64::from(DAY + 1) * 86_400_000,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(18, config, driver.crash()));
+    run(&driver, async {
+        let vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        assert_eq!(vault.catch_up(), None);
+        let settings = Settings {
+            tick: Duration::from_secs(60),
+            day_hold: Duration::from_secs(122),
+            ..Settings::default()
+        };
+        let server = serve_vault(vault, settings).await;
+        let started = rt::now();
+        let client = client().await;
+        rt::sleep_until(started + settings.day_hold + settings.tick).await;
+        assert_eq!(day(&client).await, DAY);
+        rt::sleep_until(started + settings.day_hold + 2 * settings.tick).await;
+        assert_eq!(day(&client).await, DAY + 1);
+        assert_eq!(server.stats().days, 1);
+    });
 }
 
 #[test]
@@ -639,6 +715,92 @@ fn a_restarted_vault_forces_overdue_shredding_at_the_deadline() {
         sleep(settings.tick).await;
         assert_eq!(server.stats().days, 0);
         assert_eq!(server.stats().forced, 1);
+    });
+}
+
+#[test]
+fn two_restarts_cannot_shred_a_day_a_stale_ring_still_needs() {
+    let settings = Settings {
+        tick: Duration::from_secs(60),
+        day_hold: Duration::from_secs(122),
+        ..Settings::default()
+    };
+    let config = Config {
+        wall_start_ms: u64::from(DAY + 2) * 86_400_000,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::new(19, config));
+    let (unwrap, cached_at, wall_after_move) = run(&driver, async move {
+        let server = start(settings).await;
+        let client = client().await;
+        let create = Request::Create {
+            tenant: 1,
+            generation: 1,
+            retention: 1,
+        };
+        let (sealed_day, _, today) = keys(client.call(&create).await.expect("create"));
+        assert_eq!(sealed_day, DAY);
+        let cached_at = rt::wall_ms();
+
+        sleep(settings.day_hold + settings.tick).await;
+        assert_eq!(day(&client).await, DAY + 1);
+        assert_eq!(keys::wall_day(), DAY + 2);
+        assert_eq!(server.stats().days, 1);
+        let wrap = seal_batch(&today, 1, 1, sealed_day, 0, 7, &Secret::new([9; 32])).expect("wrap");
+        (
+            Request::Unwrap {
+                tenant: 1,
+                batch: 7,
+                wrap,
+            },
+            cached_at,
+            rt::wall_ms(),
+        )
+    });
+
+    let config = Config {
+        wall_start_ms: wall_after_move,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(20, config, driver.crash()));
+    let (day_after_hold, wall_after_hold) = run(&driver, async move {
+        let vault = Vault::open(Path::new(DIR))
+            .await
+            .expect("open first restart");
+        assert_eq!(vault.day(), DAY + 1);
+        let _server = serve_vault(vault, settings).await;
+        let client = client().await;
+        sleep(settings.day_hold + 3 * settings.tick).await;
+        (day(&client).await, rt::wall_ms())
+    });
+
+    assert!(Duration::from_millis(wall_after_hold - cached_at) < MAX_CACHE_AGE);
+    let config = Config {
+        wall_start_ms: wall_after_hold,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(21, config, driver.crash()));
+    run(&driver, async move {
+        let vault = Vault::open(Path::new(DIR))
+            .await
+            .expect("open second restart");
+        assert_eq!(vault.catch_up().map(|record| record.from_day), Some(DAY));
+        let _server = serve_vault(vault, settings).await;
+        let started = rt::now();
+        let client = client().await;
+        assert_eq!(keys::wall_day(), DAY + 2);
+        let settled = Request::Settled { day: DAY };
+        assert!(done(&client.call(&settled).await.expect("settled")));
+        match client.call(&unwrap).await.expect("unwrap") {
+            Answer::Key(_) => {}
+            Answer::Refused(error) => panic!("unwrap refused: {error:?}"),
+            _ => panic!("expected a key"),
+        }
+        assert_eq!(day_after_hold, DAY + 1);
+        rt::sleep_until(started + MIN_GAP.saturating_sub(settings.tick)).await;
+        assert_eq!(day(&client).await, DAY + 1);
+        rt::sleep_until(started + MIN_GAP + settings.tick + Duration::from_secs(1)).await;
+        assert_eq!(day(&client).await, DAY + 2);
     });
 }
 

@@ -12,7 +12,7 @@ use crate::cache::Cache;
 use crate::limit::{Limits, Rate};
 use crate::proto::{Answer, Frames, MAX_FRAME, Request};
 use crate::signers::{Done, Job, Signers};
-use crate::{Clock, Error, Keys, MAX_CACHE_AGE, Step, VERSION, Vault};
+use crate::{CatchUp, Clock, Error, Keys, MAX_CACHE_AGE, MIN_GAP, Step, VERSION, Vault};
 
 const DAY_MS: u64 = 86_400_000;
 pub(crate) const FORCE_AFTER: Duration = Duration::from_hours(6);
@@ -132,7 +132,18 @@ impl Server {
         let (commands, receiver) = rt::channel();
         let stats = Rc::new(RefCell::new(Stats::default()));
         let now = rt::now();
-        let floor_day = vault.day().saturating_sub(1);
+        let mut clock = Clock::new(settings.day_hold);
+        if let Some(record) = vault.catch_up() {
+            let elapsed = Duration::from_millis(rt::wall_ms().saturating_sub(record.wall_ms));
+            if elapsed < MIN_GAP {
+                let elapsed_nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+                let moved_at = now
+                    .as_nanos()
+                    .checked_sub(elapsed_nanos)
+                    .map_or(now, Instant::from_nanos);
+                clock.moved(moved_at);
+            }
+        }
         let core = Core {
             limits: Limits::new(settings.tenant, settings.node, now),
             vault,
@@ -141,11 +152,9 @@ impl Server {
             stats: Rc::clone(&stats),
             waiting: Vec::new(),
             last_write: None,
-            clock: Clock::new(settings.day_hold),
+            clock,
             last_step: Step::Wait,
             settled: None,
-            floor_day,
-            floor_until: now + MAX_CACHE_AGE,
             force_at: Some(now + settings.force_after),
             commands: commands.clone(),
             signers: Signers::new(settings.signers),
@@ -190,8 +199,6 @@ struct Core {
     clock: Clock,
     last_step: Step,
     settled: Option<u32>,
-    floor_day: u32,
-    floor_until: Instant,
     force_at: Option<Instant>,
     commands: Sender<Command>,
     signers: Signers,
@@ -377,12 +384,16 @@ impl Core {
         }
     }
 
+    fn settled_floor(&self, wall_ms: u64) -> u32 {
+        let cache_age_ms = u64::try_from(MAX_CACHE_AGE.as_millis()).unwrap_or(u64::MAX);
+        self.vault
+            .catch_up()
+            .filter(|record| wall_ms < record.wall_ms.saturating_add(cache_age_ms))
+            .map_or(self.vault.day(), |record| record.from_day)
+    }
+
     async fn settle(&mut self, day: u32) -> Answer {
-        let floor = if rt::now() < self.floor_until {
-            self.floor_day
-        } else {
-            self.vault.day()
-        };
+        let floor = self.settled_floor(rt::wall_ms());
         let day = day.min(floor.saturating_sub(1));
         self.settled = Some(self.settled.map_or(day, |known| known.max(day)));
         if self.force_at.is_some() {
@@ -583,16 +594,15 @@ impl Core {
         let step = self.clock.step(day, wall_day, now);
         match step {
             Step::Move => {
-                if self.vault.new_day(self.settled, false).await.is_ok() {
-                    if day.checked_add(1).is_some_and(|next| wall_day > next) {
-                        let moved_at = rt::now();
-                        self.floor_day = if moved_at < self.floor_until {
-                            self.floor_day.min(day)
-                        } else {
-                            day
-                        };
-                        self.floor_until = moved_at + MAX_CACHE_AGE;
-                    }
+                let result = if day.checked_add(1).is_some_and(|next| wall_day > next) {
+                    let from_day = self.settled_floor(wall_ms).min(day);
+                    self.vault
+                        .catch_up_day(self.settled, false, CatchUp { from_day, wall_ms })
+                        .await
+                } else {
+                    self.vault.new_day(self.settled, false).await
+                };
+                if result.is_ok() {
                     self.clock.moved(now);
                     self.force_at = Some(now + self.settings.force_after);
                     self.last_write = Some(now);

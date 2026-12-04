@@ -10,7 +10,7 @@ use rt::{Buf, File, OpenOptions};
 
 use crate::file::{self, MASTER, Master};
 use crate::state::{LOWERING_DELAY_DAYS, PendingRetention};
-use crate::{Entry, Error, State};
+use crate::{CatchUp, Entry, Error, State};
 
 pub const VERSION: u8 = 1;
 pub const MAX_RETENTION: u16 = 3660;
@@ -148,6 +148,7 @@ impl Vault {
             day,
             naming: Secret::random()?,
             system: Secret::random()?,
+            catch_up: None,
             tenants: BTreeMap::new(),
         };
         let last = file::seal(&master, 1, &state.encode())?;
@@ -269,6 +270,10 @@ impl Vault {
 
     pub fn day(&self) -> u32 {
         self.state.day
+    }
+
+    pub fn catch_up(&self) -> Option<CatchUp> {
+        self.state.catch_up
     }
 
     pub fn listed(&self) -> Vec<Listed> {
@@ -492,6 +497,18 @@ impl Vault {
         self.chains.borrow_mut().clear();
         self.advance(settled, force);
         self.rotate().await
+    }
+
+    pub async fn catch_up_day(
+        &mut self,
+        settled: Option<u32>,
+        force: bool,
+        catch_up: CatchUp,
+    ) -> Result<(), Error> {
+        self.check()?;
+        let day = self.state.day.checked_add(1).ok_or(Error::Bad)?;
+        self.state.catch_up = Some(catch_up.validate(day)?);
+        self.new_day(settled, force).await
     }
 
     pub async fn shred(&mut self, settled: Option<u32>, force: bool) -> Result<bool, Error> {

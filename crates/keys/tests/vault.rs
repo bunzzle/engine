@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crypto::{Secret, ratchet, seal_batch, search_key};
 use keys::file::{self, Master};
-use keys::{Clock, EVENT_DAYS, Error, MIN_GAP, MODE, State, Step, Vault};
+use keys::{CatchUp, Clock, EVENT_DAYS, Error, MIN_GAP, MODE, State, Step, Vault};
 use rt::sim::{Config, Disk, SimDriver, check};
 use rt::{Runtime, sleep, spawn, timeout};
 
@@ -94,6 +94,37 @@ fn state_survives_a_restart() {
             .map(|l| (l.tenant, l.generation, l.retention, l.oldest))
             .collect();
         assert_eq!(listed, [(1, 1, 30, 100), (2, 1, 30, 100)]);
+    });
+}
+
+#[test]
+fn catch_up_day_survives_a_restart() {
+    let catch_up = CatchUp {
+        from_day: 100,
+        wall_ms: 102 * 86_400_000,
+    };
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async move {
+        let mut vault = Vault::init(Path::new(DIR), 100).await.expect("init");
+        assert_eq!(vault.catch_up(), None);
+        let invalid = CatchUp {
+            wall_ms: 0,
+            ..catch_up
+        };
+        assert_eq!(
+            vault.catch_up_day(None, false, invalid).await,
+            Err(Error::Corrupt("catch up"))
+        );
+        assert_eq!((vault.day(), vault.catch_up()), (100, None));
+        vault
+            .catch_up_day(None, false, catch_up)
+            .await
+            .expect("catch-up day");
+    });
+    let driver = Rc::new(SimDriver::with_disk(2, quiet(), driver.crash()));
+    run(&driver, async move {
+        let vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        assert_eq!((vault.day(), vault.catch_up()), (101, Some(catch_up)));
     });
 }
 
@@ -536,19 +567,32 @@ fn format_three_state(schedule: [(u16, u32); 2]) -> Vec<u8> {
     bytes
 }
 
+fn format_four_state(schedule: [(u16, u32); 2], from_day: u32, wall_ms: u64) -> Vec<u8> {
+    let prior = format_three_state(schedule);
+    let mut bytes = prior[..57].to_vec();
+    bytes[0] = 4;
+    bytes.extend_from_slice(&from_day.to_le_bytes());
+    bytes.extend_from_slice(&wall_ms.to_le_bytes());
+    bytes.extend_from_slice(&prior[57..]);
+    bytes
+}
+
 #[test]
 fn retention_state_format_two_migrates_without_pending_decreases() {
     let state = State::decode(&format_two_state()).expect("decode format 2");
+    assert_eq!(state.catch_up, None);
     let encoded = state.encode();
-    assert_eq!(encoded[0], 3, "encoded state version");
-    assert_eq!(&encoded[..], format_three_state([(0, 0), (0, 0)]));
+    assert_eq!(encoded[0], 4, "encoded state version");
+    assert_eq!(&encoded[..], format_four_state([(0, 0), (0, 0)], 0, 0));
 }
 
 #[test]
 fn retention_state_format_three_refuses_corrupt_or_truncated_entries() {
-    let bytes = format_three_state([(5, 102), (0, 0)]);
+    let schedule = [(5, 102), (0, 0)];
+    let bytes = format_three_state(schedule);
     let state = State::decode(&bytes).expect("decode valid format 3");
-    assert_eq!(&state.encode()[..], bytes);
+    assert_eq!(state.catch_up, None);
+    assert_eq!(&state.encode()[..], format_four_state(schedule, 0, 0));
     assert_eq!(
         State::decode(&bytes[..bytes.len() - 1]).err(),
         Some(Error::Corrupt("state length"))
@@ -556,6 +600,25 @@ fn retention_state_format_three_refuses_corrupt_or_truncated_entries() {
     for invalid in [(0, 102), (5, 0), (60, 102), (3661, 102)] {
         let corrupt = format_three_state([(5, 102), invalid]);
         assert!(State::decode(&corrupt).is_err(), "schedule {invalid:?}");
+    }
+}
+
+#[test]
+fn catch_up_state_format_four_refuses_invalid_records() {
+    let schedule = [(5, 102), (0, 0)];
+    for (from_day, wall_ms) in [(101, 102 * 86_400_000), (100, 0)] {
+        let corrupt = format_four_state(schedule, from_day, wall_ms);
+        assert_eq!(
+            State::decode(&corrupt).err(),
+            Some(Error::Corrupt("catch up"))
+        );
+    }
+    for from_day in [0, 100] {
+        let wall_ms = 102 * 86_400_000;
+        let bytes = format_four_state(schedule, from_day, wall_ms);
+        let state = State::decode(&bytes).expect("decode valid format 4");
+        assert_eq!(state.catch_up, Some(CatchUp { from_day, wall_ms }));
+        assert_eq!(&state.encode()[..], bytes);
     }
 }
 
@@ -694,11 +757,12 @@ fn clock_moves_one_day_at_a_time() {
 }
 
 #[test]
-fn a_fresh_clock_waits_a_minimum_gap_before_catching_up() {
+fn a_clock_seeded_with_a_move_waits_a_minimum_gap_before_catching_up() {
     let start = rt::Instant::default() + MIN_GAP;
     let hold = Duration::from_secs(5);
     let second = Duration::from_secs(1);
     let mut clock = Clock::new(hold);
+    clock.moved(start);
     for offset in [0, 2, 4, 5] {
         assert_eq!(clock.step(100, 102, start + offset * second), Step::Ahead);
     }
@@ -715,15 +779,10 @@ fn clock_catches_up_one_day_at_a_time() {
     let hold = Duration::from_secs(5);
     let second = Duration::from_secs(1);
     let mut clock = Clock::new(hold);
-    assert_eq!(clock.step(100, 100, start), Step::Wait);
-    let first_seen = start + MIN_GAP.saturating_sub(hold);
     for offset in [0, 2, 4] {
-        assert_eq!(
-            clock.step(100, 102, first_seen + offset * second),
-            Step::Ahead
-        );
+        assert_eq!(clock.step(100, 102, start + offset * second), Step::Ahead);
     }
-    let first_move = first_seen + hold;
+    let first_move = start + hold;
     assert_eq!(clock.step(100, 102, first_move), Step::Move);
     clock.moved(first_move);
 
@@ -743,19 +802,14 @@ fn clock_catches_up_without_restarting_the_hold_at_midnight() {
     let hold = Duration::from_secs(5);
     let second = Duration::from_secs(1);
     let mut clock = Clock::new(hold);
-    assert_eq!(clock.step(100, 100, start), Step::Wait);
-    let first_seen = start + MIN_GAP.saturating_sub(hold);
     for offset in [0, 2, 4] {
-        assert_eq!(
-            clock.step(100, 101, first_seen + offset * second),
-            Step::Wait
-        );
+        assert_eq!(clock.step(100, 101, start + offset * second), Step::Wait);
     }
     assert_eq!(
-        clock.step(100, 102, first_seen + hold.saturating_sub(second / 2)),
+        clock.step(100, 102, start + hold.saturating_sub(second / 2)),
         Step::Ahead
     );
-    assert_eq!(clock.step(100, 102, first_seen + hold), Step::Move);
+    assert_eq!(clock.step(100, 102, start + hold), Step::Move);
 }
 
 #[test]
