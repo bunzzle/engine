@@ -15,8 +15,14 @@ pub enum Step {
 
 pub struct Clock {
     hold: Duration,
-    sighting: Option<(u32, Instant)>,
+    sighting: Option<Sighting>,
     last_move: Option<Instant>,
+}
+
+struct Sighting {
+    day: u32,
+    first_seen: Instant,
+    last_seen: Instant,
 }
 
 impl Clock {
@@ -38,13 +44,20 @@ impl Clock {
             };
         }
 
-        let first_seen = match self.sighting {
-            Some((seen, first_seen)) if seen == wall_day => first_seen,
-            _ => {
-                self.sighting = Some((wall_day, now));
-                now
+        let first_seen = match &self.sighting {
+            Some(seen)
+                if seen.day == wall_day
+                    && now.saturating_duration_since(seen.last_seen) <= self.hold / 2 =>
+            {
+                seen.first_seen
             }
+            _ => now,
         };
+        self.sighting = Some(Sighting {
+            day: wall_day,
+            first_seen,
+            last_seen: now,
+        });
         if now.saturating_duration_since(first_seen) < self.hold
             || self
                 .last_move

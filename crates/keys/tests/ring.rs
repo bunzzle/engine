@@ -40,6 +40,14 @@ async fn serve(dir: &str, host: u8) -> Rc<Server> {
     serve_with_settings(dir, host, Settings::default()).await
 }
 
+fn slow_vault_settings() -> Settings {
+    Settings {
+        tick: Duration::from_mins(15),
+        day_hold: Duration::from_mins(31),
+        ..Settings::default()
+    }
+}
+
 async fn serve_with_settings(dir: &str, host: u8, settings: Settings) -> Rc<Server> {
     serve_on_day(dir, host, settings, DAY).await
 }
@@ -452,8 +460,7 @@ fn expired_working_refetches_a_decrease_scheduled_by_another_ring() {
                 1,
                 Settings {
                     force_after,
-                    tick: Duration::from_mins(15),
-                    ..Settings::default()
+                    ..slow_vault_settings()
                 },
             )
             .await;
@@ -978,15 +985,7 @@ fn open_refetches_stale_pending_retention_for_a_live_tenant() {
     let driver = Rc::new(SimDriver::new(8, config));
     run(&driver, async {
         rt::timeout(Duration::from_hours(75), async {
-            serve_with_settings(
-                "/a",
-                1,
-                Settings {
-                    tick: Duration::from_mins(15),
-                    ..Settings::default()
-                },
-            )
-            .await;
+            serve_with_settings("/a", 1, slow_vault_settings()).await;
             let ring = Ring::new(
                 hosts(&[1]).0,
                 RingSettings {
@@ -1208,8 +1207,7 @@ fn a_retention_raise_at_rollover_keeps_search_keys_until_force_time() {
                 1,
                 Settings {
                     force_after,
-                    tick: Duration::from_mins(15),
-                    ..Settings::default()
+                    ..slow_vault_settings()
                 },
                 100,
             )
@@ -1273,8 +1271,7 @@ fn check_retention_search_after_settled(another_client: bool) {
                 1,
                 Settings {
                     force_after,
-                    tick: Duration::from_mins(15),
-                    ..Settings::default()
+                    ..slow_vault_settings()
                 },
                 100,
             )
@@ -1300,7 +1297,7 @@ fn check_retention_search_after_settled(another_client: bool) {
             ring.open(4, 1)
                 .await
                 .expect("read pending policy on wall day 104");
-            sleep(Duration::from_hours(1)).await;
+            sleep(Duration::from_mins(110)).await;
             assert_eq!(wall_day(), 104);
             let before = ring.get(4, 1).expect("cached before settled");
             assert_eq!((before.day, before.oldest), (103, 100));
@@ -1379,8 +1376,7 @@ fn pending_retention_filters_unwraps_and_searches_without_extra_opens() {
                 1,
                 Settings {
                     force_after,
-                    tick: Duration::from_mins(15),
-                    ..Settings::default()
+                    ..slow_vault_settings()
                 },
             )
             .await;
@@ -1476,8 +1472,7 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
                 1,
                 Settings {
                     force_after,
-                    tick: Duration::from_mins(15),
-                    ..Settings::default()
+                    ..slow_vault_settings()
                 },
             )
             .await;
@@ -1518,7 +1513,7 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
                 (0, 0, 0, decrease_day, DAY, 3),
                 (24, 0, 0, decrease_day + 1, DAY, 3),
                 (16, 5, 1, decrease_day + 2, DAY, 1),
-                (2, 0, 0, decrease_day + 2, DAY + 3, 1),
+                (3, 0, 0, decrease_day + 2, DAY + 3, 1),
                 (24, 0, 0, decrease_day + 3, DAY + 4, 1),
             ] {
                 let wait = Duration::from_hours(wait);
@@ -1581,8 +1576,7 @@ fn a_retention_lowered_on_another_ring_trims_search_keys_on_every_ring() {
                 1,
                 Settings {
                     force_after,
-                    tick: Duration::from_mins(15),
-                    ..Settings::default()
+                    ..slow_vault_settings()
                 },
             )
             .await;
@@ -1621,7 +1615,7 @@ fn a_retention_lowered_on_another_ring_trims_search_keys_on_every_ring() {
                 (0, 0, 0, decrease_day, DAY, 3),
                 (24, 0, 0, effective_day - 1, DAY, 3),
                 (16, 5, 1, effective_day, DAY, 1),
-                (2, 0, 0, effective_day, effective_day - 1, 1),
+                (3, 0, 0, effective_day, effective_day - 1, 1),
                 (24, 0, 0, effective_day + 1, effective_day, 1),
             ] {
                 let wait = Duration::from_hours(wait);
@@ -2758,6 +2752,7 @@ fn sealing_uses_tomorrow_after_open_refetches_at_midnight() {
                 1,
                 Settings {
                     tick: Duration::from_secs(5),
+                    day_hold: Duration::from_secs(11),
                     ..Settings::default()
                 },
             )
@@ -2922,17 +2917,11 @@ fn cached_search_keys_are_kept_until_force_time_then_evicted() {
     run(&driver, async {
         rt::timeout(Duration::from_hours(52), async {
             let force_after = Duration::from_hours(2);
-            let tick = Duration::from_mins(15);
-            let server = serve_with_settings(
-                "/a",
-                1,
-                Settings {
-                    force_after,
-                    tick,
-                    ..Settings::default()
-                },
-            )
-            .await;
+            let vault_settings = Settings {
+                force_after,
+                ..slow_vault_settings()
+            };
+            let server = serve_with_settings("/a", 1, vault_settings).await;
             let client = Client::new(TcpStream::connect(at(1)).await.expect("connect"));
             let create = Request::Create {
                 tenant: 4,
@@ -2953,7 +2942,7 @@ fn cached_search_keys_are_kept_until_force_time_then_evicted() {
             );
 
             let before_force = force_after
-                .checked_sub(2 * tick)
+                .checked_sub(2 * vault_settings.tick)
                 .expect("force delay exceeds two ticks");
             sleep(Duration::from_hours(48) + before_force).await;
             assert_eq!(wall_day(), DAY + 2);
@@ -2965,7 +2954,7 @@ fn cached_search_keys_are_kept_until_force_time_then_evicted() {
             assert!(kept.search_key(DAY, wall_day()).is_some());
             assert_eq!(ring.stats().search_evicted, 0);
 
-            sleep(2 * tick).await;
+            sleep(4 * vault_settings.tick + vault_settings.day_hold).await;
             assert_eq!(wall_day(), DAY + 2);
             assert_eq!(server.stats().forced, 1);
             let evicted = ring.sealing(4, 1).await.expect("cached sealing");
@@ -3002,6 +2991,7 @@ fn idle_cached_entry_drops_search_keys_of_shredded_days_on_sweep() {
                 Settings {
                     force_after,
                     tick: Duration::from_secs(10),
+                    day_hold: Duration::from_secs(22),
                     ..Settings::default()
                 },
             )
@@ -3023,7 +3013,7 @@ fn idle_cached_entry_drops_search_keys_of_shredded_days_on_sweep() {
             a.sweep();
             assert_eq!(a.stats().search_evicted, before.search_evicted);
 
-            rt::sleep_until(first_sweep + sweep / 2).await;
+            rt::sleep_until(first_sweep + sweep.saturating_sub(Duration::from_secs(5))).await;
             assert_eq!(server.stats().forced, 1);
             a.sweep();
             assert_eq!(a.stats().search_evicted, before.search_evicted);
