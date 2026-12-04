@@ -321,6 +321,7 @@ pub struct RingStats {
     pub held_tenants: usize,
     pub held_floors: usize,
     pub held_hooks: usize,
+    pub held_naming: bool,
     pub gone_hooks: usize,
 }
 
@@ -459,6 +460,7 @@ impl Ring {
         self.inner.tenants.borrow_mut().clear();
         self.inner.floors.borrow_mut().clear();
         self.inner.hooks.borrow_mut().clear();
+        self.inner.naming.borrow_mut().take();
         if let Link::Up(client) = self.inner.link.replace(Link::Down {
             retry_at: Instant::default(),
             pause: self.inner.settings.retry,
@@ -521,6 +523,7 @@ impl Ring {
             held_tenants: tenants.len(),
             held_floors: self.inner.floors.borrow().len(),
             held_hooks: hooks.len(),
+            held_naming: self.inner.naming.borrow().is_some(),
             gone_hooks: self.inner.hooks_gone.borrow().len(),
             ..self.inner.stats.get()
         }

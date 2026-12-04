@@ -396,6 +396,7 @@ impl Keys for Keyring {
     fn tick(&self) {
         self.high_ms();
         if self.ring.failed() {
+            self.ring.adopt();
             self.batches.borrow_mut().clear();
             return;
         }
