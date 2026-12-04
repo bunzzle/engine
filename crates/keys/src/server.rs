@@ -61,6 +61,7 @@ pub struct Settings {
     pub pace: Duration,
     pub force_after: Duration,
     pub tick: Duration,
+    pub day_hold: Duration,
     pub signers: usize,
 }
 
@@ -78,6 +79,7 @@ impl Default for Settings {
             pace: Duration::from_secs(1),
             force_after: FORCE_AFTER,
             tick: Duration::from_millis(100),
+            day_hold: Duration::from_secs(5),
             signers: 0,
         }
     }
@@ -137,7 +139,7 @@ impl Server {
             stats: Rc::clone(&stats),
             waiting: Vec::new(),
             last_write: None,
-            clock: Clock::default(),
+            clock: Clock::new(settings.day_hold),
             last_step: Step::Wait,
             settled: None,
             force_at: None,

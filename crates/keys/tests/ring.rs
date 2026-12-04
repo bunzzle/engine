@@ -3001,7 +3001,7 @@ fn idle_cached_entry_drops_search_keys_of_shredded_days_on_sweep() {
                 1,
                 Settings {
                     force_after,
-                    tick: Duration::from_mins(15),
+                    tick: Duration::from_secs(10),
                     ..Settings::default()
                 },
             )

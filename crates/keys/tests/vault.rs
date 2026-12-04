@@ -658,15 +658,28 @@ fn retention_pending_decrease_and_its_replacement_survive_restarts() {
 #[test]
 fn clock_moves_one_day_at_a_time() {
     let start = rt::Instant::default();
-    let mut clock = Clock::default();
+    let hold = Duration::from_secs(5);
+    let second = Duration::from_secs(1);
+    let mut clock = Clock::new(hold);
     assert_eq!(clock.step(100, 100, start), Step::Wait);
     assert_eq!(clock.step(100, 99, start), Step::Behind);
     assert_eq!(clock.step(100, 102, start), Step::Ahead);
-    assert_eq!(clock.step(100, 101, start), Step::Move);
-    clock.moved(start);
-    let soon = start + MIN_GAP.saturating_sub(Duration::from_secs(1));
-    assert_eq!(clock.step(101, 102, soon), Step::Wait);
-    assert_eq!(clock.step(101, 102, start + MIN_GAP), Step::Move);
+    assert_eq!(clock.step(100, 101, start), Step::Wait);
+    let before_hold = hold.saturating_sub(second);
+    assert_eq!(clock.step(100, 101, start + before_hold), Step::Wait);
+    assert_eq!(clock.step(100, 100, start + before_hold), Step::Wait);
+    let restarted = start + hold;
+    assert_eq!(clock.step(100, 101, restarted), Step::Wait);
+    assert_eq!(clock.step(100, 101, restarted + before_hold), Step::Wait);
+    let moved = restarted + hold;
+    assert_eq!(clock.step(100, 101, moved), Step::Move);
+    clock.moved(moved);
+
+    let first_seen = moved + MIN_GAP.saturating_sub(hold);
+    let before_gap = moved + MIN_GAP.saturating_sub(second);
+    assert_eq!(clock.step(101, 102, first_seen), Step::Wait);
+    assert_eq!(clock.step(101, 102, before_gap), Step::Wait);
+    assert_eq!(clock.step(101, 102, moved + MIN_GAP), Step::Move);
 }
 
 #[derive(Clone, Debug)]
