@@ -3359,6 +3359,56 @@ fn keyring_keeps_a_live_batch_key_after_a_tick_gap() {
 }
 
 #[test]
+fn keyring_keeps_sealing_when_the_vault_goes_down_after_a_tick_gap() {
+    let clock = tick_gap_clock();
+    let stream = Rc::default();
+    let disconnected = Rc::new(Cell::new(false));
+    let (cluster, keyring) = start_keyring_for_tick_gap(&clock, {
+        let stream = Rc::clone(&stream);
+        let disconnected = Rc::clone(&disconnected);
+        move || cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected))
+    });
+    let wrap = cluster.run({
+        let keyring = Rc::clone(&keyring);
+        async move {
+            timeout(Duration::from_secs(30), async {
+                keys_listening().await;
+                keyring.create(1, 1).await.expect("create tenant");
+                let batch = keyring.batch(1, 1, 0, 7).await.expect("seal first batch");
+                Wrap::decode(&batch.wrap).expect("decode wrap")
+            })
+            .await
+            .expect("batch setup timed out")
+        }
+    });
+
+    let node = cluster.nodes[0].clone();
+    cluster.machine.pause(1, Duration::from_secs(3));
+    cluster.run(async move {
+        timeout(Duration::from_secs(10), async {
+            while node.ticks_late() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            disconnect_vault(&stream, &disconnected).await;
+            assert_eq!(
+                keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                Some(Unsealable::Unavailable)
+            );
+            keyring
+                .batch(1, 1, 1, 9)
+                .await
+                .expect("seal another batch during the outage");
+            assert!(
+                keyring.get(1, 1).is_some(),
+                "gap refresh removed cached keys"
+            );
+        })
+        .await
+        .expect("sealing after the tick gap timed out");
+    });
+}
+
+#[test]
 fn keyring_stops_retrying_a_batch_key_after_two_gap_changes() {
     let (cluster, keyring, wrap) = keyring_tick_gap_setup();
     let opens = keyring.ring().stats().opens;
@@ -3735,7 +3785,7 @@ fn keyring_shares_a_tick_gap_refresh_between_concurrent_reads() {
             assert!(Rc::ptr_eq(&first, &second));
             assert_eq!(
                 keyring.ring().stats().opens - opens,
-                2,
+                1,
                 "vault opens for two concurrent reads"
             );
         })

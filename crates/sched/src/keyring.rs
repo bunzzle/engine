@@ -245,11 +245,11 @@ impl Keyring {
             let ring = self.ring.clone();
             let checks = Rc::clone(&self.gap_checks);
             rt::spawn(async move {
-                let mut result = ring.fresh(tenant, generation).await;
-                if result.is_ok() && checks.borrow().gap == Some(gap) {
-                    result = ring.fresh(tenant, generation).await;
-                }
-                let result = result.map(|_| ()).map_err(|_| Unsealable::Unavailable);
+                let result = ring
+                    .open_after_tick_gap(tenant, generation)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| Unsealable::Unavailable);
                 let mut checks = checks.borrow_mut();
                 if checks.gap != Some(gap) {
                     return;
