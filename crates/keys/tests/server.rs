@@ -298,17 +298,21 @@ fn a_vault_opened_late_catches_up_and_arms_the_forced_shred() {
             assert_eq!(day(&client).await, DAY);
             assert_eq!(server.stats().days, 0);
 
-            sleep(Duration::from_secs(125)).await;
+            let after_hold = Duration::from_secs(185);
+            sleep(after_hold).await;
             assert_eq!(rt::wall_ms() / 86_400_000, u64::from(DAY + 2));
             assert_eq!(day(&client).await, DAY);
-            sleep(settings.tick).await;
+            sleep(MIN_GAP.saturating_sub(after_hold) + Duration::from_secs(5)).await;
             assert_eq!(day(&client).await, DAY + 1);
             assert_eq!(server.stats().days, 1);
 
+            let elapsed_ms = i64::try_from(MIN_GAP.as_millis()).expect("gap fits in milliseconds");
+            driver.jump_wall_clock(-elapsed_ms);
             sleep(MIN_GAP.saturating_sub(settings.tick)).await;
             assert_eq!(day(&client).await, DAY + 1);
             sleep(settings.tick).await;
             assert_eq!(day(&client).await, DAY + 2);
+            assert_eq!(keys::wall_day(), DAY + 2);
             assert_eq!(server.stats().days, 2);
 
             sleep(settings.force_after.saturating_sub(settings.tick)).await;
@@ -326,6 +330,104 @@ fn a_vault_opened_late_catches_up_and_arms_the_forced_shred() {
                 refused(&client.call(&unwrap).await.expect("unwrap")),
                 Error::Gone
             );
+        }
+    });
+}
+
+#[test]
+fn a_clock_rollback_during_flush_prevents_a_day_move() {
+    let sync = Duration::from_secs(5);
+    let config = Config {
+        sync_latency: (sync, sync),
+        wall_start_ms: u64::from(DAY + 1) * 86_400_000,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::new(13, config));
+    run(&driver, {
+        let driver = Rc::clone(&driver);
+        async move {
+            let settings = Settings {
+                tick: Duration::from_secs(60),
+                day_hold: Duration::from_secs(120),
+                ..Settings::default()
+            };
+            let server = start(settings).await;
+            let client = client().await;
+            sleep(Duration::from_secs(175)).await;
+            assert_eq!(day(&client).await, DAY);
+            let before = driver.disk_ops();
+            let rollback = spawn(async move {
+                sleep(Duration::from_secs(7)).await;
+                assert!(driver.disk_ops() > before, "flush has started");
+                driver.jump_wall_clock(-86_400_000);
+            });
+            let create = Request::Create {
+                tenant: 1,
+                generation: 1,
+                retention: 1,
+            };
+            let answer = client
+                .call_within(&create, settings.tick)
+                .await
+                .expect("create");
+            rollback.await;
+            assert_eq!(keys(answer).0, DAY);
+            assert_eq!(server.stats().days, 0);
+        }
+    });
+}
+
+#[test]
+fn a_settled_day_ahead_of_the_vault_cannot_shred_live_keys_on_catch_up() {
+    let config = Config {
+        wall_start_ms: u64::from(DAY + 2) * 86_400_000,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::new(14, config));
+    run(&driver, {
+        let driver = Rc::clone(&driver);
+        async move {
+            let settings = Settings {
+                tick: Duration::from_secs(60),
+                day_hold: Duration::from_secs(122),
+                force_after: Duration::from_hours(24),
+                ..Settings::default()
+            };
+            let server = start(settings).await;
+            let client = client().await;
+            let settled = Request::Settled { day: DAY + 1 };
+            assert!(done(&client.call(&settled).await.expect("settled")));
+            let create = Request::Create {
+                tenant: 1,
+                generation: 1,
+                retention: 1,
+            };
+            let (sealed_day, _, today) = keys(client.call(&create).await.expect("create"));
+            assert_eq!(sealed_day, DAY);
+            let batch = Secret::new([9; 32]);
+            let wrap = seal_batch(&today, 1, 1, sealed_day, 0, 7, &batch).expect("wrap");
+            let unwrap = Request::Unwrap {
+                tenant: 1,
+                batch: 7,
+                wrap,
+            };
+
+            sleep(MIN_GAP + Duration::from_secs(5)).await;
+            assert_eq!(day(&client).await, DAY + 1);
+            assert_eq!(server.stats().days, 1);
+            let elapsed_ms = i64::try_from(MIN_GAP.as_millis()).expect("gap fits in milliseconds");
+            driver.jump_wall_clock(-elapsed_ms);
+            sleep(MIN_GAP).await;
+            assert_eq!(day(&client).await, DAY + 2);
+            assert_eq!(keys::wall_day(), DAY + 2);
+            assert_eq!(server.stats().days, 2);
+            assert_eq!(server.stats().forced, 0);
+
+            match client.call(&unwrap).await.expect("unwrap") {
+                Answer::Key(key) => assert!(key == batch),
+                Answer::Refused(error) => panic!("unwrap refused: {error:?}"),
+                _ => panic!("expected a key"),
+            }
         }
     });
 }
@@ -413,6 +515,37 @@ fn shreds_wait_for_settled_days_or_the_deadline() {
             refused(&client.call(&unwrap).await.expect("unwrap")),
             Error::Gone
         );
+        assert_eq!(server.stats().forced, 1);
+    });
+}
+
+#[test]
+fn a_restarted_vault_forces_overdue_shredding_at_the_deadline() {
+    let driver = Rc::new(SimDriver::new(15, quiet()));
+    run(&driver, async {
+        let mut vault = Vault::init(Path::new(DIR), DAY - 2).await.expect("init");
+        vault.create(1, 1, 1).expect("create");
+        vault.flush().await.expect("flush");
+        vault.new_day(None, false).await.expect("first day");
+        vault.new_day(None, false).await.expect("second day");
+    });
+
+    let driver = Rc::new(SimDriver::with_disk(16, quiet(), driver.crash()));
+    run(&driver, async {
+        let settings = Settings {
+            tick: Duration::from_secs(60),
+            force_after: Duration::from_mins(10),
+            ..Settings::default()
+        };
+        let vault = Vault::open(Path::new(DIR)).await.expect("open");
+        assert_eq!(vault.day(), DAY);
+        assert_eq!(vault.keys(1, 1).expect("keys").oldest, DAY - 2);
+        let audit = Audit::open(Path::new(DIR)).await.expect("audit");
+        let server = Server::start(vault, audit, settings);
+        sleep(Duration::from_mins(9) + Duration::from_secs(5)).await;
+        assert_eq!(server.stats().forced, 0);
+        sleep(settings.tick).await;
+        assert_eq!(server.stats().days, 0);
         assert_eq!(server.stats().forced, 1);
     });
 }

@@ -15,6 +15,7 @@ pub enum Step {
 pub struct Clock {
     hold: Duration,
     sighting: Option<Sighting>,
+    started: Option<Instant>,
     last_move: Option<Instant>,
 }
 
@@ -29,11 +30,13 @@ impl Clock {
         Self {
             hold,
             sighting: None,
+            started: None,
             last_move: None,
         }
     }
 
     pub fn step(&mut self, day: u32, wall_day: u32, now: Instant) -> Step {
+        let started = *self.started.get_or_insert(now);
         if wall_day <= day {
             self.sighting = None;
             return if wall_day < day {
@@ -61,16 +64,12 @@ impl Clock {
             first_seen,
             last_seen: now,
         });
+        let catching_up = wall_day > target;
+        let gap_start = self.last_move.max(catching_up.then_some(started));
         if now.saturating_duration_since(first_seen) < self.hold
-            || self
-                .last_move
-                .is_some_and(|last| now.saturating_duration_since(last) < MIN_GAP)
+            || gap_start.is_some_and(|since| now.saturating_duration_since(since) < MIN_GAP)
         {
-            if wall_day > target {
-                Step::Ahead
-            } else {
-                Step::Wait
-            }
+            if catching_up { Step::Ahead } else { Step::Wait }
         } else {
             Step::Move
         }

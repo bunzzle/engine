@@ -694,15 +694,36 @@ fn clock_moves_one_day_at_a_time() {
 }
 
 #[test]
+fn a_fresh_clock_waits_a_minimum_gap_before_catching_up() {
+    let start = rt::Instant::default() + MIN_GAP;
+    let hold = Duration::from_secs(5);
+    let second = Duration::from_secs(1);
+    let mut clock = Clock::new(hold);
+    for offset in [0, 2, 4, 5] {
+        assert_eq!(clock.step(100, 102, start + offset * second), Step::Ahead);
+    }
+    for offset in [7, 5, 3, 1] {
+        let sample = start + MIN_GAP.saturating_sub(offset * second);
+        assert_eq!(clock.step(100, 102, sample), Step::Ahead);
+    }
+    assert_eq!(clock.step(100, 102, start + MIN_GAP), Step::Move);
+}
+
+#[test]
 fn clock_catches_up_one_day_at_a_time() {
     let start = rt::Instant::default();
     let hold = Duration::from_secs(5);
     let second = Duration::from_secs(1);
     let mut clock = Clock::new(hold);
+    assert_eq!(clock.step(100, 100, start), Step::Wait);
+    let first_seen = start + MIN_GAP.saturating_sub(hold);
     for offset in [0, 2, 4] {
-        assert_eq!(clock.step(100, 102, start + offset * second), Step::Ahead);
+        assert_eq!(
+            clock.step(100, 102, first_seen + offset * second),
+            Step::Ahead
+        );
     }
-    let first_move = start + hold;
+    let first_move = first_seen + hold;
     assert_eq!(clock.step(100, 102, first_move), Step::Move);
     clock.moved(first_move);
 
@@ -722,14 +743,19 @@ fn clock_catches_up_without_restarting_the_hold_at_midnight() {
     let hold = Duration::from_secs(5);
     let second = Duration::from_secs(1);
     let mut clock = Clock::new(hold);
+    assert_eq!(clock.step(100, 100, start), Step::Wait);
+    let first_seen = start + MIN_GAP.saturating_sub(hold);
     for offset in [0, 2, 4] {
-        assert_eq!(clock.step(100, 101, start + offset * second), Step::Wait);
+        assert_eq!(
+            clock.step(100, 101, first_seen + offset * second),
+            Step::Wait
+        );
     }
     assert_eq!(
-        clock.step(100, 102, start + hold.saturating_sub(second / 2)),
+        clock.step(100, 102, first_seen + hold.saturating_sub(second / 2)),
         Step::Ahead
     );
-    assert_eq!(clock.step(100, 102, start + hold), Step::Move);
+    assert_eq!(clock.step(100, 102, first_seen + hold), Step::Move);
 }
 
 #[test]

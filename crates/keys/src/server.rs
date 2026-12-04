@@ -131,8 +131,9 @@ impl Server {
     pub fn start(vault: Vault, audit: Audit, settings: Settings) -> Self {
         let (commands, receiver) = rt::channel();
         let stats = Rc::new(RefCell::new(Stats::default()));
+        let now = rt::now();
         let core = Core {
-            limits: Limits::new(settings.tenant, settings.node, rt::now()),
+            limits: Limits::new(settings.tenant, settings.node, now),
             vault,
             audit,
             settings,
@@ -142,7 +143,7 @@ impl Server {
             clock: Clock::new(settings.day_hold),
             last_step: Step::Wait,
             settled: None,
-            force_at: None,
+            force_at: Some(now + settings.force_after),
             commands: commands.clone(),
             signers: Signers::new(settings.signers),
             dkim: Cache::new(DKIM_KEYS),
@@ -372,6 +373,7 @@ impl Core {
     }
 
     async fn settle(&mut self, day: u32) -> Answer {
+        let day = day.min(self.vault.day().saturating_sub(1));
         self.settled = Some(self.settled.map_or(day, |known| known.max(day)));
         if self.force_at.is_some() {
             match self.vault.shred(self.settled, false).await {
@@ -557,7 +559,6 @@ impl Core {
 
     async fn tick(&mut self) {
         let now = rt::now();
-        let wall_ms = rt::wall_ms();
         if self.vault.is_dirty()
             && self
                 .last_write
@@ -566,6 +567,7 @@ impl Core {
         {
             self.last_write = Some(now);
         }
+        let wall_ms = rt::wall_ms();
         let wall_day = u32::try_from(wall_ms / DAY_MS).unwrap_or(u32::MAX);
         let step = self.clock.step(self.vault.day(), wall_day, now);
         match step {
