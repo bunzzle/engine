@@ -1458,8 +1458,11 @@ impl Ring {
         self.inner.joining.borrow_mut().push(joined);
         let settings = self.inner.settings;
         let _ = rt::timeout(settings.deadline * 2 + settings.retry, connected.recv()).await;
+        if self.failed() {
+            return Err(Error::Failed);
+        }
         match &*self.inner.link.borrow() {
-            Link::Up(client) if !client.is_closed() && !self.failed() => Ok(Rc::clone(client)),
+            Link::Up(client) if !client.is_closed() => Ok(Rc::clone(client)),
             _ => Err(Error::Closed),
         }
     }
