@@ -4525,6 +4525,7 @@ fn keyring_tick_adopts_a_peer_ring_failure_on_an_idle_core() {
             b.create(1, 1).await.expect("create tenant");
             drop(b.batch(1, 1, 0, 7).await.expect("seal batch"));
             drop(b.hook_secret(1, 1, 1, 1).await.expect("load hook secret"));
+            assert!(b.ring().system().is_some());
 
             let stream = first.borrow().clone().expect("first connection");
             stream.shutdown().await.expect("cut the link");
@@ -4535,6 +4536,7 @@ fn keyring_tick_adopts_a_peer_ring_failure_on_an_idle_core() {
             assert!(before.held_tenants > 0);
             assert!(before.held_floors > 0);
             assert!(before.held_hooks > 0);
+            assert!(before.held_naming);
 
             b.tick();
 
@@ -4542,6 +4544,7 @@ fn keyring_tick_adopts_a_peer_ring_failure_on_an_idle_core() {
             assert_eq!(after.held_tenants, 0);
             assert_eq!(after.held_floors, 0);
             assert_eq!(after.held_hooks, 0);
+            assert!(!after.held_naming);
             assert_eq!(after.drops, before.drops + 1);
         })
         .await

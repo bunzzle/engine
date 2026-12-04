@@ -1978,6 +1978,56 @@ fn a_changed_naming_key_fails_other_rings_in_the_group() {
 }
 
 #[test]
+fn hello_finished_after_a_group_failure_keeps_no_naming_keys() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            fake(
+                1,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Closes,
+            )
+            .await;
+            fake(
+                3,
+                (Secret::new([3; 16]), Secret::new([2; 16])),
+                Fake::Silent,
+            )
+            .await;
+            let server = serve("/held", 4).await;
+            let (started, mut held) = rt::channel();
+            let (release, gate) = rt::channel();
+            hold_reply(server, 0x81, started, Rc::new(Cell::new(Some(gate)))).await;
+
+            let group = Group::default();
+            let a = Ring::grouped(hosts(&[1, 3]).0, settings(), group.clone());
+            let b = Ring::grouped(hosts(&[2]).0, settings(), group);
+            assert_eq!(a.hello().await, Ok(()));
+            a.open(4, 1).await.expect("open before link closes");
+            sleep(Duration::from_millis(200)).await;
+
+            let connecting = b.clone();
+            let hello = spawn(async move { connecting.hello().await });
+            held.recv().await.expect("hello reply held");
+            let connects = b.stats().connects;
+            assert!(!b.failed());
+            assert_eq!(a.hello().await, Err(Error::Changed));
+            assert!(b.failed());
+            b.adopt();
+            release.send(()).expect("release hello reply");
+
+            let result = hello.await;
+            let after = b.stats();
+            assert!(!after.held_naming);
+            assert_eq!(result, Err(Error::Failed));
+            assert_eq!(after.connects, connects);
+        })
+        .await
+        .expect("late hello test timed out");
+    });
+}
+
+#[test]
 fn a_changed_naming_key_leaves_other_groups_live() {
     let driver = Rc::new(SimDriver::new(4, quiet()));
     run(&driver, async {
