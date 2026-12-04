@@ -2861,6 +2861,8 @@ fn keyring_bounds_tenant_retentions() {
 
 #[test]
 fn keyring_tick_drops_shredded_search_keys_for_an_idle_tenant() {
+    use keys::proto::{Answer, Request};
+
     let config = Config {
         wall_start_ms: 20_000 * DAY,
         ..Config::default()
@@ -2868,15 +2870,13 @@ fn keyring_tick_drops_shredded_search_keys_for_an_idle_tenant() {
     let driver = Rc::new(SimDriver::new(50, config));
     let machine = Machine::new(driver, 1, Stalls::default());
     let force_after = Duration::from_hours(2);
-    keys_up(
-        &machine,
-        KeySettings {
-            force_after,
-            tick: Duration::from_mins(15),
-            day_hold: Duration::from_mins(31),
-            ..KeySettings::default()
-        },
-    );
+    let settings = KeySettings {
+        force_after,
+        tick: Duration::from_mins(15),
+        day_hold: Duration::from_mins(31),
+        ..KeySettings::default()
+    };
+    keys_up(&machine, settings);
     machine.block_on(0, async move {
         timeout(Duration::from_hours(52), async {
             keys_listening().await;
@@ -2892,7 +2892,23 @@ fn keyring_tick_drops_shredded_search_keys_for_an_idle_tenant() {
             let before = keyring.ring().stats();
             assert_eq!(before.held_tenants, 1);
 
-            sleep(Duration::from_hours(48) + force_after + Duration::from_secs(60)).await;
+            sleep(Duration::from_hours(48) + settings.day_hold + 2 * settings.tick + force_after)
+                .await;
+            let client = KeyClient::new(TcpStream::connect(KEYS_AT).await.expect("connect"));
+            let reply = client
+                .call(&Request::Open {
+                    tenant: 1,
+                    generation: 1,
+                })
+                .await;
+            assert!(matches!(
+                reply,
+                Ok(Answer::Keys {
+                    day: 20_002,
+                    oldest: 20_001,
+                    ..
+                })
+            ));
             keyring.tick();
             let after = keyring.ring().stats();
             assert_eq!(after.search_evicted, before.search_evicted + 1);

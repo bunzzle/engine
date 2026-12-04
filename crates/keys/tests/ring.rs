@@ -1200,18 +1200,18 @@ fn a_retention_raise_at_rollover_keeps_search_keys_until_force_time() {
     config.wall_start_ms = 100 * DAY_MS as u64;
     let driver = Rc::new(SimDriver::new(8, config));
     run(&driver, async {
-        rt::timeout(Duration::from_hours(99), async {
+        rt::timeout(Duration::from_hours(100), async {
             let force_after = Duration::from_hours(2);
-            serve_on_day(
-                "/a",
-                1,
-                Settings {
-                    force_after,
-                    ..slow_vault_settings()
-                },
-                100,
-            )
-            .await;
+            let vault_settings = Settings {
+                force_after,
+                ..slow_vault_settings()
+            };
+            let after_force = rt::now()
+                + Duration::from_hours(96)
+                + vault_settings.day_hold
+                + 2 * vault_settings.tick
+                + force_after;
+            serve_on_day("/a", 1, vault_settings, 100).await;
             let ring = Ring::new(
                 hosts(&[1]).0,
                 RingSettings {
@@ -1237,8 +1237,23 @@ fn a_retention_raise_at_rollover_keeps_search_keys_until_force_time() {
             assert_eq!(ring.floor(4, 1).expect("raised floor").projected, None);
             assert!(raised.search_key(100, 104).is_some(), "lost live day 100");
 
-            sleep(Duration::from_hours(1)).await;
+            rt::sleep_until(after_force).await;
             assert_eq!(wall_day(), 104);
+            let client = Client::new(TcpStream::connect(at(1)).await.expect("connect"));
+            let reply = client
+                .call(&Request::Open {
+                    tenant: 4,
+                    generation: 1,
+                })
+                .await;
+            assert!(matches!(
+                reply,
+                Ok(Answer::Keys {
+                    day: 104,
+                    oldest: 101,
+                    ..
+                })
+            ));
             let forced = ring.get(4, 1).expect("cached keys after force time");
             assert!(forced.search_key(100, 104).is_none());
             assert!(forced.search_key(101, 104).is_some());
