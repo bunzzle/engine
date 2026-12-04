@@ -2029,6 +2029,117 @@ fn hello_finished_after_a_group_failure_keeps_no_naming_keys() {
     });
 }
 
+async fn group_failure_peer(group: Group) -> Ring {
+    fake(
+        1,
+        (Secret::new([1; 16]), Secret::new([2; 16])),
+        Fake::Closes,
+    )
+    .await;
+    fake(
+        3,
+        (Secret::new([3; 16]), Secret::new([2; 16])),
+        Fake::Silent,
+    )
+    .await;
+    let ring = Ring::grouped(hosts(&[1, 3]).0, settings(), group);
+    ring.open(4, 1).await.expect("open before link closes");
+    sleep(Duration::from_millis(200)).await;
+    ring
+}
+
+#[test]
+fn hello_joined_before_a_group_failure_returns_failed() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let group = Group::default();
+            let a = group_failure_peer(group.clone()).await;
+            let server = serve("/held", 4).await;
+            let (started, mut held) = rt::channel();
+            let (release, gate) = rt::channel();
+            hold_reply(server, 0x81, started, Rc::new(Cell::new(Some(gate)))).await;
+            let (connect, tries) = hosts(&[2]);
+            let b = Ring::grouped(connect, settings(), group);
+
+            let connecting = b.clone();
+            let hello = spawn(async move { connecting.hello().await });
+            held.recv().await.expect("hello reply held");
+            let mut joined = pin!(b.hello());
+            poll_fn(|cx| {
+                assert!(joined.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let connects = b.stats().connects;
+            assert!(!b.failed());
+            assert_eq!(a.hello().await, Err(Error::Changed));
+            assert!(b.failed());
+            b.adopt();
+            release.send(()).expect("release hello reply");
+
+            let result = hello.await;
+            let joined_result = joined.await;
+            let after = b.stats();
+            assert_eq!(
+                after.connects, connects,
+                "connecting hello: {result:?}, joined hello: {joined_result:?}"
+            );
+            assert!(!after.held_naming);
+            assert_eq!(b.hello().await, Err(Error::Failed));
+            assert_eq!(tries.get(), 1);
+            assert_eq!(b.stats().connects, connects);
+            assert_eq!(result, Err(Error::Failed), "connecting hello");
+            assert_eq!(joined_result, Err(Error::Failed), "joined hello");
+        })
+        .await
+        .expect("joined hello test timed out");
+    });
+}
+
+#[test]
+fn hello_finished_after_a_group_failure_keeps_no_hook_or_tenant_keys() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            let group = Group::default();
+            let a = group_failure_peer(group.clone()).await;
+            let server = serve("/held", 4).await;
+            fake(5, hello(4).await, Fake::Closes).await;
+            let (started, mut held) = rt::channel();
+            let (release, gate) = rt::channel();
+            hold_reply(server, 0x81, started, Rc::new(Cell::new(Some(gate)))).await;
+            let b = Ring::grouped(hosts(&[5, 5, 2]).0, settings(), group);
+            b.open(4, 1).await.expect("cache tenant");
+            sleep(Duration::from_millis(200)).await;
+            b.hook_secret(4, 1, 1, 1).await.expect("cache hook secret");
+            sleep(Duration::from_millis(200)).await;
+
+            let connecting = b.clone();
+            let hello = spawn(async move { connecting.hello().await });
+            held.recv().await.expect("hello reply held");
+            let before = b.stats();
+            assert_eq!(before.held_hooks, 1);
+            assert_eq!(before.held_tenants, 1);
+            assert!(!b.failed());
+            assert_eq!(a.hello().await, Err(Error::Changed));
+            assert!(b.failed());
+            b.adopt();
+            release.send(()).expect("release hello reply");
+
+            let result = hello.await;
+            let after = b.stats();
+            assert_eq!(after.held_hooks, 0);
+            assert_eq!(after.held_tenants, 0);
+            assert_eq!(result, Err(Error::Failed), "connecting hello");
+            assert_eq!(after.connects, before.connects);
+            assert!(!after.held_naming);
+        })
+        .await
+        .expect("late hello cache test timed out");
+    });
+}
+
 #[test]
 fn a_changed_naming_key_leaves_other_groups_live() {
     let driver = Rc::new(SimDriver::new(4, quiet()));
@@ -2528,7 +2639,7 @@ fn a_changed_naming_key_fails_the_ring_for_good() {
         assert_eq!(ring.open(4, 1).await.err(), Some(Fault::Failed));
         assert_eq!(ring.hello().await.err(), Some(Error::Failed));
         assert!(ring.stats().refused >= 3);
-        assert_eq!(ring.stats().failed, 1);
+        assert_eq!(ring.stats().failed, 2);
     });
 }
 
