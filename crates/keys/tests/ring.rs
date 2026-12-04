@@ -48,6 +48,14 @@ fn slow_vault_settings() -> Settings {
     }
 }
 
+fn fast_vault_settings() -> Settings {
+    Settings {
+        tick: Duration::from_secs(10),
+        day_hold: Duration::from_secs(22),
+        ..Settings::default()
+    }
+}
+
 async fn serve_with_settings(dir: &str, host: u8, settings: Settings) -> Rc<Server> {
     serve_on_day(dir, host, settings, DAY).await
 }
@@ -1204,7 +1212,7 @@ fn a_retention_raise_at_rollover_keeps_search_keys_until_force_time() {
             let force_after = Duration::from_hours(2);
             let vault_settings = Settings {
                 force_after,
-                ..slow_vault_settings()
+                ..fast_vault_settings()
             };
             let after_force = rt::now()
                 + Duration::from_hours(96)
@@ -1482,23 +1490,19 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
     run(&driver, async move {
         rt::timeout(Duration::from_hours(130), async {
             let force_after = Duration::from_hours(2);
-            let _server = serve_with_settings(
-                "/a",
-                1,
-                Settings {
-                    force_after,
-                    ..slow_vault_settings()
-                },
-            )
-            .await;
-            let ring = Ring::new(
-                hosts(&[1]).0,
-                RingSettings {
-                    force_after,
-                    slow: Duration::from_mins(20),
-                    ..settings()
-                },
-            );
+            let vault_settings = Settings {
+                force_after,
+                ..fast_vault_settings()
+            };
+            let rollover_wait = (vault_settings.day_hold + 2 * vault_settings.tick).as_secs();
+            let _server = serve_with_settings("/a", 1, vault_settings).await;
+            let ring_settings = RingSettings {
+                force_after,
+                slow: Duration::from_mins(20),
+                ..settings()
+            };
+            let ring = Ring::new(hosts(&[1]).0, ring_settings);
+            let rollover = Ring::new(hosts(&[1]).0, ring_settings);
             ring.create(4, 1, 3).await.expect("create tenant");
             let first = ring.get(4, 1).expect("initial keys");
             let key = Secret::new([3; 32]);
@@ -1506,6 +1510,7 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
 
             sleep(Duration::from_hours(51)).await;
             let decrease_day = DAY + 2;
+            let effective_day = decrease_day + 2;
             assert_eq!(wall_day(), decrease_day);
             assert!(matches!(
                 ring.call(&Request::Retention {
@@ -1527,9 +1532,9 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
             for (wait, jump, after_refetch, day, oldest, retention) in [
                 (0, 0, 0, decrease_day, DAY, 3),
                 (24, 0, 0, decrease_day + 1, DAY, 3),
-                (16, 5, 1, decrease_day + 2, DAY, 1),
-                (3, 0, 0, decrease_day + 2, DAY + 3, 1),
-                (24, 0, 0, decrease_day + 3, DAY + 4, 1),
+                (17, 4, rollover_wait, effective_day, DAY, 1),
+                (2, 0, 0, effective_day, DAY + 3, 1),
+                (24, 0, 0, effective_day + 1, DAY + 4, 1),
             ] {
                 let wait = Duration::from_hours(wait);
                 sleep(wait).await;
@@ -1538,12 +1543,13 @@ fn cached_working_filters_keys_at_the_pending_retention_floor() {
                     assert!(ring.get(4, 1).is_none());
                     ring.open(4, 1).await.expect("refetch expired keys");
                 }
-                sleep(Duration::from_hours(after_refetch)).await;
+                sleep(Duration::from_secs(after_refetch)).await;
                 assert_eq!(wall_day(), day);
                 assert!(matches!(
                     ring.call(&Request::Open { tenant: 4, generation: 1 }).await,
                     Ok(Answer::Keys { oldest: vault_oldest, .. }) if vault_oldest == oldest
                 ));
+                check_retention_search_eviction(&rollover, day, oldest, effective_day).await;
                 let floor = oldest.max(day - u32::from(retention));
                 let working = ring.get(4, 1).expect("still cached");
                 assert_eq!(working.retention, retention);
@@ -1586,15 +1592,12 @@ fn a_retention_lowered_on_another_ring_trims_search_keys_on_every_ring() {
     run(&driver, async move {
         rt::timeout(Duration::from_hours(130), async {
             let force_after = Duration::from_hours(2);
-            let _server = serve_with_settings(
-                "/a",
-                1,
-                Settings {
-                    force_after,
-                    ..slow_vault_settings()
-                },
-            )
-            .await;
+            let vault_settings = Settings {
+                force_after,
+                ..fast_vault_settings()
+            };
+            let rollover_wait = (vault_settings.day_hold + 2 * vault_settings.tick).as_secs();
+            let _server = serve_with_settings("/a", 1, vault_settings).await;
             let ring_settings = || RingSettings {
                 force_after,
                 slow: Duration::from_mins(20),
@@ -1629,8 +1632,8 @@ fn a_retention_lowered_on_another_ring_trims_search_keys_on_every_ring() {
             for (wait, jump, after_refetch, day, oldest, retention) in [
                 (0, 0, 0, decrease_day, DAY, 3),
                 (24, 0, 0, effective_day - 1, DAY, 3),
-                (16, 5, 1, effective_day, DAY, 1),
-                (3, 0, 0, effective_day, effective_day - 1, 1),
+                (17, 4, rollover_wait, effective_day, DAY, 1),
+                (2, 0, 0, effective_day, effective_day - 1, 1),
                 (24, 0, 0, effective_day + 1, effective_day, 1),
             ] {
                 let wait = Duration::from_hours(wait);
@@ -1640,7 +1643,7 @@ fn a_retention_lowered_on_another_ring_trims_search_keys_on_every_ring() {
                     assert!(a.get(4, 1).is_none(), "cache expired on wall day {day}");
                     a.open(4, 1).await.expect("refetch expired keys on a");
                 }
-                sleep(Duration::from_hours(after_refetch)).await;
+                sleep(Duration::from_secs(after_refetch)).await;
                 assert_eq!(wall_day(), day);
 
                 let vault = b.call(&Request::Open { tenant: 4, generation: 1 }).await;
@@ -1648,6 +1651,7 @@ fn a_retention_lowered_on_another_ring_trims_search_keys_on_every_ring() {
                     matches!(vault, Ok(Answer::Keys { oldest: vault_oldest, .. }) if vault_oldest == oldest),
                     "vault floor on wall day {day} should be {oldest}"
                 );
+                check_retention_search_eviction(&b, day, oldest, effective_day).await;
                 let floor = oldest.max(day - u32::from(retention));
                 let cached = a.get(4, 1).expect("cached keys on a");
                 assert_eq!(cached.retention, retention, "retention on wall day {day}");
@@ -1673,6 +1677,28 @@ fn a_retention_lowered_on_another_ring_trims_search_keys_on_every_ring() {
         .await
         .expect("two-ring retention test timed out");
     });
+}
+
+async fn check_retention_search_eviction(ring: &Ring, day: u32, oldest: u32, effective_day: u32) {
+    if day != effective_day {
+        return;
+    }
+    let expires = effective_day - 2;
+    let live = expires >= oldest;
+    let working = if live {
+        ring.fresh(4, 1).await.expect("cache confirmed retention")
+    } else {
+        ring.get(4, 1).expect("cached keys after force time")
+    };
+    assert_eq!(
+        (working.day, working.pending_retention()),
+        (effective_day, None)
+    );
+    assert_eq!(
+        working.search.days().contains(&expires),
+        live,
+        "cached search key for day {expires} at vault floor {oldest}"
+    );
 }
 
 async fn check_retention_batch(
@@ -2934,7 +2960,7 @@ fn cached_search_keys_are_kept_until_force_time_then_evicted() {
             let force_after = Duration::from_hours(2);
             let vault_settings = Settings {
                 force_after,
-                ..slow_vault_settings()
+                ..fast_vault_settings()
             };
             let server = serve_with_settings("/a", 1, vault_settings).await;
             let client = Client::new(TcpStream::connect(at(1)).await.expect("connect"));

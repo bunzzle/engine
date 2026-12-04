@@ -2872,8 +2872,8 @@ fn keyring_tick_drops_shredded_search_keys_for_an_idle_tenant() {
     let force_after = Duration::from_hours(2);
     let settings = KeySettings {
         force_after,
-        tick: Duration::from_mins(15),
-        day_hold: Duration::from_mins(31),
+        tick: Duration::from_secs(10),
+        day_hold: Duration::from_secs(22),
         ..KeySettings::default()
     };
     keys_up(&machine, settings);
