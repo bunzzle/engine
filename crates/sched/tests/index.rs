@@ -3359,6 +3359,16 @@ fn keyring_keeps_a_live_batch_key_after_a_tick_gap() {
 }
 
 #[test]
+fn keyring_drops_a_shredded_search_key_after_a_tick_gap() {
+    search_key_after_tick_gap(true);
+}
+
+#[test]
+fn keyring_keeps_a_live_search_key_after_a_tick_gap() {
+    search_key_after_tick_gap(false);
+}
+
+#[test]
 fn keyring_keeps_sealing_when_the_vault_goes_down_after_a_tick_gap() {
     let clock = tick_gap_clock();
     let stream = Rc::default();
@@ -3443,6 +3453,46 @@ fn keyring_stops_retrying_a_batch_key_after_two_gap_changes() {
             result.err(),
             Some(Unsealable::Unavailable),
             "batch key read continued after two gap changes"
+        );
+        assert_eq!(keyring.ring().stats().opens, opens + 2);
+    });
+}
+
+#[test]
+fn keyring_stops_retrying_a_search_key_after_two_gap_changes() {
+    let (cluster, keyring, _) = keyring_tick_gap_setup();
+    let opens = keyring.ring().stats().opens;
+    let pause = Duration::from_secs(3);
+    cluster.machine.pause(1, pause);
+    let read = cluster.machine.spawn_on(1, {
+        let keyring = Rc::clone(&keyring);
+        async move { keyring.search(1, 1).await }
+    });
+
+    for attempt in 1..=2 {
+        cluster.run({
+            let keyring = Rc::clone(&keyring);
+            async move {
+                for _ in 0..64 {
+                    if keyring.ring().stats().opens == opens + attempt {
+                        return;
+                    }
+                    rt::yield_now().await;
+                }
+                panic!("vault refresh {attempt} did not start");
+            }
+        });
+        cluster.machine.pause(1, pause);
+    }
+
+    cluster.run(async move {
+        let result = timeout(Duration::from_secs(10), read)
+            .await
+            .expect("search key read did not end after two gap changes");
+        assert_eq!(
+            result.err(),
+            Some(KeyError::Unavailable),
+            "search key read continued after two gap changes"
         );
         assert_eq!(keyring.ring().stats().opens, opens + 2);
     });
@@ -3889,6 +3939,122 @@ fn batch_key_after_tick_gap(shred: bool) {
         })
         .await
         .expect("keyring check timed out after stall");
+    });
+}
+
+#[test]
+fn keyring_reports_a_failed_vault_for_a_search_key_after_a_tick_gap() {
+    use keys::proto::{Answer, Request};
+
+    let (cluster, keyring, wrap) = keyring_tick_gap_setup();
+    let node = cluster.nodes[0].clone();
+    cluster.machine.pause(1, Duration::from_secs(3));
+    cluster.run(async move {
+        timeout(Duration::from_secs(10), async {
+            while node.ticks_late() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            let dir = Path::new(KEYS_DIR);
+            for slot in ["keys.0", "keys.1"] {
+                rt::rename(dir.join(slot), dir.join(format!("{slot}.moved")))
+                    .await
+                    .expect("move simulated vault slot");
+            }
+            let ring = keyring.ring();
+            assert!(matches!(
+                ring.call(&Request::Retention {
+                    tenant: 1,
+                    generation: 1,
+                    days: 3,
+                })
+                .await,
+                Ok(Answer::Refused(keys::Error::Failed))
+            ));
+
+            let failed = ring.stats().failed;
+            let result = keyring.search(1, 1).await;
+            assert_eq!(ring.stats().failed, failed + 1, "vault refused the refresh");
+            assert!(!ring.failed(), "the ring itself must stay live");
+            assert_eq!(result.err(), Some(KeyError::Failed));
+
+            let result = keyring.batch_key(1, 1, 0, 7, wrap).await;
+            assert_eq!(ring.stats().failed, failed + 2, "vault refused the retry");
+            assert_eq!(result.err(), Some(Unsealable::Failed));
+        })
+        .await
+        .expect("failed vault check timed out");
+    });
+}
+
+fn search_key_after_tick_gap(shred: bool) {
+    let clock = tick_gap_clock();
+    let stream = Rc::default();
+    let disconnected = Rc::new(Cell::new(false));
+    let (cluster, keyring) = start_keyring_for_tick_gap(&clock, {
+        let stream = Rc::clone(&stream);
+        let disconnected = Rc::clone(&disconnected);
+        move || cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected))
+    });
+    let settings = fast_vault_settings();
+    let hold = settings.day_hold + 2 * settings.tick;
+    let (wrap, _) = cluster.run({
+        let clock = Rc::clone(&clock);
+        let keyring = Rc::clone(&keyring);
+        async move {
+            let retention = if shred { 1 } else { 2 };
+            timeout(
+                Duration::from_hours(21),
+                cache_batch_before_tick_gap(&keyring, &clock, retention, hold),
+            )
+            .await
+            .expect("keyring setup timed out")
+        }
+    });
+
+    advance_vault_during_tick_gap(&cluster, clock, wrap.clone(), hold, shred);
+
+    let node = cluster.nodes[0].clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(10), async {
+            while node.ticks_late() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            let ring = keyring.ring();
+            assert_eq!(ring.day(), wrap.day + 1);
+            if shred {
+                let days = keyring.search(1, 1).await.expect("search after the stall");
+                assert!(
+                    days.get(wrap.day).is_none(),
+                    "shredded day search key served from cache after the stall"
+                );
+            } else {
+                disconnect_vault(&stream, &disconnected).await;
+                assert_eq!(
+                    keyring.search(1, 1).await.err(),
+                    Some(KeyError::Unavailable),
+                    "cached search key served before the vault answered"
+                );
+                disconnected.set(false);
+                sleep(RingSettings::new(1).retry).await;
+
+                let opens = ring.stats().opens;
+                let mut first = keyring.search(1, 1);
+                let mut second = keyring.search(1, 1);
+                poll_fn(|cx| {
+                    assert!(first.as_mut().poll(cx).is_pending());
+                    assert!(second.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                for search in [first, second] {
+                    let days = search.await.expect("search after reconnect");
+                    assert!(days.get(wrap.day).is_some(), "live search key missing");
+                }
+                assert_eq!(ring.stats().opens, opens + 1, "searches share the refresh");
+            }
+        })
+        .await
+        .expect("search check timed out after stall");
     });
 }
 
