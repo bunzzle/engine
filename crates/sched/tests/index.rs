@@ -4718,17 +4718,28 @@ fn a_vault_restart_requires_revalidating_the_batch_policy_on_the_new_day() {
     drop(machine);
     clock.jump_wall_clock(DAY_MS);
     let machine = Machine::new(clock, 1, Stalls::default());
-    keys_up(&machine, settings);
+    let restart_timeout = keys::MAX_CACHE_AGE + Duration::from_secs(60);
+    keys_up(
+        &machine,
+        KeySettings {
+            force_after: restart_timeout,
+            ..settings
+        },
+    );
     machine.block_on(0, async move {
-        timeout(Duration::from_secs(60), async {
+        timeout(restart_timeout, async {
             keys_listening().await;
-            sleep(settings.day_hold + 2 * settings.tick).await;
+            sleep(keys::MAX_CACHE_AGE).await;
+            assert_eq!(keys::wall_day(), wrap.day + 2);
             let client = KeyClient::new(TcpStream::connect(KEYS_AT).await.expect("connect after restart"));
+            let reply = client.call(&Request::Open { tenant: 1, generation: 1 }).await;
+            assert!(matches!(reply, Ok(Answer::Keys { day, oldest, retention: 1, .. }) if (day, oldest) == (wrap.day + 2, wrap.day)));
             assert!(matches!(client.call(&Request::Settled { day: wrap.day }).await, Ok(Answer::Done)));
             let reply = client.call(&Request::Open { tenant: 1, generation: 1 }).await;
             assert!(matches!(reply, Ok(Answer::Keys { day, oldest, retention: 1, .. }) if (day, oldest) == (wrap.day + 2, wrap.day + 1)));
             let ring = reader.ring();
             ring.hello().await.expect("reconnect reader");
+            assert_eq!(reader.batch_counts().2, 1);
             let opens = ring.stats().opens;
             let held_search_refused = held.search_key(wrap.day, keys::wall_day()).is_none();
             let batch_fault = reader.batch_key(1, 1, 0, 7, wrap).await.err();
