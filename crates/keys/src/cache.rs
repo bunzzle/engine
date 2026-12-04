@@ -99,6 +99,16 @@ impl<K: Copy + Eq + Hash, V: Clone> Cache<K, V> {
         Some(slot.value)
     }
 
+    pub fn trim(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) -> usize {
+        let mut trimmed = 0;
+        for slot in self.slots.iter_mut().flatten() {
+            if f(&slot.key, &mut slot.value) {
+                trimmed += 1;
+            }
+        }
+        trimmed
+    }
+
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
         for at in 0..self.slots.len() {
             let drop = self.slots[at]
@@ -163,5 +173,31 @@ mod tests {
         assert_eq!(cache.len(), 2);
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn trims_values_in_place_without_changing_eviction_order_or_stats() {
+        let mut cache = Cache::new(4);
+        for key in 0..4 {
+            cache.put(key, key * 10);
+        }
+        assert_eq!(cache.get(&0), Some(0));
+        assert_eq!(cache.remove(&3), Some(30));
+        let stats = cache.stats();
+
+        let trimmed = cache.trim(|&key, value| {
+            *value += 1;
+            key != 1
+        });
+
+        assert_eq!(trimmed, 2);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.peek(&0), Some(&1));
+        assert_eq!(cache.peek(&1), Some(&11));
+        assert_eq!(cache.peek(&2), Some(&21));
+        assert_eq!(cache.stats(), stats);
+
+        cache.put(4, 40);
+        assert_eq!(cache.put_with_eviction(5, 50), Some((1, 11)));
     }
 }

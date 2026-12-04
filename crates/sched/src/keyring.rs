@@ -399,6 +399,7 @@ impl Keys for Keyring {
             self.batches.borrow_mut().clear();
             return;
         }
+        self.ring.sweep();
         self.batches.borrow_mut().sweep(rt::now());
     }
 
