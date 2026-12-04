@@ -11,6 +11,7 @@ use crate::sealing::{
     Unwrapped,
 };
 use crate::search::DayKeys;
+use crate::start::KeyTick;
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -21,12 +22,14 @@ pub struct Keyring {
     pending_refreshes: RefCell<HashMap<(u32, u32), u32>>,
     batches: RefCell<Batches>,
     mark: Cell<Option<(u64, rt::Instant)>>,
+    tick: Cell<Option<KeyTick>>,
 }
 
 #[derive(Clone, Copy)]
 struct CachedRetention {
     days: u16,
     filled: rt::Instant,
+    checked_gap: Option<rt::Instant>,
 }
 
 struct BatchFloor {
@@ -76,6 +79,7 @@ impl Keyring {
             pending_refreshes: RefCell::new(HashMap::new()),
             batches: RefCell::new(Batches::new(batches)),
             mark: Cell::new(None),
+            tick: Cell::new(None),
         }
     }
 
@@ -172,16 +176,68 @@ impl Keyring {
         }
     }
 
-    fn remember_retention(&self, tenant: u32, generation: u32, days: u16) {
+    fn remember_retention(
+        &self,
+        tenant: u32,
+        generation: u32,
+        days: u16,
+        checked_gap: Option<rt::Instant>,
+    ) {
         if let Some(cache) = &self.retentions {
-            cache.borrow_mut().put(
-                (tenant, generation),
+            let mut cache = cache.borrow_mut();
+            let owner = (tenant, generation);
+            let checked_gap = checked_gap.or_else(|| cache.peek(&owner)?.checked_gap);
+            cache.put(
+                owner,
                 CachedRetention {
                     days,
                     filled: rt::now(),
+                    checked_gap,
                 },
             );
         }
+    }
+
+    fn batch_tick_gap(&self) -> Result<Option<rt::Instant>, Unsealable> {
+        match self.tick.get() {
+            Some(tick) if tick.overdue(rt::now()) => Err(Unsealable::Unavailable),
+            tick => Ok(tick.and_then(|tick| tick.gap)),
+        }
+    }
+
+    fn check_batch_tick_gap(&self, gap: Option<rt::Instant>) -> Result<(), Unsealable> {
+        if self.batch_tick_gap()? != gap {
+            return Err(Unsealable::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn needs_gap_refresh(&self, tenant: u32, generation: u32, gap: rt::Instant) -> bool {
+        self.retentions.as_ref().is_some_and(|cache| {
+            cache
+                .borrow()
+                .peek(&(tenant, generation))
+                .is_none_or(|entry| entry.checked_gap != Some(gap))
+        })
+    }
+
+    async fn refresh_after_tick_gap(
+        &self,
+        tenant: u32,
+        generation: u32,
+        gap: rt::Instant,
+    ) -> Result<Working, Unsealable> {
+        let mut result = self.ring.fresh(tenant, generation).await;
+        self.check_batch_tick_gap(Some(gap))?;
+        if result.is_ok() {
+            result = self.ring.fresh(tenant, generation).await;
+            self.check_batch_tick_gap(Some(gap))?;
+        }
+        if self.ring.forgotten(tenant, generation) {
+            return Err(Unsealable::Gone);
+        }
+        self.refuse_failed()?;
+        result.map_err(|_| Unsealable::Unavailable)
     }
 
     fn cached_batch(
@@ -210,7 +266,7 @@ impl Keyring {
         let pending = floor.and_then(|floor| floor.projected);
         let floor = floor.map(WorkingDays::from);
         let known_retention = if let Some(working) = working {
-            self.remember_retention(tenant, generation, working.retention);
+            self.remember_retention(tenant, generation, working.retention, None);
             Some(working.retention)
         } else {
             self.retentions
@@ -285,6 +341,40 @@ impl Keyring {
             return Err(Unsealable::Unavailable);
         }
         Ok(floor.is_some_and(|floor| floor.cacheable))
+    }
+
+    async fn refetch_after_step_back(
+        &self,
+        tenant: u32,
+        generation: u32,
+        day: u32,
+        mark: (u64, rt::Instant),
+        gap: Option<rt::Instant>,
+    ) -> Result<(bool, Option<Fault>), Unsealable> {
+        self.check_pending_floor(tenant, generation, day, Some(mark.0))?;
+        let fresh = if self.ring.fresh_policy(tenant, generation) {
+            self.ring.fresh(tenant, generation).await
+        } else {
+            self.ring.open(tenant, generation).await
+        };
+        self.check_batch_tick_gap(gap)?;
+        if fresh.is_ok() {
+            self.mark.set(Some((rt::wall_ms(), rt::now())));
+        }
+        if self.ring.forgotten(tenant, generation) {
+            return Err(Unsealable::Gone);
+        }
+        self.refuse_failed()?;
+        let cacheable = match fresh {
+            Ok(_) => self
+                .advance(tenant, generation)?
+                .is_some_and(|floor| floor.cacheable),
+            Err(Fault::Unavailable | Fault::Busy) => {
+                self.advance_after_step_back(tenant, generation, mark, day)?
+            }
+            Err(_) => false,
+        };
+        Ok((cacheable, fresh.err()))
     }
 }
 
@@ -394,6 +484,9 @@ impl Keys for Keyring {
     }
 
     fn tick(&self) {
+        if let Some(tick) = KeyTick::current() {
+            self.tick.set(Some(tick));
+        }
         self.high_ms();
         if self.ring.failed() {
             self.ring.adopt();
@@ -529,7 +622,7 @@ impl Keys for Keyring {
                 }
                 batches.advance(tenant, generation, projected);
             }
-            self.remember_retention(tenant, generation, working.retention);
+            self.remember_retention(tenant, generation, working.retention, None);
             batches
                 .seal(&working, shard, first, rt::now())
                 .map_err(|_| KeyError::Unavailable)
@@ -549,31 +642,19 @@ impl Keys for Keyring {
                 return Err(Unsealable::Gone);
             }
             self.refuse_failed()?;
-            let mut refetch_fault = None;
-            let mut cacheable = if let Some(mark) = self.stepped_back() {
-                self.check_pending_floor(tenant, generation, wrap.day, Some(mark.0))?;
-                let fresh = if self.ring.fresh_policy(tenant, generation) {
-                    self.ring.fresh(tenant, generation).await
-                } else {
-                    self.ring.open(tenant, generation).await
-                };
-                refetch_fault = fresh.as_ref().err().copied();
-                if refetch_fault.is_none() {
+            let gap = self.batch_tick_gap()?;
+            let mut mark = self.stepped_back();
+            if let Some(gap) = gap.filter(|&gap| self.needs_gap_refresh(tenant, generation, gap)) {
+                self.check_pending_floor(tenant, generation, wrap.day, mark.map(|mark| mark.0))?;
+                let working = self.refresh_after_tick_gap(tenant, generation, gap).await?;
+                self.remember_retention(tenant, generation, working.retention, Some(gap));
+                if mark.take().is_some() {
                     self.mark.set(Some((rt::wall_ms(), rt::now())));
                 }
-                if self.ring.forgotten(tenant, generation) {
-                    return Err(Unsealable::Gone);
-                }
-                self.refuse_failed()?;
-                match fresh {
-                    Ok(_) => self
-                        .advance(tenant, generation)?
-                        .is_some_and(|floor| floor.cacheable),
-                    Err(Fault::Unavailable | Fault::Busy) => {
-                        self.advance_after_step_back(tenant, generation, mark, wrap.day)?
-                    }
-                    Err(_) => false,
-                }
+            }
+            let (mut cacheable, refetch_fault) = if let Some(mark) = mark {
+                self.refetch_after_step_back(tenant, generation, wrap.day, mark, gap)
+                    .await?
             } else {
                 let floor = self.advance(tenant, generation)?;
                 if floor
@@ -582,7 +663,7 @@ impl Keys for Keyring {
                 {
                     return Err(Unsealable::Gone);
                 }
-                floor.is_some_and(|floor| floor.cacheable)
+                (floor.is_some_and(|floor| floor.cacheable), None)
             };
             self.check_pending_floor(tenant, generation, wrap.day, None)?;
             if let Some(key) = self.cached_batch(tenant, generation, shard, id) {
@@ -602,6 +683,7 @@ impl Keys for Keyring {
                     .open(tenant, generation)
                     .await
                     .map_err(unsealable)?;
+                self.check_batch_tick_gap(gap)?;
                 self.refuse_failed()?;
                 cacheable = self
                     .advance(tenant, generation)?
@@ -618,6 +700,7 @@ impl Keys for Keyring {
                 .unwrap(tenant, generation, shard, id, &wrap)
                 .await
                 .map_err(unsealable)?;
+            self.check_batch_tick_gap(gap)?;
             if self.ring.forgotten(tenant, generation) {
                 return Err(Unsealable::Gone);
             }

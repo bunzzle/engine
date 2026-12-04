@@ -3349,6 +3349,175 @@ fn keyring_drops_a_shredded_batch_key_after_a_glitch_seen_by_tick() {
 }
 
 #[test]
+fn keyring_drops_a_shredded_batch_key_after_a_tick_gap() {
+    batch_key_after_tick_gap(true);
+}
+
+#[test]
+fn keyring_keeps_a_live_batch_key_after_a_tick_gap() {
+    batch_key_after_tick_gap(false);
+}
+
+fn batch_key_after_tick_gap(shred: bool) {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY + 3_600_000,
+        ..Config::default()
+    };
+    let seed = 50;
+    let clock = Rc::new(SimDriver::with_disk(seed, config, created(seed)));
+    let node_keys = Rc::new(RefCell::new(None));
+    let stream = Rc::default();
+    let disconnected = Rc::new(Cell::new(false));
+    let cluster = try_started_with(&clock, 1, 0, None, false, &settings_named(NAMING), {
+        let node_keys = Rc::clone(&node_keys);
+        let stream = Rc::clone(&stream);
+        let disconnected = Rc::clone(&disconnected);
+        move |_| {
+            let keyring = Rc::new(cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected)));
+            *node_keys.borrow_mut() = Some(Rc::clone(&keyring));
+            keyring
+        }
+    })
+    .expect("start node");
+    let keyring = node_keys.take().expect("node keyring");
+    let settings = fast_vault_settings();
+    keys_up(&cluster.machine, settings);
+    let hold = settings.day_hold + 2 * settings.tick;
+    let (wrap, cached) = cluster.run({
+        let clock = Rc::clone(&clock);
+        let keyring = Rc::clone(&keyring);
+        async move {
+            let retention = if shred { 1 } else { 2 };
+            timeout(
+                Duration::from_hours(21),
+                cache_batch_before_tick_gap(&keyring, &clock, retention, hold),
+            )
+            .await
+            .expect("keyring setup timed out")
+        }
+    });
+
+    cluster.machine.pause(1, hold + Duration::from_secs(5));
+    cluster.machine.block_on(0, {
+        let wrap = wrap.clone();
+        async move {
+            timeout(hold + Duration::from_secs(4), async {
+                clock.jump_wall_clock(2 * DAY_MS);
+                assert_eq!(keys::wall_day(), wrap.day + 2);
+                sleep(hold).await;
+                let observer = keyring_with(1, RingSettings::new(1));
+                assert_eq!(
+                    observer.ring().unwrap(1, 1, 0, 7, &wrap).await.err(),
+                    shred.then_some(keys::Fault::Gone),
+                    "vault did not reach the expected state during the stall"
+                );
+                clock.jump_wall_clock(-2 * DAY_MS);
+                assert_eq!(keys::wall_day(), wrap.day);
+            })
+            .await
+            .expect("vault check timed out during stall");
+        }
+    });
+
+    let node = cluster.nodes[0].clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(10), async {
+            while node.ticks_late() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(keyring.ring().day(), wrap.day + 1);
+            assert_eq!(Rc::strong_count(&cached), 2);
+            if shred {
+                assert_eq!(
+                    keyring.batch_key(1, 1, 0, 7, wrap).await.err(),
+                    Some(Unsealable::Gone),
+                    "shredded day key served from cache after the stall"
+                );
+            } else {
+                check_live_batch_after_tick_gap(&keyring, wrap, &cached, &stream, &disconnected)
+                    .await;
+            }
+        })
+        .await
+        .expect("keyring check timed out after stall");
+    });
+}
+
+async fn cache_batch_before_tick_gap(
+    keyring: &Keyring,
+    clock: &SimDriver,
+    retention: u16,
+    hold: Duration,
+) -> (Wrap, Rc<BatchKey>) {
+    use keys::proto::{Answer, Request};
+
+    keys_listening().await;
+    let ring = keyring.ring();
+    ring.create(1, 1, retention).await.expect("create tenant");
+    let batch = keyring.batch(1, 1, 0, 7).await.expect("seal batch");
+    let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+    clock.jump_wall_clock(DAY_MS);
+    sleep(Duration::from_hours(20) + hold).await;
+    clock.jump_wall_clock(-DAY_MS);
+    assert_eq!(keys::wall_day(), wrap.day);
+    let working = ring.open(1, 1).await.expect("renew policy before stall");
+    assert_eq!((working.day, working.oldest), (wrap.day + 1, wrap.day));
+    assert!(matches!(
+        ring.call(&Request::Settled { day: wrap.day }).await,
+        Ok(Answer::Done)
+    ));
+    let cached = keyring
+        .batch_key(1, 1, 0, 7, wrap.clone())
+        .await
+        .expect("cached key before stall");
+    assert!(Rc::ptr_eq(&cached, &batch.key));
+    (wrap, cached)
+}
+
+async fn check_live_batch_after_tick_gap(
+    keyring: &Keyring,
+    wrap: Wrap,
+    cached: &Rc<BatchKey>,
+    stream: &RefCell<Option<Rc<TcpStream>>>,
+    disconnected: &Cell<bool>,
+) {
+    let ring = keyring.ring();
+    assert!(ring.fresh_policy(1, 1));
+    disconnect_vault(stream, disconnected).await;
+    assert_eq!(
+        keyring.batch_key(1, 1, 0, 7, wrap.clone()).await.err(),
+        Some(Unsealable::Unavailable),
+        "cached key served before the vault answered"
+    );
+    disconnected.set(false);
+    sleep(RingSettings::new(1).retry).await;
+
+    let opens = ring.stats().opens;
+    let live = keyring
+        .batch_key(1, 1, 0, 7, wrap.clone())
+        .await
+        .expect("live batch key after reconnect");
+    assert!(Rc::ptr_eq(&live, cached));
+    assert!(ring.stats().opens > opens, "vault was not checked");
+    assert_eq!(ring.day(), wrap.day + 2);
+    let opens = ring.stats().opens;
+    let live = keyring
+        .batch_key(1, 1, 0, 7, wrap)
+        .await
+        .expect("live batch key on the next read");
+    assert!(Rc::ptr_eq(&live, cached));
+    assert_eq!(ring.stats().opens, opens, "vault was checked again");
+}
+
+fn fast_vault_settings() -> KeySettings {
+    KeySettings {
+        tick: Duration::from_secs(10),
+        day_hold: Duration::from_secs(22),
+        ..KeySettings::default()
+    }
+}
+
+#[test]
 fn keyring_keeps_a_live_batch_key_after_a_short_midnight_glitch() {
     use keys::proto::{Answer, Request};
 
