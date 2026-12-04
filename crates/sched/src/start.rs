@@ -693,6 +693,40 @@ async fn index_services<T>(
 const TICK: Duration = Duration::from_secs(1);
 const LOW_EVERY: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Copy)]
+pub(crate) struct KeyTick {
+    at: rt::Instant,
+    gap: Option<rt::Instant>,
+}
+
+thread_local! {
+    static KEY_TICK: Cell<Option<KeyTick>> = const { Cell::new(None) };
+}
+
+impl KeyTick {
+    pub(crate) fn current() -> Option<Self> {
+        KEY_TICK.get()
+    }
+
+    fn overdue(self, now: rt::Instant) -> bool {
+        now.saturating_duration_since(self.at) > TICK * 2
+    }
+
+    pub(crate) fn gap_at(self, now: rt::Instant) -> Option<rt::Instant> {
+        if self.overdue(now) {
+            Some(self.at + TICK * 2)
+        } else {
+            self.gap
+        }
+    }
+
+    fn run(self, keys: &dyn Keys) {
+        let previous = KEY_TICK.replace(Some(self));
+        keys.tick();
+        KEY_TICK.set(previous);
+    }
+}
+
 fn drop_deleted<T: Transport + 'static>(
     inner: Weak<Inner<T>>,
     mut deletions: rt::Receiver<(u32, bool)>,
@@ -720,9 +754,15 @@ pub(crate) struct Ticker {
 }
 
 fn maintain<T: Transport + 'static>(inner: Weak<Inner<T>>, ticker: Rc<Ticker>) -> JoinHandle<()> {
+    let mut tick = KeyTick {
+        at: rt::now(),
+        gap: None,
+    };
+    if let Some(inner) = inner.upgrade() {
+        tick.run(&*inner.keys);
+    }
     spawn(async move {
-        let mut last = rt::now();
-        let mut low_at = last;
+        let mut low_at = tick.at;
         loop {
             let woken = rt::timeout(TICK, ticker.wake.wait()).await.is_ok();
             if ticker.stopped.get() {
@@ -735,11 +775,12 @@ fn maintain<T: Transport + 'static>(inner: Weak<Inner<T>>, ticker: Rc<Ticker>) -
                 return;
             };
             let now = rt::now();
-            if now.saturating_duration_since(last) > TICK * 2 {
+            if tick.overdue(now) {
                 ticker.late.set(ticker.late.get() + 1);
             }
-            last = now;
-            inner.keys.tick();
+            tick.gap = tick.gap_at(now);
+            tick.at = now;
+            tick.run(&*inner.keys);
             if now >= low_at {
                 low_at = now + LOW_EVERY;
                 settle(&inner);

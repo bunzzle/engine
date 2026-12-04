@@ -922,6 +922,20 @@ impl Ring {
             }
         }
         self.inner.tenants.borrow_mut().remove(&key);
+        self.read_working_direct(tenant, generation).await
+    }
+
+    pub async fn open_after_tick_gap(
+        &self,
+        tenant: u32,
+        generation: u32,
+    ) -> Result<Working, Fault> {
+        self.adopt();
+        self.live(tenant, generation)?;
+        self.read_working_direct(tenant, generation).await
+    }
+
+    async fn read_working_direct(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
         if self.failed() {
             self.count(|s| s.refused += 1);
             return Err(Fault::Failed);
@@ -936,7 +950,7 @@ impl Ring {
                 return Err(Fault::Gone);
             }
             if let Ok(working) = &result {
-                ring.cache_working(key, working.clone());
+                ring.cache_working((tenant, generation), working.clone());
             }
             result
         })

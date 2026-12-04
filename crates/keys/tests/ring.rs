@@ -650,6 +650,54 @@ fn fresh_never_joins_an_open_in_flight() {
 }
 
 #[test]
+fn gap_open_does_not_join_an_open_for_expired_working() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
+        rt::timeout(Duration::from_secs(5), async {
+            let server = serve("/a", 1).await;
+            let (started, mut held) = rt::channel();
+            let (release, gate) = rt::channel();
+            let reply_gate = Rc::new(Cell::new(None));
+            hold_reply(server, 0x82, started, Rc::clone(&reply_gate)).await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            ring.create(4, 1, 30).await.expect("create tenant");
+            clock.jump_wall_clock(DAY_MS);
+            assert!(ring.get(4, 1).is_none(), "working did not expire");
+
+            let opens = ring.stats().opens;
+            reply_gate.set(Some(gate));
+            let opening = spawn({
+                let ring = ring.clone();
+                async move { ring.open(4, 1).await }
+            });
+            held.recv().await.expect("first Open reply held");
+            let gap = spawn({
+                let ring = ring.clone();
+                async move { ring.open_after_tick_gap(4, 1).await }
+            });
+            for _ in 0..64 {
+                if ring.stats().opens == opens + 2 {
+                    break;
+                }
+                rt::yield_now().await;
+            }
+            assert_eq!(
+                ring.stats().opens - opens,
+                2,
+                "gap read joined the first Open"
+            );
+            release.send(()).expect("release first Open reply");
+            opening.await.expect("first Open");
+            gap.await.expect("gap Open");
+            assert!(ring.get(4, 1).is_some(), "gap Open left no working");
+        })
+        .await
+        .expect("independent gap Open test timed out");
+    });
+}
+
+#[test]
 fn a_dropped_fresh_still_caches_its_answer() {
     let driver = Rc::new(SimDriver::new(1, quiet()));
     run(&driver, async {
@@ -725,6 +773,31 @@ fn floor_survives_fresh_failing_with_the_vault_down() {
         })
         .await
         .expect("fresh with vault down timed out");
+    });
+}
+
+#[test]
+fn gap_open_keeps_working_when_the_vault_is_down() {
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async {
+        rt::timeout(Duration::from_secs(5), async {
+            fake(
+                2,
+                (Secret::new([1; 16]), Secret::new([2; 16])),
+                Fake::Closes,
+            )
+            .await;
+            let ring = Ring::new(hosts(&[2, 3]).0, settings());
+            let working = ring.open(4, 1).await.expect("initial Open");
+            assert_eq!(
+                ring.open_after_tick_gap(4, 1).await.err(),
+                Some(Fault::Unavailable)
+            );
+            let cached = ring.get(4, 1).expect("gap Open removed cached working");
+            assert_eq!((cached.day, cached.oldest), (working.day, working.oldest));
+        })
+        .await
+        .expect("gap Open with vault down timed out");
     });
 }
 
