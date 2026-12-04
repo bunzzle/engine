@@ -606,7 +606,7 @@ fn try_started(
         tuning,
         real_keys,
         settings,
-        move || {
+        move |_| {
             if real_keys {
                 keyring()
             } else {
@@ -623,7 +623,7 @@ fn try_started_with(
     tuning: Option<(u64, usize)>,
     real_keys: bool,
     settings: &Settings,
-    make_keys: impl Fn() -> Rc<dyn Keys> + Clone + 'static,
+    make_keys: impl Fn(u16) -> Rc<dyn Keys> + Clone + 'static,
 ) -> Option<Cluster> {
     let machine = Machine::new(Rc::clone(driver), usize::from(cores) + 1, Stalls::default());
     let setup = Setup {
@@ -664,7 +664,7 @@ fn try_started_with(
                 });
             }
             let parts = Parts {
-                keys: make_keys(),
+                keys: make_keys(index),
                 transport: Idle,
                 clock: Clock::at(rt::wall_ms().saturating_sub(behind), rt::now()),
             };
@@ -2201,10 +2201,21 @@ pub(crate) fn started_with_forgetful_keys(
     driver: &Rc<SimDriver>,
     keys: Rc<ForgetfulToy>,
 ) -> Cluster {
+    started_with_core_keys(driver, vec![keys])
+}
+
+pub(crate) fn started_with_core_keys(
+    driver: &Rc<SimDriver>,
+    keys: Vec<Rc<ForgetfulToy>>,
+) -> Cluster {
     let mut settings = settings_named(NAMING);
     settings.spool.read = store::MAX_SECTOR_SIZE;
     settings.spool.body = 2 * u64::from(settings.spool.read);
-    try_started_with(driver, 1, 0, None, false, &settings, move || keys.clone()).expect("start")
+    let cores = u16::try_from(keys.len()).expect("core count");
+    try_started_with(driver, cores, 0, None, false, &settings, move |core| {
+        keys[usize::from(core)].clone()
+    })
+    .expect("start")
 }
 
 #[test]
