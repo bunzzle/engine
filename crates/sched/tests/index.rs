@@ -3473,6 +3473,72 @@ fn keyring_rejects_a_batch_below_the_observed_floor_after_a_tick_gap() {
 }
 
 #[test]
+fn keyring_refreshes_a_cancelled_retention_decrease_after_a_tick_gap() {
+    use keys::proto::{Answer, Request};
+
+    let clock = tick_gap_clock();
+    let (cluster, keyring) =
+        start_keyring_for_tick_gap(&clock, || keyring_with(30, RingSettings::new(1)));
+    let wrap = cluster.run({
+        let keyring = Rc::clone(&keyring);
+        async move {
+            timeout(Duration::from_secs(30), async {
+                keys_listening().await;
+                keyring.create(1, 1).await.expect("create tenant");
+                let batch = keyring.batch(1, 1, 0, 7).await.expect("seal batch");
+                let wrap = Wrap::decode(&batch.wrap).expect("decode wrap");
+                let ring = keyring.ring();
+                ring.create(1, 1, 1).await.expect("schedule decrease");
+                let pending = ring
+                    .get(1, 1)
+                    .and_then(|working| working.pending_retention())
+                    .expect("cached decrease");
+                assert_eq!((pending.days, pending.effective_day), (1, wrap.day + 2));
+                assert!(matches!(
+                    ring.call(&Request::Retention {
+                        tenant: 1,
+                        generation: 1,
+                        days: 30,
+                    })
+                    .await,
+                    Ok(Answer::Done)
+                ));
+                wrap
+            })
+            .await
+            .expect("retention setup timed out")
+        }
+    });
+
+    let node = cluster.nodes[0].clone();
+    cluster.machine.pause(1, Duration::from_secs(3));
+    clock.jump_wall_clock(2 * DAY_MS);
+    cluster.run(async move {
+        timeout(Duration::from_secs(10), async {
+            while node.ticks_late() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(keys::wall_day(), wrap.day + 2);
+            let ring = keyring.ring();
+            let floor = ring.floor(1, 1).expect("stale tenant floor");
+            assert_eq!(
+                (floor.oldest, floor.projected),
+                (wrap.day, Some(wrap.day + 1))
+            );
+            let opens = ring.stats().opens;
+            keyring
+                .batch_key(1, 1, 0, 7, wrap)
+                .await
+                .expect("batch key is still live after cancelling the decrease");
+            assert!(ring.stats().opens > opens, "no vault read after the gap");
+            assert_eq!(ring.floor(1, 1).expect("refreshed floor").projected, None);
+        })
+        .await
+        .expect("batch key refresh timed out");
+    });
+}
+
+#[test]
 fn keyring_checks_the_vault_after_a_tick_gap_without_a_batch_cache() {
     let clock = tick_gap_clock();
     let reply = Rc::new(HeldUnwrap::default());

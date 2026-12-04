@@ -427,7 +427,13 @@ impl Keyring {
         let mut mark = self.stepped_back();
         if let Some(gap) = gap {
             let high_ms = mark.map(|mark| mark.0);
-            self.check_pending_floor(tenant, generation, wrap.day, high_ms)?;
+            if self
+                .ring
+                .floor(tenant, generation)
+                .is_some_and(|floor| wrap.day < floor.oldest)
+            {
+                return Err(Unsealable::Gone);
+            }
             if self.refresh_after_tick_gap(tenant, generation, gap).await? {
                 self.check_pending_floor(tenant, generation, wrap.day, high_ms)?;
                 if mark.take().is_some() {
