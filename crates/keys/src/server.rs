@@ -12,7 +12,7 @@ use crate::cache::Cache;
 use crate::limit::{Limits, Rate};
 use crate::proto::{Answer, Frames, MAX_FRAME, Request};
 use crate::signers::{Done, Job, Signers};
-use crate::{Clock, Error, Keys, Step, VERSION, Vault};
+use crate::{Clock, Error, Keys, MAX_CACHE_AGE, Step, VERSION, Vault};
 
 const DAY_MS: u64 = 86_400_000;
 pub(crate) const FORCE_AFTER: Duration = Duration::from_hours(6);
@@ -132,6 +132,7 @@ impl Server {
         let (commands, receiver) = rt::channel();
         let stats = Rc::new(RefCell::new(Stats::default()));
         let now = rt::now();
+        let floor_day = vault.day().saturating_sub(1);
         let core = Core {
             limits: Limits::new(settings.tenant, settings.node, now),
             vault,
@@ -143,6 +144,8 @@ impl Server {
             clock: Clock::new(settings.day_hold),
             last_step: Step::Wait,
             settled: None,
+            floor_day,
+            floor_until: now + MAX_CACHE_AGE,
             force_at: Some(now + settings.force_after),
             commands: commands.clone(),
             signers: Signers::new(settings.signers),
@@ -187,6 +190,8 @@ struct Core {
     clock: Clock,
     last_step: Step,
     settled: Option<u32>,
+    floor_day: u32,
+    floor_until: Instant,
     force_at: Option<Instant>,
     commands: Sender<Command>,
     signers: Signers,
@@ -373,7 +378,12 @@ impl Core {
     }
 
     async fn settle(&mut self, day: u32) -> Answer {
-        let day = day.min(self.vault.day().saturating_sub(1));
+        let floor = if rt::now() < self.floor_until {
+            self.floor_day
+        } else {
+            self.vault.day()
+        };
+        let day = day.min(floor.saturating_sub(1));
         self.settled = Some(self.settled.map_or(day, |known| known.max(day)));
         if self.force_at.is_some() {
             match self.vault.shred(self.settled, false).await {
@@ -569,10 +579,20 @@ impl Core {
         }
         let wall_ms = rt::wall_ms();
         let wall_day = u32::try_from(wall_ms / DAY_MS).unwrap_or(u32::MAX);
-        let step = self.clock.step(self.vault.day(), wall_day, now);
+        let day = self.vault.day();
+        let step = self.clock.step(day, wall_day, now);
         match step {
             Step::Move => {
                 if self.vault.new_day(self.settled, false).await.is_ok() {
+                    if day.checked_add(1).is_some_and(|next| wall_day > next) {
+                        let moved_at = rt::now();
+                        self.floor_day = if moved_at < self.floor_until {
+                            self.floor_day.min(day)
+                        } else {
+                            day
+                        };
+                        self.floor_until = moved_at + MAX_CACHE_AGE;
+                    }
                     self.clock.moved(now);
                     self.force_at = Some(now + self.settings.force_after);
                     self.last_write = Some(now);

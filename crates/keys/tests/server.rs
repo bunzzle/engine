@@ -6,7 +6,7 @@ use std::time::Duration;
 use aws_lc_rs::signature::{ED25519, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use crypto::{DkimAlg, Plain, Secret, seal_batch};
 use keys::proto::{Answer, Frames, Request};
-use keys::{Audit, Client, Error, MIN_GAP, Rate, Server, Settings, Vault};
+use keys::{Audit, Client, Error, MAX_CACHE_AGE, MIN_GAP, Rate, Server, Settings, Vault};
 use rt::sim::{Config, SimDriver};
 use rt::{Buf, Runtime, TcpListener, TcpStream, UnixListener, sleep, spawn};
 
@@ -29,6 +29,10 @@ fn run<T: 'static>(driver: &Rc<SimDriver>, future: impl Future<Output = T> + 'st
 
 async fn start(settings: Settings) -> Rc<Server> {
     let vault = Vault::init(Path::new(DIR), DAY).await.expect("init");
+    serve_vault(vault, settings).await
+}
+
+async fn serve_vault(vault: Vault, settings: Settings) -> Rc<Server> {
     let audit = Audit::open(Path::new(DIR)).await.expect("audit");
     let server = Rc::new(Server::start(vault, audit, settings));
     let listener = TcpListener::bind(addr(), 16).await.expect("bind");
@@ -517,6 +521,94 @@ fn shreds_wait_for_settled_days_or_the_deadline() {
         );
         assert_eq!(server.stats().forced, 1);
     });
+}
+
+#[test]
+fn settled_right_after_start_keeps_the_previous_days_key() {
+    let (driver, unwrap) = previous_day_batch_before_restart();
+    run(&driver, async move {
+        let server = start_before_rollover().await;
+        let client = client().await;
+        assert_eq!(day(&client).await, DAY);
+        let settled = Request::Settled { day: DAY - 1 };
+        assert!(done(&client.call(&settled).await.expect("settled")));
+
+        sleep(Duration::from_mins(5)).await;
+        assert_eq!(day(&client).await, DAY + 1);
+        assert_eq!(server.stats().days, 1);
+        assert_eq!(server.stats().forced, 0);
+        match client.call(&unwrap).await.expect("unwrap") {
+            Answer::Key(_) => {}
+            Answer::Refused(error) => panic!("unwrap refused: {error:?}"),
+            _ => panic!("expected a key"),
+        }
+    });
+}
+
+#[test]
+fn settled_shreds_the_previous_days_key_after_the_startup_cache_window() {
+    let (driver, unwrap) = previous_day_batch_before_restart();
+    run(&driver, async move {
+        let server = start_before_rollover().await;
+        let client = client().await;
+        let settled = Request::Settled { day: DAY - 1 };
+
+        sleep(MAX_CACHE_AGE.saturating_sub(Duration::from_mins(1))).await;
+        assert_eq!(day(&client).await, DAY + 1);
+        assert_eq!(server.stats().days, 1);
+        assert!(done(&client.call(&settled).await.expect("settled")));
+        match client.call(&unwrap).await.expect("unwrap") {
+            Answer::Key(_) => {}
+            Answer::Refused(error) => panic!("unwrap refused: {error:?}"),
+            _ => panic!("expected a key"),
+        }
+
+        sleep(Duration::from_mins(2)).await;
+        assert!(done(&client.call(&settled).await.expect("settled again")));
+        assert_eq!(
+            refused(&client.call(&unwrap).await.expect("unwrap")),
+            Error::Gone
+        );
+        assert_eq!(server.stats().forced, 0);
+    });
+}
+
+fn previous_day_batch_before_restart() -> (Rc<SimDriver>, Request) {
+    let driver = Rc::new(SimDriver::new(17, quiet()));
+    let unwrap = run(&driver, async {
+        let mut vault = Vault::init(Path::new(DIR), DAY - 1).await.expect("init");
+        vault.create(1, 1, 1).expect("create");
+        vault.flush().await.expect("flush");
+        let keys = vault.keys(1, 1).expect("keys");
+        let batch = Secret::new([9; 32]);
+        let wrap = seal_batch(&keys.today, 1, 1, keys.day, 0, 7, &batch).expect("wrap");
+        vault.new_day(None, false).await.expect("new day");
+        Request::Unwrap {
+            tenant: 1,
+            batch: 7,
+            wrap,
+        }
+    });
+    let config = Config {
+        wall_start_ms: u64::from(DAY + 1) * 86_400_000 - 10_000,
+        ..quiet()
+    };
+    let restarted = Rc::new(SimDriver::with_disk(18, config, driver.crash()));
+    (restarted, unwrap)
+}
+
+async fn start_before_rollover() -> Rc<Server> {
+    let vault = Vault::open(Path::new(DIR)).await.expect("open");
+    serve_vault(
+        vault,
+        Settings {
+            tick: Duration::from_secs(60),
+            day_hold: Duration::from_secs(122),
+            force_after: Duration::from_hours(18),
+            ..Settings::default()
+        },
+    )
+    .await
 }
 
 #[test]
