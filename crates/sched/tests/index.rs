@@ -3902,6 +3902,50 @@ fn batch_key_after_tick_gap(shred: bool) {
     });
 }
 
+#[test]
+fn keyring_reports_a_failed_vault_for_a_search_key_after_a_tick_gap() {
+    use keys::proto::{Answer, Request};
+
+    let (cluster, keyring, wrap) = keyring_tick_gap_setup();
+    let node = cluster.nodes[0].clone();
+    cluster.machine.pause(1, Duration::from_secs(3));
+    cluster.run(async move {
+        timeout(Duration::from_secs(10), async {
+            while node.ticks_late() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            let dir = Path::new(KEYS_DIR);
+            for slot in ["keys.0", "keys.1"] {
+                rt::rename(dir.join(slot), dir.join(format!("{slot}.moved")))
+                    .await
+                    .expect("move simulated vault slot");
+            }
+            let ring = keyring.ring();
+            assert!(matches!(
+                ring.call(&Request::Retention {
+                    tenant: 1,
+                    generation: 1,
+                    days: 3,
+                })
+                .await,
+                Ok(Answer::Refused(keys::Error::Failed))
+            ));
+
+            let failed = ring.stats().failed;
+            let result = keyring.search(1, 1).await;
+            assert_eq!(ring.stats().failed, failed + 1, "vault refused the refresh");
+            assert!(!ring.failed(), "the ring itself must stay live");
+            assert_eq!(result.err(), Some(KeyError::Failed));
+
+            let result = keyring.batch_key(1, 1, 0, 7, wrap).await;
+            assert_eq!(ring.stats().failed, failed + 2, "vault refused the retry");
+            assert_eq!(result.err(), Some(Unsealable::Failed));
+        })
+        .await
+        .expect("failed vault check timed out");
+    });
+}
+
 fn search_key_after_tick_gap(shred: bool) {
     let clock = tick_gap_clock();
     let stream = Rc::default();

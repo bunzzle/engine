@@ -48,7 +48,7 @@ impl GapChecks {
 }
 
 enum GapCheck {
-    Checking(Vec<rt::Sender<Result<(), Unsealable>>>),
+    Checking(Vec<rt::Sender<Result<(), Fault>>>),
     Checked,
 }
 
@@ -225,7 +225,7 @@ impl Keyring {
         tenant: u32,
         generation: u32,
         gap: rt::Instant,
-    ) -> Result<bool, Unsealable> {
+    ) -> Result<bool, Fault> {
         let owner = (tenant, generation);
         let (first, mut answer) = {
             let mut checks = self.gap_checks.borrow_mut();
@@ -248,8 +248,7 @@ impl Keyring {
                 let result = ring
                     .open_after_tick_gap(tenant, generation)
                     .await
-                    .map(|_| ())
-                    .map_err(|_| Unsealable::Unavailable);
+                    .map(|_| ());
                 let mut checks = checks.borrow_mut();
                 if checks.gap != Some(gap) {
                     return;
@@ -265,12 +264,13 @@ impl Keyring {
             });
         }
         let result = answer.recv().await;
-        self.check_batch_tick_gap(Some(gap))?;
+        self.check_batch_tick_gap(Some(gap))
+            .map_err(|_| Fault::Unavailable)?;
         if self.ring.forgotten(tenant, generation) {
-            return Err(Unsealable::Gone);
+            return Err(Fault::Gone);
         }
-        self.refuse_failed()?;
-        result.unwrap_or(Err(Unsealable::Unavailable))?;
+        self.refuse_failed().map_err(|_| Fault::Failed)?;
+        result.unwrap_or(Err(Fault::Unavailable))?;
         Ok(true)
     }
 
@@ -434,7 +434,11 @@ impl Keyring {
             {
                 return Err(Unsealable::Gone);
             }
-            if self.refresh_after_tick_gap(tenant, generation, gap).await? {
+            if self
+                .refresh_after_tick_gap(tenant, generation, gap)
+                .await
+                .map_err(unsealable)?
+            {
                 self.check_pending_floor(tenant, generation, wrap.day, high_ms)?;
                 if mark.take().is_some() {
                     self.mark.set(Some((rt::wall_ms(), rt::now())));
@@ -586,11 +590,7 @@ impl Keys for Keyring {
                     if let Some(gap) = gap {
                         self.refresh_after_tick_gap(tenant, generation, gap)
                             .await
-                            .map_err(|error| match error {
-                                Unsealable::Gone | Unsealable::Unknown => KeyError::Unknown,
-                                Unsealable::Unavailable => KeyError::Unavailable,
-                                Unsealable::Failed | Unsealable::Bad => KeyError::Failed,
-                            })?;
+                            .map_err(key_error)?;
                     }
                     self.ring
                         .sealing(tenant, generation)
