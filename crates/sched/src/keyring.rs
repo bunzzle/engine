@@ -580,30 +580,51 @@ impl Keys for Keyring {
 
     fn search(&self, tenant: u32, generation: u32) -> Searched<'_> {
         Box::pin(async move {
-            let working = self
-                .ring
-                .sealing(tenant, generation)
-                .await
-                .map_err(key_error)?;
-            if self.ring.forgotten(tenant, generation) {
-                return Err(KeyError::Unknown);
+            for _ in 0..2 {
+                let gap = self.batch_tick_gap();
+                let working = async {
+                    if let Some(gap) = gap {
+                        self.refresh_after_tick_gap(tenant, generation, gap)
+                            .await
+                            .map_err(|error| match error {
+                                Unsealable::Gone | Unsealable::Unknown => KeyError::Unknown,
+                                Unsealable::Unavailable => KeyError::Unavailable,
+                                Unsealable::Failed | Unsealable::Bad => KeyError::Failed,
+                            })?;
+                    }
+                    self.ring
+                        .sealing(tenant, generation)
+                        .await
+                        .map_err(key_error)
+                }
+                .await;
+                if self.batch_tick_gap() != gap {
+                    continue;
+                }
+                let working = working?;
+                if self.ring.forgotten(tenant, generation) {
+                    return Err(KeyError::Unknown);
+                }
+                let wall = keys::wall_day();
+                let projected = self
+                    .ring
+                    .floor(tenant, generation)
+                    .and_then(|floor| floor.projected);
+                if projected.is_some_and(|floor| working.day < floor) {
+                    return Err(KeyError::Unavailable);
+                }
+                return Ok(DayKeys::new(
+                    working
+                        .search
+                        .days()
+                        .filter(|&day| projected.is_none_or(|floor| day >= floor))
+                        .filter_map(|day| {
+                            working.search_key(day, wall).map(|key| (day, key.copy()))
+                        })
+                        .collect(),
+                ));
             }
-            let wall = keys::wall_day();
-            let projected = self
-                .ring
-                .floor(tenant, generation)
-                .and_then(|floor| floor.projected);
-            if projected.is_some_and(|floor| working.day < floor) {
-                return Err(KeyError::Unavailable);
-            }
-            Ok(DayKeys::new(
-                working
-                    .search
-                    .days()
-                    .filter(|&day| projected.is_none_or(|floor| day >= floor))
-                    .filter_map(|day| working.search_key(day, wall).map(|key| (day, key.copy())))
-                    .collect(),
-            ))
+            Err(KeyError::Unavailable)
         })
     }
 
