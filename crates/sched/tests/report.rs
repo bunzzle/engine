@@ -14,7 +14,7 @@ use spool::MessageId;
 
 use super::index::{
     Cluster, ForgetfulToy, Idle, accept_listed, answering, created, every_event, owned_shard,
-    ready, started, started_with_forgetful_keys,
+    ready, started, started_with_core_keys, started_with_forgetful_keys,
 };
 
 fn setup(seed: u64) -> (Rc<SimDriver>, Cluster) {
@@ -248,6 +248,47 @@ fn suppression_list_refuses_a_tenant_forgotten_during_key_read() {
 #[test]
 fn suppression_list_refuses_a_tenant_forgotten_during_scan() {
     suppression_list(Some(ForgetWhileListing::Scanning));
+}
+
+#[test]
+fn suppression_list_refuses_a_tenant_forgotten_during_a_worker_scan() {
+    let seed = 103;
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let caller_keys = Rc::new(ForgetfulToy::default());
+    let worker_keys = Rc::new(ForgetfulToy::default());
+    let cluster = started_with_core_keys(&driver, vec![caller_keys.clone(), worker_keys.clone()]);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        timeout(Duration::from_secs(30), async {
+            ready(&nodes).await;
+            let suppressions = nodes[0].suppressions();
+            let address = "user@example.org";
+            let hash = suppressions.hash(1, 1, address).await.expect("hash");
+            let shard = suppressions.owner(1, &hash);
+            assert!(nodes[1].spool().shards().contains(&shard));
+            suppressions
+                .add(1, address, Reason::Manual, None)
+                .await
+                .expect("add suppression");
+
+            let mut read = worker_keys.notify_on_key_read();
+            let forget = spawn({
+                let worker_keys = worker_keys.clone();
+                async move {
+                    let (tenant, generation) = read.recv().await.expect("worker key read");
+                    worker_keys.forget(tenant, generation);
+                }
+            });
+            let result = suppressions.list(1, None, 10).await;
+            forget.await;
+            assert!(worker_keys.forgotten(1, 1));
+            assert!(!caller_keys.forgotten(1, 1));
+            assert_eq!(result, Err(Refusal::Tenant));
+        })
+        .await
+        .expect("suppression list worker scan test in time");
+    });
+    cluster.stop();
 }
 
 #[test]
