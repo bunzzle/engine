@@ -2003,6 +2003,7 @@ fn hello_finished_after_a_group_failure_keeps_no_naming_keys() {
             let a = Ring::grouped(hosts(&[1, 3]).0, settings(), group.clone());
             let b = Ring::grouped(hosts(&[2]).0, settings(), group);
             assert_eq!(a.hello().await, Ok(()));
+            assert!(a.stats().held_naming);
             a.open(4, 1).await.expect("open before link closes");
             sleep(Duration::from_millis(200)).await;
 
@@ -2012,6 +2013,7 @@ fn hello_finished_after_a_group_failure_keeps_no_naming_keys() {
             let connects = b.stats().connects;
             assert!(!b.failed());
             assert_eq!(a.hello().await, Err(Error::Changed));
+            assert!(!a.stats().held_naming);
             assert!(b.failed());
             b.adopt();
             release.send(()).expect("release hello reply");
