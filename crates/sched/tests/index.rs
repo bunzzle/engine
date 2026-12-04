@@ -2849,6 +2849,49 @@ fn keyring_bounds_tenant_retentions() {
 }
 
 #[test]
+fn keyring_tick_drops_shredded_search_keys_for_an_idle_tenant() {
+    let config = Config {
+        wall_start_ms: 20_000 * DAY,
+        ..Config::default()
+    };
+    let driver = Rc::new(SimDriver::new(50, config));
+    let machine = Machine::new(driver, 1, Stalls::default());
+    let force_after = Duration::from_hours(2);
+    keys_up(
+        &machine,
+        KeySettings {
+            force_after,
+            tick: Duration::from_mins(15),
+            ..KeySettings::default()
+        },
+    );
+    machine.block_on(0, async move {
+        timeout(Duration::from_hours(52), async {
+            keys_listening().await;
+            let keyring = keyring_with(
+                1,
+                RingSettings {
+                    force_after,
+                    slow: Duration::from_mins(20),
+                    ..RingSettings::new(1)
+                },
+            );
+            keyring.create(1, 1).await.expect("create tenant");
+            let before = keyring.ring().stats();
+            assert_eq!(before.held_tenants, 1);
+
+            sleep(Duration::from_hours(48) + force_after + Duration::from_secs(60)).await;
+            keyring.tick();
+            let after = keyring.ring().stats();
+            assert_eq!(after.search_evicted, before.search_evicted + 1);
+            assert_eq!(after.held_tenants, before.held_tenants);
+        })
+        .await
+        .expect("idle tenant sweep test timed out");
+    });
+}
+
+#[test]
 fn keyring_refetches_batch_keys_after_retention_eviction() {
     use keys::proto::{Answer, Request};
 
