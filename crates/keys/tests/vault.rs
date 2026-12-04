@@ -694,6 +694,45 @@ fn clock_moves_one_day_at_a_time() {
 }
 
 #[test]
+fn clock_catches_up_one_day_at_a_time() {
+    let start = rt::Instant::default();
+    let hold = Duration::from_secs(5);
+    let second = Duration::from_secs(1);
+    let mut clock = Clock::new(hold);
+    for offset in [0, 2, 4] {
+        assert_eq!(clock.step(100, 102, start + offset * second), Step::Ahead);
+    }
+    let first_move = start + hold;
+    assert_eq!(clock.step(100, 102, first_move), Step::Move);
+    clock.moved(first_move);
+
+    let second_move = first_move + MIN_GAP;
+    for offset in [7, 5, 3, 1] {
+        let sample = first_move + MIN_GAP.saturating_sub(offset * second);
+        assert_eq!(clock.step(101, 102, sample), Step::Wait);
+    }
+    assert_eq!(clock.step(101, 102, second_move), Step::Move);
+    clock.moved(second_move);
+    assert_eq!(clock.step(102, 102, second_move), Step::Wait);
+}
+
+#[test]
+fn clock_catches_up_without_restarting_the_hold_at_midnight() {
+    let start = rt::Instant::default();
+    let hold = Duration::from_secs(5);
+    let second = Duration::from_secs(1);
+    let mut clock = Clock::new(hold);
+    for offset in [0, 2, 4] {
+        assert_eq!(clock.step(100, 101, start + offset * second), Step::Wait);
+    }
+    assert_eq!(
+        clock.step(100, 102, start + hold.saturating_sub(second / 2)),
+        Step::Ahead
+    );
+    assert_eq!(clock.step(100, 102, start + hold), Step::Move);
+}
+
+#[test]
 fn clock_restarts_the_hold_after_a_gap_between_samples() {
     let start = rt::Instant::default();
     let hold = Duration::from_secs(5);

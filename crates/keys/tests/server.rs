@@ -6,7 +6,7 @@ use std::time::Duration;
 use aws_lc_rs::signature::{ED25519, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use crypto::{DkimAlg, Plain, Secret, seal_batch};
 use keys::proto::{Answer, Frames, Request};
-use keys::{Audit, Client, Error, Rate, Server, Settings, Vault};
+use keys::{Audit, Client, Error, MIN_GAP, Rate, Server, Settings, Vault};
 use rt::sim::{Config, SimDriver};
 use rt::{Buf, Runtime, TcpListener, TcpStream, UnixListener, sleep, spawn};
 
@@ -261,6 +261,71 @@ fn the_day_moves_once_per_day_and_never_jumps() {
             assert_eq!(day(&client).await, DAY + 1);
             assert_eq!(server.stats().behind, 1);
             assert_eq!(server.stats().days, 1);
+        }
+    });
+}
+
+#[test]
+fn a_vault_opened_late_catches_up_and_arms_the_forced_shred() {
+    let driver = Rc::new(SimDriver::new(12, quiet()));
+    run(&driver, {
+        let driver = Rc::clone(&driver);
+        async move {
+            let settings = Settings {
+                tick: Duration::from_secs(60),
+                day_hold: Duration::from_secs(122),
+                force_after: Duration::from_hours(1),
+                ..Settings::default()
+            };
+            let midnight = i64::from(DAY + 2) * 86_400_000;
+            let wall = i64::try_from(rt::wall_ms()).expect("wall clock");
+            driver.jump_wall_clock(midnight - 65_000 - wall);
+            let server = start(settings).await;
+            let client = client().await;
+            let create = Request::Create {
+                tenant: 1,
+                generation: 1,
+                retention: 1,
+            };
+            let (_, _, today) = keys(client.call(&create).await.expect("create"));
+            let wrap = seal_batch(&today, 1, 1, DAY, 0, 7, &Secret::new([9; 32])).expect("wrap");
+            let unwrap = Request::Unwrap {
+                tenant: 1,
+                batch: 7,
+                wrap,
+            };
+            assert_eq!(rt::wall_ms() / 86_400_000, u64::from(DAY + 1));
+            assert_eq!(day(&client).await, DAY);
+            assert_eq!(server.stats().days, 0);
+
+            sleep(Duration::from_secs(125)).await;
+            assert_eq!(rt::wall_ms() / 86_400_000, u64::from(DAY + 2));
+            assert_eq!(day(&client).await, DAY);
+            sleep(settings.tick).await;
+            assert_eq!(day(&client).await, DAY + 1);
+            assert_eq!(server.stats().days, 1);
+
+            sleep(MIN_GAP.saturating_sub(settings.tick)).await;
+            assert_eq!(day(&client).await, DAY + 1);
+            sleep(settings.tick).await;
+            assert_eq!(day(&client).await, DAY + 2);
+            assert_eq!(server.stats().days, 2);
+
+            sleep(settings.force_after.saturating_sub(settings.tick)).await;
+            assert_eq!(server.stats().forced, 0);
+            assert!(matches!(
+                client.call(&unwrap).await.expect("unwrap"),
+                Answer::Key(_)
+            ));
+
+            sleep(settings.tick).await;
+            assert_eq!(day(&client).await, DAY + 2);
+            assert_eq!(server.stats().days, 2);
+            assert_eq!(server.stats().forced, 1);
+            assert_eq!(
+                refused(&client.call(&unwrap).await.expect("unwrap")),
+                Error::Gone
+            );
         }
     });
 }
