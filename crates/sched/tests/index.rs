@@ -6359,9 +6359,17 @@ fn settled_waits_for_live_and_sealing_mail_on_every_core() {
             .recipient(&mut draft, "held@example.org")
             .await
             .expect("recipient");
-        drop(nodes[1].sealing(&mut draft, other).await.expect("sealing"));
+        let draft_day = {
+            let mut sealing = nodes[1].sealing(&mut draft, other).await.expect("sealing");
+            sealing
+                .head(HeadClear::default(), u64::MAX / 2, b"", b"")
+                .expect("head")
+                .clear
+                .day
+        };
+        assert!(draft_day < today);
         sleep(Duration::from_secs(61)).await;
-        assert_eq!(nodes[0].sched().settled_low(), Some(day));
+        assert_eq!(nodes[0].sched().settled_low(), Some(draft_day));
         drop(draft);
         sleep(Duration::from_secs(61)).await;
         assert_eq!(nodes[0].sched().settled_low(), Some(today));
