@@ -20,6 +20,7 @@ pub type Connect = Rc<dyn Fn() -> Connecting>;
 pub const MAX_CACHE_AGE: Duration = Duration::from_hours(12);
 const SYSTEM: u32 = 0;
 const REFRESH: Duration = Duration::from_secs(600);
+const SWEEP: Duration = Duration::from_secs(60);
 const DAY_MS: u64 = 86_400_000;
 
 type Waiters = Vec<Sender<Result<Working, Fault>>>;
@@ -351,6 +352,7 @@ struct Inner {
     day_seen: Cell<u32>,
     failed: Cell<bool>,
     tenants: RefCell<Cache<(u32, u32), Working>>,
+    last_sweep: Cell<Option<Instant>>,
     floors: RefCell<HashMap<(u32, u32), FloorRecord>>,
     hooks: RefCell<Cache<HookKey, Arc<Secret<32>>>>,
     hooking: RefCell<HashMap<HookKey, HookWaiters>>,
@@ -427,6 +429,7 @@ impl Ring {
                 day_seen: Cell::new(0),
                 failed: Cell::new(false),
                 tenants: RefCell::new(Cache::new(settings.tenants)),
+                last_sweep: Cell::new(None),
                 floors: RefCell::new(HashMap::new()),
                 hooks: RefCell::new(Cache::new(settings.hooks)),
                 hooking: RefCell::new(HashMap::new()),
@@ -603,6 +606,30 @@ impl Ring {
 
     pub fn get(&self, tenant: u32, generation: u32) -> Option<Working> {
         self.cached_working((tenant, generation))?.checked().ok()
+    }
+
+    pub fn sweep(&self) {
+        if self.failed() {
+            return;
+        }
+        let now = rt::now();
+        if self
+            .inner
+            .last_sweep
+            .get()
+            .is_some_and(|last| now.saturating_duration_since(last) < SWEEP)
+        {
+            return;
+        }
+        self.inner.last_sweep.set(Some(now));
+
+        let wall_ms = rt::wall_ms();
+        let trimmed = self
+            .inner
+            .tenants
+            .borrow_mut()
+            .trim(|_, working| working.trim_cached_search(wall_ms));
+        self.count(|s| s.search_evicted += trimmed as u64);
     }
 
     pub fn fresh_policy(&self, tenant: u32, generation: u32) -> bool {

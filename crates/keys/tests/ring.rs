@@ -2821,6 +2821,63 @@ fn cached_search_keys_are_kept_until_force_time_then_evicted() {
 }
 
 #[test]
+fn idle_cached_entry_drops_search_keys_of_shredded_days_on_sweep() {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY) * DAY_MS as u64;
+    let driver = Rc::new(SimDriver::new(13, config));
+    run(&driver, async {
+        rt::timeout(Duration::from_hours(52), async {
+            let force_after = Duration::from_hours(2);
+            let sweep = Duration::from_secs(60);
+            let before_force = (Duration::from_hours(48) + force_after)
+                .checked_sub(sweep / 4)
+                .expect("sweep before forced shred");
+            let first_sweep = rt::now() + before_force;
+            let server = serve_with_settings(
+                "/a",
+                1,
+                Settings {
+                    force_after,
+                    tick: Duration::from_mins(15),
+                    ..Settings::default()
+                },
+            )
+            .await;
+            let a = Ring::new(
+                hosts(&[1]).0,
+                RingSettings {
+                    force_after,
+                    slow: Duration::from_mins(20),
+                    ..settings()
+                },
+            );
+            a.create(4, 1, 1).await.expect("create tenant");
+            let before = a.stats();
+            assert_eq!(before.held_tenants, 1);
+
+            rt::sleep_until(first_sweep).await;
+            assert_eq!(server.stats().forced, 0);
+            a.sweep();
+            assert_eq!(a.stats().search_evicted, before.search_evicted);
+
+            rt::sleep_until(first_sweep + sweep / 2).await;
+            assert_eq!(server.stats().forced, 1);
+            a.sweep();
+            assert_eq!(a.stats().search_evicted, before.search_evicted);
+
+            rt::sleep_until(first_sweep + sweep).await;
+            a.sweep();
+            let after = a.stats();
+            assert_eq!(after.search_evicted, before.search_evicted + 1);
+            assert_eq!(after.held_tenants, before.held_tenants);
+            assert_eq!(after.tenants, before.tenants);
+        })
+        .await
+        .expect("idle cache sweep test timed out");
+    });
+}
+
+#[test]
 fn cold_open_trims_search_keys_when_the_reply_crosses_force_time() {
     check_reply_crossing_force_time(false);
 }
