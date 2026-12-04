@@ -4556,12 +4556,13 @@ async fn step_back_after_shredding_cached_batch(keyring: &Keyring, clock: &SimDr
         .await,
         Ok(Answer::Done)
     ));
+
+    sleep(Duration::from_hours(48)).await;
     assert!(matches!(
         ring.call(&Request::Settled { day: wrap.day }).await,
         Ok(Answer::Done)
     ));
 
-    sleep(Duration::from_hours(48)).await;
     let working = ring.fresh(1, 1).await.expect("read vault floor");
     assert_eq!(working.oldest, wrap.day + 1);
     clock.jump_wall_clock(-48 * 3_600_000);
