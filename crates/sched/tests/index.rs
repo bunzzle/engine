@@ -3359,6 +3359,120 @@ fn keyring_keeps_a_live_batch_key_after_a_tick_gap() {
 }
 
 #[test]
+fn keyring_stops_retrying_a_batch_key_after_two_gap_changes() {
+    let (cluster, keyring, wrap) = keyring_tick_gap_setup();
+    let opens = keyring.ring().stats().opens;
+    let pause = Duration::from_secs(3);
+    cluster.machine.pause(1, pause);
+    let read = cluster.machine.spawn_on(1, {
+        let keyring = Rc::clone(&keyring);
+        async move { keyring.batch_key(1, 1, 0, 7, wrap).await }
+    });
+
+    for attempt in 1..=2 {
+        cluster.run({
+            let keyring = Rc::clone(&keyring);
+            async move {
+                for _ in 0..64 {
+                    if keyring.ring().stats().opens == opens + attempt {
+                        return;
+                    }
+                    rt::yield_now().await;
+                }
+                panic!("vault refresh {attempt} did not start");
+            }
+        });
+        cluster.machine.pause(1, pause);
+    }
+
+    cluster.run(async move {
+        let result = timeout(Duration::from_secs(10), read)
+            .await
+            .expect("batch key read did not end after two gap changes");
+        assert_eq!(
+            result.err(),
+            Some(Unsealable::Unavailable),
+            "batch key read continued after two gap changes"
+        );
+        assert_eq!(keyring.ring().stats().opens, opens + 2);
+    });
+}
+
+#[test]
+fn keyring_rejects_a_batch_below_the_observed_floor_after_a_tick_gap() {
+    use keys::proto::{Answer, Request};
+
+    let clock = tick_gap_clock();
+    let stream = Rc::default();
+    let disconnected = Rc::new(Cell::new(false));
+    let (cluster, keyring) = start_keyring_for_tick_gap(&clock, {
+        let stream = Rc::clone(&stream);
+        let disconnected = Rc::clone(&disconnected);
+        move || cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected))
+    });
+    let settings = fast_vault_settings();
+    let hold = settings.day_hold + 2 * settings.tick;
+    let wrap = cluster.run({
+        let keyring = Rc::clone(&keyring);
+        async move {
+            timeout(Duration::from_hours(21), async {
+                let (wrap, _) = prepare_batch_before_tick_gap(&keyring, &clock, 1, hold).await;
+                let ring = keyring.ring();
+                clock.jump_wall_clock(2 * DAY_MS);
+                timeout(hold + settings.tick, async {
+                    loop {
+                        let working = ring.fresh(1, 1).await.expect("read vault floor");
+                        if working.oldest > wrap.day {
+                            break;
+                        }
+                        sleep(settings.tick).await;
+                    }
+                })
+                .await
+                .expect("vault did not advance the oldest day");
+                for days in [2, 1] {
+                    assert!(matches!(
+                        ring.call(&Request::Retention {
+                            tenant: 1,
+                            generation: 1,
+                            days,
+                        })
+                        .await,
+                        Ok(Answer::Done)
+                    ));
+                }
+                ring.fresh(1, 1).await.expect("read pending retention");
+                let floor = ring.floor(1, 1).expect("tenant floor");
+                assert_eq!(floor.oldest, wrap.day + 1);
+                assert_eq!(floor.projected, Some(floor.oldest));
+                disconnect_vault(&stream, &disconnected).await;
+                wrap
+            })
+            .await
+            .expect("observed floor setup timed out")
+        }
+    });
+
+    let node = cluster.nodes[0].clone();
+    cluster.machine.pause(1, Duration::from_secs(3));
+    cluster.run(async move {
+        timeout(Duration::from_secs(10), async {
+            while node.ticks_late() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            let result = keyring.batch_key(1, 1, 0, 7, wrap).await;
+            assert_eq!(
+                result.err(),
+                Some(Unsealable::Gone),
+                "vault outage masked the observed floor"
+            );
+        })
+        .await
+        .expect("batch key floor check timed out");
+    });
+}
+
+#[test]
 fn keyring_checks_the_vault_after_a_tick_gap_without_a_batch_cache() {
     let clock = tick_gap_clock();
     let reply = Rc::new(HeldUnwrap::default());

@@ -425,12 +425,14 @@ impl Keyring {
         }
         self.refuse_failed()?;
         let mut mark = self.stepped_back();
-        if let Some(gap) = gap
-            && self.refresh_after_tick_gap(tenant, generation, gap).await?
-        {
-            self.check_pending_floor(tenant, generation, wrap.day, mark.map(|mark| mark.0))?;
-            if mark.take().is_some() {
-                self.mark.set(Some((rt::wall_ms(), rt::now())));
+        if let Some(gap) = gap {
+            let high_ms = mark.map(|mark| mark.0);
+            self.check_pending_floor(tenant, generation, wrap.day, high_ms)?;
+            if self.refresh_after_tick_gap(tenant, generation, gap).await? {
+                self.check_pending_floor(tenant, generation, wrap.day, high_ms)?;
+                if mark.take().is_some() {
+                    self.mark.set(Some((rt::wall_ms(), rt::now())));
+                }
             }
         }
         let (mut cacheable, refetch_fault) = if let Some(mark) = mark {
@@ -774,7 +776,7 @@ impl Keys for Keyring {
         wrap: Wrap,
     ) -> Unwrapped<'_> {
         Box::pin(async move {
-            loop {
+            for _ in 0..2 {
                 let gap = self.batch_tick_gap();
                 let result = self
                     .batch_key_at_gap(tenant, generation, shard, id, &wrap, gap)
@@ -783,6 +785,7 @@ impl Keys for Keyring {
                     return result;
                 }
             }
+            Err(Unsealable::Unavailable)
         })
     }
 }
