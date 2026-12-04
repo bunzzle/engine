@@ -3459,6 +3459,46 @@ fn keyring_stops_retrying_a_batch_key_after_two_gap_changes() {
 }
 
 #[test]
+fn keyring_stops_retrying_a_search_key_after_two_gap_changes() {
+    let (cluster, keyring, _) = keyring_tick_gap_setup();
+    let opens = keyring.ring().stats().opens;
+    let pause = Duration::from_secs(3);
+    cluster.machine.pause(1, pause);
+    let read = cluster.machine.spawn_on(1, {
+        let keyring = Rc::clone(&keyring);
+        async move { keyring.search(1, 1).await }
+    });
+
+    for attempt in 1..=2 {
+        cluster.run({
+            let keyring = Rc::clone(&keyring);
+            async move {
+                for _ in 0..64 {
+                    if keyring.ring().stats().opens == opens + attempt {
+                        return;
+                    }
+                    rt::yield_now().await;
+                }
+                panic!("vault refresh {attempt} did not start");
+            }
+        });
+        cluster.machine.pause(1, pause);
+    }
+
+    cluster.run(async move {
+        let result = timeout(Duration::from_secs(10), read)
+            .await
+            .expect("search key read did not end after two gap changes");
+        assert_eq!(
+            result.err(),
+            Some(KeyError::Unavailable),
+            "search key read continued after two gap changes"
+        );
+        assert_eq!(keyring.ring().stats().opens, opens + 2);
+    });
+}
+
+#[test]
 fn keyring_rejects_a_batch_below_the_observed_floor_after_a_tick_gap() {
     use keys::proto::{Answer, Request};
 
