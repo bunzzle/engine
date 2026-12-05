@@ -133,15 +133,11 @@ impl Server {
         let stats = Rc::new(RefCell::new(Stats::default()));
         let now = rt::now();
         let mut clock = Clock::new(settings.day_hold);
-        if let Some(record) = vault.catch_up() {
+        let catch_up = vault.catch_up();
+        if let Some(record) = catch_up {
             let elapsed = Duration::from_millis(rt::wall_ms().saturating_sub(record.wall_ms));
             if elapsed < MIN_GAP {
-                let elapsed_nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-                let moved_at = now
-                    .as_nanos()
-                    .checked_sub(elapsed_nanos)
-                    .map_or(now, Instant::from_nanos);
-                clock.moved(moved_at);
+                clock.gap_left(now, MIN_GAP.saturating_sub(elapsed));
             }
         }
         let core = Core {
@@ -154,6 +150,7 @@ impl Server {
             last_write: None,
             clock,
             last_step: Step::Wait,
+            catch_up_at: catch_up.map(|_| now),
             settled: None,
             force_at: Some(now + settings.force_after),
             commands: commands.clone(),
@@ -198,6 +195,7 @@ struct Core {
     last_write: Option<Instant>,
     clock: Clock,
     last_step: Step,
+    catch_up_at: Option<Instant>,
     settled: Option<u32>,
     force_at: Option<Instant>,
     commands: Sender<Command>,
@@ -384,16 +382,21 @@ impl Core {
         }
     }
 
-    fn settled_floor(&self, wall_ms: u64) -> u32 {
+    fn settled_floor(&self, wall_ms: u64, now: Instant) -> u32 {
         let cache_age_ms = u64::try_from(MAX_CACHE_AGE.as_millis()).unwrap_or(u64::MAX);
         self.vault
             .catch_up()
-            .filter(|record| wall_ms < record.wall_ms.saturating_add(cache_age_ms))
+            .filter(|record| {
+                wall_ms < record.wall_ms.saturating_add(cache_age_ms)
+                    || self
+                        .catch_up_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < MAX_CACHE_AGE)
+            })
             .map_or(self.vault.day(), |record| record.from_day)
     }
 
     async fn settle(&mut self, day: u32) -> Answer {
-        let floor = self.settled_floor(rt::wall_ms());
+        let floor = self.settled_floor(rt::wall_ms(), rt::now());
         let day = day.min(floor.saturating_sub(1));
         self.settled = Some(self.settled.map_or(day, |known| known.max(day)));
         if self.force_at.is_some() {
@@ -594,8 +597,9 @@ impl Core {
         let step = self.clock.step(day, wall_day, now);
         match step {
             Step::Move => {
-                let result = if day.checked_add(1).is_some_and(|next| wall_day > next) {
-                    let from_day = self.settled_floor(wall_ms).min(day);
+                let catch_up = day.checked_add(1).is_some_and(|next| wall_day > next);
+                let result = if catch_up {
+                    let from_day = self.settled_floor(wall_ms, now).min(day);
                     self.vault
                         .catch_up_day(self.settled, false, CatchUp { from_day, wall_ms })
                         .await
@@ -604,6 +608,9 @@ impl Core {
                 };
                 if result.is_ok() {
                     self.clock.moved(now);
+                    if catch_up {
+                        self.catch_up_at = Some(now);
+                    }
                     self.force_at = Some(now + self.settings.force_after);
                     self.last_write = Some(now);
                     self.stats.borrow_mut().days += 1;

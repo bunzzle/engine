@@ -15,7 +15,7 @@ pub enum Step {
 pub struct Clock {
     hold: Duration,
     sighting: Option<Sighting>,
-    last_move: Option<Instant>,
+    gap_end: Option<Instant>,
 }
 
 struct Sighting {
@@ -29,7 +29,7 @@ impl Clock {
         Self {
             hold,
             sighting: None,
-            last_move: None,
+            gap_end: None,
         }
     }
 
@@ -62,9 +62,7 @@ impl Clock {
             last_seen: now,
         });
         if now.saturating_duration_since(first_seen) < self.hold
-            || self
-                .last_move
-                .is_some_and(|since| now.saturating_duration_since(since) < MIN_GAP)
+            || self.gap_end.is_some_and(|end| now < end)
         {
             if wall_day > target {
                 Step::Ahead
@@ -78,6 +76,10 @@ impl Clock {
 
     pub fn moved(&mut self, now: Instant) {
         self.sighting = None;
-        self.last_move = Some(now);
+        self.gap_left(now, MIN_GAP);
+    }
+
+    pub fn gap_left(&mut self, now: Instant, left: Duration) {
+        self.gap_end = Some(now + left);
     }
 }
