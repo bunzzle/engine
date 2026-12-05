@@ -210,9 +210,19 @@ fn shred_waits_for_settled_days_and_force_wins() {
         }
         assert_eq!(vault.day(), 103);
         assert!(vault.unwrap(1, 1, &old).is_ok());
-        assert!(!vault.shred(Some(99), false).await.expect("shred"));
+        assert!(
+            !vault
+                .shred(Some(99), false, vault.day())
+                .await
+                .expect("shred")
+        );
         assert!(vault.unwrap(1, 1, &old).is_ok());
-        assert!(vault.shred(Some(100), false).await.expect("shred"));
+        assert!(
+            vault
+                .shred(Some(100), false, vault.day())
+                .await
+                .expect("shred")
+        );
         assert_eq!(vault.unwrap(1, 1, &old).err(), Some(Error::Gone));
         vault.new_day(None, true).await.expect("forced day");
         let later = vault.keys(1, 1).expect("keys");
@@ -256,7 +266,7 @@ fn search_keys_cover_kept_event_days_and_follow_the_ratchet() {
                 .iter()
                 .all(|(day, key)| all.iter().any(|d| d.0 == *day && d.1 != *key))
         );
-        assert!(vault.shred(None, true).await.expect("shred"));
+        assert!(vault.shred(None, true, vault.day()).await.expect("shred"));
         let shredded = search_days(&vault, 2);
         assert_eq!(
             shredded.iter().map(|d| d.0).collect::<Vec<_>>(),
@@ -645,7 +655,12 @@ fn retention_decrease_waits_two_days_before_shredding() {
             vault.new_day(None, true).await.expect("new day");
         }
         vault.set_retention(1, 1, 1).await.expect("decrease");
-        assert!(!vault.shred(None, true).await.expect("shred on day 102"));
+        assert!(
+            !vault
+                .shred(None, true, vault.day())
+                .await
+                .expect("shred on day 102")
+        );
         assert_eq!(vault.listed()[0].oldest, 100);
         assert!(vault.unwrap(1, 1, &wrap).is_ok());
         vault.new_day(None, true).await.expect("day 103");
@@ -880,7 +895,7 @@ async fn script(log: Rc<RefCell<Vec<Ack>>>) {
         17,
         *vault.keys(17, 1).expect("durable").data.expose(),
     ));
-    if vault.shred(None, true).await.is_err() {
+    if vault.shred(None, true, vault.day()).await.is_err() {
         return;
     }
     push(Ack::Oldest(1, 101));

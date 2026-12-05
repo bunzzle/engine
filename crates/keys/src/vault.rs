@@ -495,7 +495,7 @@ impl Vault {
         self.check()?;
         self.state.day += 1;
         self.chains.borrow_mut().clear();
-        self.advance(settled, force);
+        self.advance(settled, force, self.state.day);
         self.rotate().await
     }
 
@@ -511,9 +511,14 @@ impl Vault {
         self.new_day(settled, force).await
     }
 
-    pub async fn shred(&mut self, settled: Option<u32>, force: bool) -> Result<bool, Error> {
+    pub async fn shred(
+        &mut self,
+        settled: Option<u32>,
+        force: bool,
+        floor: u32,
+    ) -> Result<bool, Error> {
         self.check()?;
-        let (shredded, retention_changed) = self.advance(settled, force);
+        let (shredded, retention_changed) = self.advance(settled, force, floor);
         if shredded {
             self.chains.borrow_mut().clear();
             self.rotate().await?;
@@ -523,7 +528,7 @@ impl Vault {
         Ok(shredded)
     }
 
-    fn advance(&mut self, settled: Option<u32>, force: bool) -> (bool, bool) {
+    fn advance(&mut self, settled: Option<u32>, force: bool, floor: u32) -> (bool, bool) {
         let day = self.state.day;
         let mut shredded = false;
         let mut retention_changed = false;
@@ -538,7 +543,7 @@ impl Vault {
             }
             let target = day.saturating_sub(u32::from(entry.retention));
             let allowed = if force {
-                target
+                target.min(floor)
             } else {
                 settled.map_or(entry.oldest, |settled| {
                     target.min(settled.saturating_add(1))

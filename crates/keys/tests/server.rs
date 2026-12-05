@@ -775,6 +775,148 @@ fn catch_up_wall_jump_and_restart_cannot_shred_a_young_cached_day() {
 }
 
 #[test]
+fn forced_shred_after_a_restart_wall_jump_keeps_a_young_cached_day() {
+    let driver = catch_up_wall_jump_driver();
+    let clock = Rc::clone(&driver);
+    let settings = Settings {
+        tick: Duration::from_secs(60),
+        day_hold: Duration::from_secs(122),
+        ..Settings::default()
+    };
+    let (unwrap, cache_age_at_restart, wall_start_ms) = run(&driver, async move {
+        let (_, _, unwrap, cached_at) = cache_before_catch_up(&clock, settings).await;
+        (
+            unwrap,
+            rt::now().saturating_duration_since(cached_at),
+            rt::wall_ms(),
+        )
+    });
+
+    let config = Config {
+        wall_start_ms,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(20, config, driver.crash()));
+    run(&driver, async move {
+        let vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        assert_eq!(vault.day(), DAY + 1);
+        let server = serve_vault(vault, settings).await;
+        let client = client().await;
+        sleep(settings.day_hold + 2 * settings.tick).await;
+        assert_eq!(day(&client).await, DAY + 2);
+        assert_eq!(server.stats().days, 1);
+
+        sleep(settings.force_after + settings.tick).await;
+        let age = cache_age_at_restart + rt::now().saturating_duration_since(Instant::default());
+        assert!(age < MAX_CACHE_AGE, "cache age {age:?}");
+        eprintln!(
+            "cache age {age:?}, forced {}, days {}",
+            server.stats().forced,
+            server.stats().days
+        );
+        match client.call(&unwrap).await.expect("unwrap") {
+            Answer::Key(_) => {}
+            Answer::Refused(error) => {
+                panic!("day DAY shredded while a ring cached it {age:?} ago: {error:?}")
+            }
+            _ => panic!("expected a key"),
+        }
+    });
+}
+
+#[test]
+fn same_host_jump_and_restart_force_shreds_a_day_a_fresh_ring_seals_with() {
+    let settings = Settings {
+        tick: Duration::from_secs(60),
+        day_hold: Duration::from_secs(122),
+        ..Settings::default()
+    };
+    let fetch_wall = u64::from(DAY + 2) * 86_400_000 + 3_600_000;
+    let config = Config {
+        wall_start_ms: fetch_wall,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::new(31, config));
+    let clock = Rc::clone(&driver);
+    let (unwrap, cache_age_at_restart, wall_start_ms) = run(&driver, async move {
+        let mut vault = Vault::init(Path::new(DIR), DAY - 1).await.expect("init");
+        vault.create(2, 1, 1).expect("create older tenant");
+        vault.new_day(None, false).await.expect("new day");
+        let server = serve_vault(vault, settings).await;
+        let client = client().await;
+        let ring = Ring::new(
+            Rc::new(|| Box::pin(async { Ok(Client::new(TcpStream::connect(addr()).await?)) })),
+            RingSettings {
+                slow: 2 * settings.tick,
+                ..RingSettings::new(1)
+            },
+        );
+        ring.create(1, 1, 1).await.expect("create");
+        let cached = ring.sealing(1, 1).await.expect("sealing");
+        let cached_at = rt::now();
+        assert_eq!(cached.day, DAY);
+        let wrap = seal_batch(&cached.today, 1, 1, DAY, 0, 7, &Secret::new([9; 32])).expect("wrap");
+        sleep(settings.day_hold + 2 * settings.tick).await;
+        assert_eq!(day(&client).await, DAY + 1);
+        assert_eq!(server.stats().days, 1);
+        assert_eq!(
+            ring.sealing(1, 1).await.expect("sealing after move").day,
+            DAY
+        );
+        clock.jump_wall_clock(20 * 3_600_000);
+        assert_eq!(keys::wall_day(), DAY + 2);
+        (
+            Request::Unwrap {
+                tenant: 1,
+                batch: 7,
+                wrap,
+            },
+            rt::now().saturating_duration_since(cached_at),
+            rt::wall_ms(),
+        )
+    });
+
+    let config = Config {
+        wall_start_ms,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(32, config, driver.crash()));
+    let clock = Rc::clone(&driver);
+    run(&driver, async move {
+        let vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        assert_eq!(vault.day(), DAY + 1);
+        let server = serve_vault(vault, settings).await;
+        let client = client().await;
+        sleep(settings.day_hold + 2 * settings.tick).await;
+        assert_eq!(day(&client).await, DAY + 2);
+        clock.jump_wall_clock(-20 * 3_600_000);
+        sleep(settings.force_after + settings.tick).await;
+        let age = cache_age_at_restart + rt::now().saturating_duration_since(Instant::default());
+        let age_ms = u64::try_from(age.as_millis()).expect("age");
+        assert!(age < MAX_CACHE_AGE, "ring cache age {age:?}");
+        assert_eq!(
+            keys::wall_day(),
+            DAY + 2,
+            "ring wall day is still its read day"
+        );
+        assert!(
+            fetch_wall + age_ms < u64::from(DAY + 3) * 86_400_000,
+            "projected day is still the read day"
+        );
+        assert_eq!(server.stats().forced, 1);
+        match client.call(&unwrap).await.expect("unwrap") {
+            Answer::Key(_) => {}
+            Answer::Refused(error) => {
+                panic!(
+                    "forced shred took DAY while a same-host ring {age:?} old seals with it: {error:?}"
+                )
+            }
+            _ => panic!("expected a key"),
+        }
+    });
+}
+
+#[test]
 fn a_restart_waits_for_the_remainder_of_the_gap_before_catching_up() {
     let record = CatchUp {
         from_day: DAY,

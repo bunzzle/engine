@@ -400,7 +400,11 @@ impl Core {
         let day = day.min(floor.saturating_sub(1));
         self.settled = Some(self.settled.map_or(day, |known| known.max(day)));
         if self.force_at.is_some() {
-            match self.vault.shred(self.settled, false).await {
+            match self
+                .vault
+                .shred(self.settled, false, self.vault.day())
+                .await
+            {
                 Ok(true) => self.audit.note(Op::Shred, 0, 0, self.vault.day()),
                 Ok(false) => {}
                 Err(error) => return self.refused(error),
@@ -624,7 +628,8 @@ impl Core {
         self.last_step = step;
         if self.force_at.is_some_and(|at| now >= at) {
             self.force_at = None;
-            if let Ok(true) = self.vault.shred(self.settled, true).await {
+            let floor = self.settled_floor(wall_ms, now);
+            if let Ok(true) = self.vault.shred(self.settled, true, floor).await {
                 self.stats.borrow_mut().forced += 1;
                 self.audit.note(Op::Forced, 0, 0, self.vault.day());
             }
