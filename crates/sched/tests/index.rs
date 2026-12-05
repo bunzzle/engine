@@ -4722,12 +4722,13 @@ async fn step_back_after_shredding_cached_batch(keyring: &Keyring, clock: &SimDr
         .await,
         Ok(Answer::Done)
     ));
+
+    sleep(Duration::from_hours(48)).await;
     assert!(matches!(
         ring.call(&Request::Settled { day: wrap.day }).await,
         Ok(Answer::Done)
     ));
 
-    sleep(Duration::from_hours(48)).await;
     let working = ring.fresh(1, 1).await.expect("read vault floor");
     assert_eq!(working.oldest, wrap.day + 1);
     clock.jump_wall_clock(-48 * 3_600_000);
@@ -6525,9 +6526,17 @@ fn settled_waits_for_live_and_sealing_mail_on_every_core() {
             .recipient(&mut draft, "held@example.org")
             .await
             .expect("recipient");
-        drop(nodes[1].sealing(&mut draft, other).await.expect("sealing"));
+        let draft_day = {
+            let mut sealing = nodes[1].sealing(&mut draft, other).await.expect("sealing");
+            sealing
+                .head(HeadClear::default(), u64::MAX / 2, b"", b"")
+                .expect("head")
+                .clear
+                .day
+        };
+        assert!(draft_day < today);
         sleep(Duration::from_secs(61)).await;
-        assert_eq!(nodes[0].sched().settled_low(), Some(day));
+        assert_eq!(nodes[0].sched().settled_low(), Some(draft_day));
         drop(draft);
         sleep(Duration::from_secs(61)).await;
         assert_eq!(nodes[0].sched().settled_low(), Some(today));
