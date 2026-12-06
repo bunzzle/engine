@@ -3610,3 +3610,98 @@ fn dropping_the_last_hook_call_clears_the_entry_and_leaves_no_cached_secret() {
         .expect("cancelled hook calls timed out");
     });
 }
+
+fn stale_ring_after_catch_up(send_settled: bool) -> Result<Secret<32>, Error> {
+    let mut config = quiet();
+    config.wall_start_ms = u64::from(DAY + 2) * DAY_MS as u64 + 3_600_000;
+    let driver = Rc::new(SimDriver::new(77, config));
+    run(&driver, async move {
+        let vault_settings = Settings {
+            tick: Duration::from_secs(60),
+            day_hold: Duration::from_secs(122),
+            ..Settings::default()
+        };
+        let server = serve_with_settings("/a", 1, vault_settings).await;
+        let ring = Ring::new(hosts(&[1]).0, settings());
+        let client = Client::new(TcpStream::connect(at(1)).await.expect("connect"));
+        let create = Request::Create {
+            tenant: 4,
+            generation: 1,
+            retention: 1,
+        };
+        assert!(matches!(
+            client.call(&create).await.expect("create"),
+            Answer::Keys { .. }
+        ));
+        assert_eq!(wall_day(), DAY + 2);
+
+        sleep(Duration::from_secs(60)).await;
+        let fetched = ring.sealing(4, 1).await.expect("sealing before the move");
+        assert_eq!(fetched.day, DAY);
+        assert_eq!(server.stats().days, 0);
+
+        rt::timeout(Duration::from_mins(10), async {
+            while server.stats().days < 1 {
+                sleep(Duration::from_secs(10)).await;
+            }
+        })
+        .await
+        .expect("first catch-up move timed out");
+        assert_eq!(server.stats().days, 1, "catch-up move to DAY + 1");
+        assert_eq!(wall_day(), DAY + 2);
+        let moved_at = rt::now();
+
+        if send_settled {
+            let settled = Request::Settled {
+                day: wall_day() - 1,
+            };
+            assert!(matches!(ring.call(&settled).await, Ok(Answer::Done)));
+        }
+
+        let working = ring.sealing(4, 1).await.expect("sealing after the move");
+        let mut batches = Batches::new(BatchSettings::default());
+        let batch = batches.seal(&working, 0, 7, rt::now()).expect("seal");
+        assert_eq!(
+            batch.day, DAY,
+            "new mail sealed with a day the vault already left"
+        );
+        let wrap = Wrap::decode(&batch.wrap).expect("wrap");
+
+        rt::timeout(Duration::from_hours(21), async {
+            while server.stats().days < 2 {
+                sleep(Duration::from_mins(1)).await;
+            }
+        })
+        .await
+        .expect("second catch-up move timed out");
+        let since_first_move = rt::now().saturating_duration_since(moved_at);
+        assert!(
+            since_first_move < Duration::from_hours(21),
+            "second move just happened"
+        );
+        assert_eq!(server.stats().forced, 0);
+        let answer = ring
+            .call(&Request::Unwrap {
+                tenant: 4,
+                batch: 7,
+                wrap,
+            })
+            .await
+            .expect("unwrap");
+        match answer {
+            Answer::Key(key) => Ok(key),
+            Answer::Refused(error) => Err(error),
+            _ => panic!("unexpected answer"),
+        }
+    })
+}
+
+#[test]
+fn without_settled_a_stale_ring_key_lives_until_the_forced_deadline() {
+    assert!(stale_ring_after_catch_up(false).is_ok());
+}
+
+#[test]
+fn a_settled_report_after_a_catch_up_move_keeps_the_day_a_stale_ring_seals_with() {
+    assert_eq!(stale_ring_after_catch_up(true).err(), None);
+}

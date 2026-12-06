@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::time::Duration;
 
 use rt::Instant;
@@ -16,7 +15,7 @@ pub enum Step {
 pub struct Clock {
     hold: Duration,
     sighting: Option<Sighting>,
-    last_move: Option<Instant>,
+    gap_end: Option<Instant>,
 }
 
 struct Sighting {
@@ -30,23 +29,27 @@ impl Clock {
         Self {
             hold,
             sighting: None,
-            last_move: None,
+            gap_end: None,
         }
     }
 
     pub fn step(&mut self, day: u32, wall_day: u32, now: Instant) -> Step {
-        if day.checked_add(1) != Some(wall_day) {
+        if wall_day <= day {
             self.sighting = None;
-            return match wall_day.cmp(&day) {
-                Ordering::Less => Step::Behind,
-                Ordering::Equal => Step::Wait,
-                Ordering::Greater => Step::Ahead,
+            return if wall_day < day {
+                Step::Behind
+            } else {
+                Step::Wait
             };
         }
+        let Some(target) = day.checked_add(1) else {
+            self.sighting = None;
+            return Step::Ahead;
+        };
 
         let first_seen = match &self.sighting {
             Some(seen)
-                if seen.day == wall_day
+                if seen.day == target
                     && now.saturating_duration_since(seen.last_seen) <= self.hold / 2 =>
             {
                 seen.first_seen
@@ -54,16 +57,18 @@ impl Clock {
             _ => now,
         };
         self.sighting = Some(Sighting {
-            day: wall_day,
+            day: target,
             first_seen,
             last_seen: now,
         });
         if now.saturating_duration_since(first_seen) < self.hold
-            || self
-                .last_move
-                .is_some_and(|last| now.saturating_duration_since(last) < MIN_GAP)
+            || self.gap_end.is_some_and(|end| now < end)
         {
-            Step::Wait
+            if wall_day > target {
+                Step::Ahead
+            } else {
+                Step::Wait
+            }
         } else {
             Step::Move
         }
@@ -71,6 +76,10 @@ impl Clock {
 
     pub fn moved(&mut self, now: Instant) {
         self.sighting = None;
-        self.last_move = Some(now);
+        self.gap_left(now, MIN_GAP);
+    }
+
+    pub fn gap_left(&mut self, now: Instant, left: Duration) {
+        self.gap_end = Some(now + left);
     }
 }

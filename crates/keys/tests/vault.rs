@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crypto::{Secret, ratchet, seal_batch, search_key};
 use keys::file::{self, Master};
-use keys::{Clock, EVENT_DAYS, Error, MIN_GAP, MODE, State, Step, Vault};
+use keys::{CatchUp, Clock, EVENT_DAYS, Error, MIN_GAP, MODE, State, Step, Vault};
 use rt::sim::{Config, Disk, SimDriver, check};
 use rt::{Runtime, sleep, spawn, timeout};
 
@@ -98,6 +98,37 @@ fn state_survives_a_restart() {
 }
 
 #[test]
+fn catch_up_day_survives_a_restart() {
+    let catch_up = CatchUp {
+        from_day: 100,
+        wall_ms: 102 * 86_400_000,
+    };
+    let driver = Rc::new(SimDriver::new(1, quiet()));
+    run(&driver, async move {
+        let mut vault = Vault::init(Path::new(DIR), 100).await.expect("init");
+        assert_eq!(vault.catch_up(), None);
+        let invalid = CatchUp {
+            wall_ms: 0,
+            ..catch_up
+        };
+        assert_eq!(
+            vault.catch_up_day(None, false, invalid).await,
+            Err(Error::Corrupt("catch up"))
+        );
+        assert_eq!((vault.day(), vault.catch_up()), (100, None));
+        vault
+            .catch_up_day(None, false, catch_up)
+            .await
+            .expect("catch-up day");
+    });
+    let driver = Rc::new(SimDriver::with_disk(2, quiet(), driver.crash()));
+    run(&driver, async move {
+        let vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        assert_eq!((vault.day(), vault.catch_up()), (101, Some(catch_up)));
+    });
+}
+
+#[test]
 fn keys_wait_until_durable_and_create_is_idempotent() {
     let driver = Rc::new(SimDriver::with_disk(3, quiet(), fresh(3)));
     run(&driver, async {
@@ -179,9 +210,19 @@ fn shred_waits_for_settled_days_and_force_wins() {
         }
         assert_eq!(vault.day(), 103);
         assert!(vault.unwrap(1, 1, &old).is_ok());
-        assert!(!vault.shred(Some(99), false).await.expect("shred"));
+        assert!(
+            !vault
+                .shred(Some(99), false, vault.day())
+                .await
+                .expect("shred")
+        );
         assert!(vault.unwrap(1, 1, &old).is_ok());
-        assert!(vault.shred(Some(100), false).await.expect("shred"));
+        assert!(
+            vault
+                .shred(Some(100), false, vault.day())
+                .await
+                .expect("shred")
+        );
         assert_eq!(vault.unwrap(1, 1, &old).err(), Some(Error::Gone));
         vault.new_day(None, true).await.expect("forced day");
         let later = vault.keys(1, 1).expect("keys");
@@ -225,7 +266,7 @@ fn search_keys_cover_kept_event_days_and_follow_the_ratchet() {
                 .iter()
                 .all(|(day, key)| all.iter().any(|d| d.0 == *day && d.1 != *key))
         );
-        assert!(vault.shred(None, true).await.expect("shred"));
+        assert!(vault.shred(None, true, vault.day()).await.expect("shred"));
         let shredded = search_days(&vault, 2);
         assert_eq!(
             shredded.iter().map(|d| d.0).collect::<Vec<_>>(),
@@ -536,19 +577,32 @@ fn format_three_state(schedule: [(u16, u32); 2]) -> Vec<u8> {
     bytes
 }
 
+fn format_four_state(schedule: [(u16, u32); 2], from_day: u32, wall_ms: u64) -> Vec<u8> {
+    let prior = format_three_state(schedule);
+    let mut bytes = prior[..57].to_vec();
+    bytes[0] = 4;
+    bytes.extend_from_slice(&from_day.to_le_bytes());
+    bytes.extend_from_slice(&wall_ms.to_le_bytes());
+    bytes.extend_from_slice(&prior[57..]);
+    bytes
+}
+
 #[test]
 fn retention_state_format_two_migrates_without_pending_decreases() {
     let state = State::decode(&format_two_state()).expect("decode format 2");
+    assert_eq!(state.catch_up, None);
     let encoded = state.encode();
-    assert_eq!(encoded[0], 3, "encoded state version");
-    assert_eq!(&encoded[..], format_three_state([(0, 0), (0, 0)]));
+    assert_eq!(encoded[0], 4, "encoded state version");
+    assert_eq!(&encoded[..], format_four_state([(0, 0), (0, 0)], 0, 0));
 }
 
 #[test]
 fn retention_state_format_three_refuses_corrupt_or_truncated_entries() {
-    let bytes = format_three_state([(5, 102), (0, 0)]);
+    let schedule = [(5, 102), (0, 0)];
+    let bytes = format_three_state(schedule);
     let state = State::decode(&bytes).expect("decode valid format 3");
-    assert_eq!(&state.encode()[..], bytes);
+    assert_eq!(state.catch_up, None);
+    assert_eq!(&state.encode()[..], format_four_state(schedule, 0, 0));
     assert_eq!(
         State::decode(&bytes[..bytes.len() - 1]).err(),
         Some(Error::Corrupt("state length"))
@@ -556,6 +610,25 @@ fn retention_state_format_three_refuses_corrupt_or_truncated_entries() {
     for invalid in [(0, 102), (5, 0), (60, 102), (3661, 102)] {
         let corrupt = format_three_state([(5, 102), invalid]);
         assert!(State::decode(&corrupt).is_err(), "schedule {invalid:?}");
+    }
+}
+
+#[test]
+fn catch_up_state_format_four_refuses_invalid_records() {
+    let schedule = [(5, 102), (0, 0)];
+    for (from_day, wall_ms) in [(101, 102 * 86_400_000), (100, 0)] {
+        let corrupt = format_four_state(schedule, from_day, wall_ms);
+        assert_eq!(
+            State::decode(&corrupt).err(),
+            Some(Error::Corrupt("catch up"))
+        );
+    }
+    for from_day in [0, 100] {
+        let wall_ms = 102 * 86_400_000;
+        let bytes = format_four_state(schedule, from_day, wall_ms);
+        let state = State::decode(&bytes).expect("decode valid format 4");
+        assert_eq!(state.catch_up, Some(CatchUp { from_day, wall_ms }));
+        assert_eq!(&state.encode()[..], bytes);
     }
 }
 
@@ -582,7 +655,12 @@ fn retention_decrease_waits_two_days_before_shredding() {
             vault.new_day(None, true).await.expect("new day");
         }
         vault.set_retention(1, 1, 1).await.expect("decrease");
-        assert!(!vault.shred(None, true).await.expect("shred on day 102"));
+        assert!(
+            !vault
+                .shred(None, true, vault.day())
+                .await
+                .expect("shred on day 102")
+        );
         assert_eq!(vault.listed()[0].oldest, 100);
         assert!(vault.unwrap(1, 1, &wrap).is_ok());
         vault.new_day(None, true).await.expect("day 103");
@@ -694,6 +772,62 @@ fn clock_moves_one_day_at_a_time() {
 }
 
 #[test]
+fn a_clock_seeded_with_a_move_waits_a_minimum_gap_before_catching_up() {
+    let start = rt::Instant::default() + MIN_GAP;
+    let hold = Duration::from_secs(5);
+    let second = Duration::from_secs(1);
+    let mut clock = Clock::new(hold);
+    clock.moved(start);
+    for offset in [0, 2, 4, 5] {
+        assert_eq!(clock.step(100, 102, start + offset * second), Step::Ahead);
+    }
+    for offset in [7, 5, 3, 1] {
+        let sample = start + MIN_GAP.saturating_sub(offset * second);
+        assert_eq!(clock.step(100, 102, sample), Step::Ahead);
+    }
+    assert_eq!(clock.step(100, 102, start + MIN_GAP), Step::Move);
+}
+
+#[test]
+fn clock_catches_up_one_day_at_a_time() {
+    let start = rt::Instant::default();
+    let hold = Duration::from_secs(5);
+    let second = Duration::from_secs(1);
+    let mut clock = Clock::new(hold);
+    for offset in [0, 2, 4] {
+        assert_eq!(clock.step(100, 102, start + offset * second), Step::Ahead);
+    }
+    let first_move = start + hold;
+    assert_eq!(clock.step(100, 102, first_move), Step::Move);
+    clock.moved(first_move);
+
+    let second_move = first_move + MIN_GAP;
+    for offset in [7, 5, 3, 1] {
+        let sample = first_move + MIN_GAP.saturating_sub(offset * second);
+        assert_eq!(clock.step(101, 102, sample), Step::Wait);
+    }
+    assert_eq!(clock.step(101, 102, second_move), Step::Move);
+    clock.moved(second_move);
+    assert_eq!(clock.step(102, 102, second_move), Step::Wait);
+}
+
+#[test]
+fn clock_catches_up_without_restarting_the_hold_at_midnight() {
+    let start = rt::Instant::default();
+    let hold = Duration::from_secs(5);
+    let second = Duration::from_secs(1);
+    let mut clock = Clock::new(hold);
+    for offset in [0, 2, 4] {
+        assert_eq!(clock.step(100, 101, start + offset * second), Step::Wait);
+    }
+    assert_eq!(
+        clock.step(100, 102, start + hold.saturating_sub(second / 2)),
+        Step::Ahead
+    );
+    assert_eq!(clock.step(100, 102, start + hold), Step::Move);
+}
+
+#[test]
 fn clock_restarts_the_hold_after_a_gap_between_samples() {
     let start = rt::Instant::default();
     let hold = Duration::from_secs(5);
@@ -761,7 +895,7 @@ async fn script(log: Rc<RefCell<Vec<Ack>>>) {
         17,
         *vault.keys(17, 1).expect("durable").data.expose(),
     ));
-    if vault.shred(None, true).await.is_err() {
+    if vault.shred(None, true, vault.day()).await.is_err() {
         return;
     }
     push(Ack::Oldest(1, 101));

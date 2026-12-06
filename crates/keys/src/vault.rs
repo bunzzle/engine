@@ -10,7 +10,7 @@ use rt::{Buf, File, OpenOptions};
 
 use crate::file::{self, MASTER, Master};
 use crate::state::{LOWERING_DELAY_DAYS, PendingRetention};
-use crate::{Entry, Error, State};
+use crate::{CatchUp, Entry, Error, State};
 
 pub const VERSION: u8 = 1;
 pub const MAX_RETENTION: u16 = 3660;
@@ -148,6 +148,7 @@ impl Vault {
             day,
             naming: Secret::random()?,
             system: Secret::random()?,
+            catch_up: None,
             tenants: BTreeMap::new(),
         };
         let last = file::seal(&master, 1, &state.encode())?;
@@ -269,6 +270,10 @@ impl Vault {
 
     pub fn day(&self) -> u32 {
         self.state.day
+    }
+
+    pub fn catch_up(&self) -> Option<CatchUp> {
+        self.state.catch_up
     }
 
     pub fn listed(&self) -> Vec<Listed> {
@@ -488,28 +493,76 @@ impl Vault {
 
     pub async fn new_day(&mut self, settled: Option<u32>, force: bool) -> Result<(), Error> {
         self.check()?;
-        self.state.day += 1;
+        let day = self.state.day + 1;
+        if let Some(record) = &mut self.state.catch_up
+            && record.from_day == self.state.day
+        {
+            record.from_day = day;
+        }
+        self.move_day(day, settled, force).await
+    }
+
+    pub async fn catch_up_day(
+        &mut self,
+        settled: Option<u32>,
+        force: bool,
+        catch_up: CatchUp,
+    ) -> Result<(), Error> {
+        self.check()?;
+        let day = self.state.day.checked_add(1).ok_or(Error::Bad)?;
+        self.state.catch_up = Some(catch_up.validate(day)?);
+        self.move_day(day, settled, force).await
+    }
+
+    async fn move_day(&mut self, day: u32, settled: Option<u32>, force: bool) -> Result<(), Error> {
+        self.state.day = day;
         self.chains.borrow_mut().clear();
-        self.advance(settled, force);
+        self.advance(settled, force, day);
         self.rotate().await
     }
 
-    pub async fn shred(&mut self, settled: Option<u32>, force: bool) -> Result<bool, Error> {
+    pub(crate) async fn finish_catch_up(&mut self) -> Result<(), Error> {
         self.check()?;
-        let (shredded, retention_changed) = self.advance(settled, force);
+        if let Some(record) = &mut self.state.catch_up {
+            record.from_day = self.state.day;
+            self.dirty = true;
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn shred(
+        &mut self,
+        settled: Option<u32>,
+        force: bool,
+        floor: u32,
+    ) -> Result<bool, Error> {
+        let (shredded, _) = self.shred_progress(settled, force, floor).await?;
+        Ok(shredded)
+    }
+
+    pub(crate) async fn shred_progress(
+        &mut self,
+        settled: Option<u32>,
+        force: bool,
+        floor: u32,
+    ) -> Result<(bool, bool), Error> {
+        self.check()?;
+        let (shredded, retention_changed, capped) = self.advance(settled, force, floor);
         if shredded {
             self.chains.borrow_mut().clear();
             self.rotate().await?;
         } else if retention_changed {
             self.flush().await?;
         }
-        Ok(shredded)
+        Ok((shredded, capped))
     }
 
-    fn advance(&mut self, settled: Option<u32>, force: bool) -> (bool, bool) {
+    fn advance(&mut self, settled: Option<u32>, force: bool, floor: u32) -> (bool, bool, bool) {
         let day = self.state.day;
         let mut shredded = false;
         let mut retention_changed = false;
+        let mut capped = false;
         for entry in self.state.tenants.values_mut() {
             if let Some(pending) = entry.pending_retention
                 && day >= pending.effective_day
@@ -521,7 +574,7 @@ impl Vault {
             }
             let target = day.saturating_sub(u32::from(entry.retention));
             let allowed = if force {
-                target
+                target.min(floor)
             } else {
                 settled.map_or(entry.oldest, |settled| {
                     target.min(settled.saturating_add(1))
@@ -532,8 +585,9 @@ impl Vault {
                 entry.oldest = allowed;
                 shredded = true;
             }
+            capped |= force && entry.oldest < target;
         }
-        (shredded, retention_changed)
+        (shredded, retention_changed, capped)
     }
 
     fn check(&self) -> Result<(), Error> {
