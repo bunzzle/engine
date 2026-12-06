@@ -917,6 +917,200 @@ fn same_host_jump_and_restart_force_shreds_a_day_a_fresh_ring_seals_with() {
 }
 
 #[test]
+fn nightly_restarts_with_an_old_catch_up_record_still_force_shred() {
+    let settings = Settings {
+        tick: Duration::from_secs(60),
+        day_hold: Duration::from_secs(122),
+        ..Settings::default()
+    };
+    let day_ms = 86_400_000u64;
+    let hour_ms = 3_600_000u64;
+    let config = Config {
+        wall_start_ms: u64::from(DAY) * day_ms + 20 * hour_ms,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::new(71, config));
+    let unwrap = run(&driver, async move {
+        let mut vault = Vault::init(Path::new(DIR), DAY - 3).await.expect("init");
+        vault.create(1, 1, 1).expect("create");
+        vault.flush().await.expect("flush");
+        let record = CatchUp {
+            from_day: DAY - 3,
+            wall_ms: u64::from(DAY - 1) * day_ms,
+        };
+        vault
+            .catch_up_day(None, false, record)
+            .await
+            .expect("old catch-up");
+        vault.new_day(None, true).await.expect("day");
+        let keys = vault.keys(1, 1).expect("keys");
+        assert_eq!(keys.day, DAY - 1);
+        let wrap =
+            seal_batch(&keys.today, 1, 1, DAY - 1, 0, 7, &Secret::new([9; 32])).expect("wrap");
+        vault.new_day(None, true).await.expect("day");
+        assert_eq!(vault.day(), DAY);
+        assert_eq!(vault.keys(1, 1).expect("keys").oldest, DAY - 1);
+        Request::Unwrap {
+            tenant: 1,
+            batch: 7,
+            wrap,
+        }
+    });
+    let mut disk = driver.crash();
+    let mut forced = 0;
+    let mut readable = true;
+    for night in 0..3u32 {
+        let config = Config {
+            wall_start_ms: u64::from(DAY + night) * day_ms + 20 * hour_ms,
+            ..quiet()
+        };
+        let driver = Rc::new(SimDriver::with_disk(72 + u64::from(night), config, disk));
+        let unwrap = unwrap.clone();
+        let (run_forced, run_readable) = run(&driver, async move {
+            let vault = Vault::open(Path::new(DIR)).await.expect("open");
+            assert_eq!(vault.day(), DAY + night);
+            assert!(vault.catch_up().is_some());
+            let server = serve_vault(vault, settings).await;
+            let client = client().await;
+            sleep(Duration::from_hours(23)).await;
+            assert_eq!(day(&client).await, DAY + night + 1);
+            let readable = matches!(client.call(&unwrap).await.expect("unwrap"), Answer::Key(_));
+            (server.stats().forced, readable)
+        });
+        eprintln!(
+            "night {night}: vault day {}, forced {run_forced}, day DAY-1 readable {run_readable}",
+            DAY + night + 1
+        );
+        forced += run_forced;
+        readable = run_readable;
+        disk = driver.crash();
+    }
+    assert!(
+        !readable && forced > 0,
+        "retention 1: day DAY-1 still readable on day DAY+3 after {forced} forced shreds"
+    );
+}
+
+#[test]
+fn nightly_restarts_with_hourly_settled_still_shred() {
+    let settings = Settings {
+        tick: Duration::from_secs(60),
+        day_hold: Duration::from_secs(122),
+        ..Settings::default()
+    };
+    let day_ms = 86_400_000u64;
+    let hour_ms = 3_600_000u64;
+    let config = Config {
+        wall_start_ms: u64::from(DAY) * day_ms + 20 * hour_ms,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::new(91, config));
+    let unwrap = run(&driver, async move {
+        let mut vault = Vault::init(Path::new(DIR), DAY - 3).await.expect("init");
+        vault.create(1, 1, 1).expect("create");
+        vault.flush().await.expect("flush");
+        let record = CatchUp {
+            from_day: DAY - 3,
+            wall_ms: u64::from(DAY - 1) * day_ms,
+        };
+        vault
+            .catch_up_day(None, false, record)
+            .await
+            .expect("old catch-up");
+        vault.new_day(None, true).await.expect("day");
+        let keys = vault.keys(1, 1).expect("keys");
+        let wrap =
+            seal_batch(&keys.today, 1, 1, DAY - 1, 0, 7, &Secret::new([9; 32])).expect("wrap");
+        vault.new_day(None, true).await.expect("day");
+        Request::Unwrap {
+            tenant: 1,
+            batch: 7,
+            wrap,
+        }
+    });
+    let mut disk = driver.crash();
+    let mut readable = true;
+    for night in 0..3u32 {
+        let config = Config {
+            wall_start_ms: u64::from(DAY + night) * day_ms + 20 * hour_ms,
+            ..quiet()
+        };
+        let driver = Rc::new(SimDriver::with_disk(92 + u64::from(night), config, disk));
+        let unwrap = unwrap.clone();
+        let run_readable = run(&driver, async move {
+            let vault = Vault::open(Path::new(DIR)).await.expect("open");
+            let server = serve_vault(vault, settings).await;
+            let client = client().await;
+            for _ in 0..23 {
+                sleep(Duration::from_hours(1)).await;
+                let today = day(&client).await;
+                let settled = Request::Settled { day: today - 1 };
+                assert!(done(&client.call(&settled).await.expect("settled")));
+            }
+            let _ = server.stats();
+            matches!(client.call(&unwrap).await.expect("unwrap"), Answer::Key(_))
+        });
+        eprintln!("night {night}: day DAY-1 readable {run_readable}");
+        readable = run_readable;
+        disk = driver.crash();
+    }
+    assert!(!readable, "day DAY-1 readable on DAY+3 with hourly settled");
+}
+
+#[test]
+fn forced_shred_waits_for_the_restarted_catch_up_window_to_end() {
+    let (disk, unwrap, record) = batch_before_catch_up_restart();
+    let settings = Settings {
+        tick: Duration::from_secs(60),
+        day_hold: Duration::from_secs(122),
+        ..Settings::default()
+    };
+    let config = Config {
+        wall_start_ms: record.wall_ms + 3_600_000,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(101, config.clone(), disk));
+    run(&driver, async move {
+        let vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        assert_eq!(vault.catch_up(), Some(record));
+        let server = serve_vault(vault, settings).await;
+        let started = rt::now();
+        let client = client().await;
+
+        rt::sleep_until(started + MAX_CACHE_AGE.saturating_sub(settings.tick)).await;
+        assert_eq!(server.stats().forced, 0);
+        assert!(matches!(
+            client.call(&unwrap).await.expect("unwrap before expiry"),
+            Answer::Key(_)
+        ));
+
+        rt::sleep_until(started + MAX_CACHE_AGE + 2 * settings.tick).await;
+        let answer = client.call(&unwrap).await.expect("unwrap after expiry");
+        assert!(
+            matches!(answer, Answer::Refused(Error::Gone)),
+            "forced shred left DAY readable after the cache window expired"
+        );
+        assert_eq!(server.stats().forced, 1);
+        assert_eq!(server.stats().days, 0);
+        assert_eq!(day(&client).await, DAY + 2);
+    });
+
+    let driver = Rc::new(SimDriver::with_disk(102, config, driver.crash()));
+    run(&driver, async move {
+        let vault = Vault::open(Path::new(DIR))
+            .await
+            .expect("reopen after expiry");
+        assert_eq!(
+            vault.catch_up(),
+            Some(CatchUp {
+                from_day: vault.day(),
+                ..record
+            })
+        );
+    });
+}
+
+#[test]
 fn a_restart_waits_for_the_remainder_of_the_gap_before_catching_up() {
     let record = CatchUp {
         from_day: DAY,

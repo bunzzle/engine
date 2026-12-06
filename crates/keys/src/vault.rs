@@ -493,10 +493,13 @@ impl Vault {
 
     pub async fn new_day(&mut self, settled: Option<u32>, force: bool) -> Result<(), Error> {
         self.check()?;
-        self.state.day += 1;
-        self.chains.borrow_mut().clear();
-        self.advance(settled, force, self.state.day);
-        self.rotate().await
+        let day = self.state.day + 1;
+        if let Some(record) = &mut self.state.catch_up
+            && record.from_day == self.state.day
+        {
+            record.from_day = day;
+        }
+        self.move_day(day, settled, force).await
     }
 
     pub async fn catch_up_day(
@@ -508,7 +511,24 @@ impl Vault {
         self.check()?;
         let day = self.state.day.checked_add(1).ok_or(Error::Bad)?;
         self.state.catch_up = Some(catch_up.validate(day)?);
-        self.new_day(settled, force).await
+        self.move_day(day, settled, force).await
+    }
+
+    async fn move_day(&mut self, day: u32, settled: Option<u32>, force: bool) -> Result<(), Error> {
+        self.state.day = day;
+        self.chains.borrow_mut().clear();
+        self.advance(settled, force, day);
+        self.rotate().await
+    }
+
+    pub(crate) async fn finish_catch_up(&mut self) -> Result<(), Error> {
+        self.check()?;
+        if let Some(record) = &mut self.state.catch_up {
+            record.from_day = self.state.day;
+            self.dirty = true;
+            self.flush().await?;
+        }
+        Ok(())
     }
 
     pub async fn shred(
@@ -517,21 +537,32 @@ impl Vault {
         force: bool,
         floor: u32,
     ) -> Result<bool, Error> {
+        let (shredded, _) = self.shred_progress(settled, force, floor).await?;
+        Ok(shredded)
+    }
+
+    pub(crate) async fn shred_progress(
+        &mut self,
+        settled: Option<u32>,
+        force: bool,
+        floor: u32,
+    ) -> Result<(bool, bool), Error> {
         self.check()?;
-        let (shredded, retention_changed) = self.advance(settled, force, floor);
+        let (shredded, retention_changed, capped) = self.advance(settled, force, floor);
         if shredded {
             self.chains.borrow_mut().clear();
             self.rotate().await?;
         } else if retention_changed {
             self.flush().await?;
         }
-        Ok(shredded)
+        Ok((shredded, capped))
     }
 
-    fn advance(&mut self, settled: Option<u32>, force: bool, floor: u32) -> (bool, bool) {
+    fn advance(&mut self, settled: Option<u32>, force: bool, floor: u32) -> (bool, bool, bool) {
         let day = self.state.day;
         let mut shredded = false;
         let mut retention_changed = false;
+        let mut capped = false;
         for entry in self.state.tenants.values_mut() {
             if let Some(pending) = entry.pending_retention
                 && day >= pending.effective_day
@@ -554,8 +585,9 @@ impl Vault {
                 entry.oldest = allowed;
                 shredded = true;
             }
+            capped |= force && entry.oldest < target;
         }
-        (shredded, retention_changed)
+        (shredded, retention_changed, capped)
     }
 
     fn check(&self) -> Result<(), Error> {

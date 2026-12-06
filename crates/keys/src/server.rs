@@ -108,6 +108,11 @@ enum Command {
     Dkim(Finished),
 }
 
+enum ForceShred {
+    At(Instant),
+    Retry,
+}
+
 struct Finished {
     reply: Sender<Answer>,
     id: (u32, u32, u32),
@@ -134,6 +139,9 @@ impl Server {
         let now = rt::now();
         let mut clock = Clock::new(settings.day_hold);
         let catch_up = vault.catch_up();
+        let catch_up_at = catch_up
+            .filter(|record| record.from_day < vault.day())
+            .map(|_| now);
         if let Some(record) = catch_up {
             let elapsed = Duration::from_millis(rt::wall_ms().saturating_sub(record.wall_ms));
             if elapsed < MIN_GAP {
@@ -150,9 +158,9 @@ impl Server {
             last_write: None,
             clock,
             last_step: Step::Wait,
-            catch_up_at: catch_up.map(|_| now),
+            catch_up_at,
             settled: None,
-            force_at: Some(now + settings.force_after),
+            force_shred: Some(ForceShred::At(now + settings.force_after)),
             commands: commands.clone(),
             signers: Signers::new(settings.signers),
             dkim: Cache::new(DKIM_KEYS),
@@ -197,7 +205,7 @@ struct Core {
     last_step: Step,
     catch_up_at: Option<Instant>,
     settled: Option<u32>,
-    force_at: Option<Instant>,
+    force_shred: Option<ForceShred>,
     commands: Sender<Command>,
     signers: Signers,
     dkim: Cache<(u32, u32, u32), DkimEntry>,
@@ -399,7 +407,7 @@ impl Core {
         let floor = self.settled_floor(rt::wall_ms(), rt::now());
         let day = day.min(floor.saturating_sub(1));
         self.settled = Some(self.settled.map_or(day, |known| known.max(day)));
-        if self.force_at.is_some() {
+        if self.force_shred.is_some() {
             match self
                 .vault
                 .shred(self.settled, false, self.vault.day())
@@ -595,6 +603,14 @@ impl Core {
         {
             self.last_write = Some(now);
         }
+        if self
+            .catch_up_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= MAX_CACHE_AGE)
+            && self.vault.finish_catch_up().await.is_ok()
+        {
+            self.catch_up_at = None;
+            self.last_write = Some(now);
+        }
         let wall_ms = rt::wall_ms();
         let wall_day = u32::try_from(wall_ms / DAY_MS).unwrap_or(u32::MAX);
         let day = self.vault.day();
@@ -615,7 +631,9 @@ impl Core {
                     if catch_up {
                         self.catch_up_at = Some(now);
                     }
-                    self.force_at = Some(now + self.settings.force_after);
+                    if !matches!(self.force_shred, Some(ForceShred::Retry)) {
+                        self.force_shred = Some(ForceShred::At(now + self.settings.force_after));
+                    }
                     self.last_write = Some(now);
                     self.stats.borrow_mut().days += 1;
                     self.audit.note(Op::Day, 0, 0, self.vault.day());
@@ -626,12 +644,18 @@ impl Core {
             _ => {}
         }
         self.last_step = step;
-        if self.force_at.is_some_and(|at| now >= at) {
-            self.force_at = None;
+        if self.force_shred.as_ref().is_some_and(|force| match force {
+            ForceShred::At(at) => now >= *at,
+            ForceShred::Retry => true,
+        }) {
+            self.force_shred = None;
             let floor = self.settled_floor(wall_ms, now);
-            if let Ok(true) = self.vault.shred(self.settled, true, floor).await {
-                self.stats.borrow_mut().forced += 1;
-                self.audit.note(Op::Forced, 0, 0, self.vault.day());
+            if let Ok((shredded, capped)) = self.vault.shred_progress(None, true, floor).await {
+                self.force_shred = capped.then_some(ForceShred::Retry);
+                if shredded {
+                    self.stats.borrow_mut().forced += 1;
+                    self.audit.note(Op::Forced, 0, 0, self.vault.day());
+                }
             }
         }
         let _ = self.audit.flush(wall_ms).await;
