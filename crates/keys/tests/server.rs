@@ -1111,6 +1111,169 @@ fn forced_shred_waits_for_the_restarted_catch_up_window_to_end() {
 }
 
 #[test]
+fn a_day_move_restarts_the_forced_shred_deadline_after_a_capped_attempt() {
+    let settings = Settings {
+        tick: Duration::from_secs(60),
+        day_hold: Duration::from_secs(122),
+        ..Settings::default()
+    };
+    let wall_start_ms = u64::from(DAY + 1) * 86_400_000 + 16 * 3_600_000;
+    let driver = Rc::new(SimDriver::new(103, quiet()));
+    let unwrap = run(&driver, async move {
+        let mut vault = Vault::init(Path::new(DIR), DAY - 1).await.expect("init");
+        vault.create(1, 1, 1).expect("create");
+        vault.flush().await.expect("flush");
+        vault
+            .catch_up_day(
+                None,
+                false,
+                CatchUp {
+                    from_day: DAY - 1,
+                    wall_ms: wall_start_ms - 13 * 3_600_000,
+                },
+            )
+            .await
+            .expect("catch-up day");
+        let keys = vault.keys(1, 1).expect("keys");
+        assert_eq!(keys.day, DAY);
+        let wrap = seal_batch(&keys.today, 1, 1, DAY, 0, 7, &Secret::new([9; 32])).expect("wrap");
+        vault.new_day(None, false).await.expect("new day");
+        Request::Unwrap {
+            tenant: 1,
+            batch: 7,
+            wrap,
+        }
+    });
+
+    let config = Config {
+        wall_start_ms,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(104, config, driver.crash()));
+    run(&driver, async move {
+        let vault = Vault::open(Path::new(DIR)).await.expect("reopen");
+        assert_eq!(vault.day(), DAY + 1);
+        let server = serve_vault(vault, settings).await;
+        let started = rt::now();
+        let client = client().await;
+        rt::sleep_until(started + settings.force_after + settings.tick).await;
+        assert_eq!(day(&client).await, DAY + 1);
+        assert_eq!(server.stats().forced, 0);
+
+        rt::sleep_until(started + Duration::from_hours(8)).await;
+        rt::timeout(settings.day_hold + 4 * settings.tick, async {
+            while server.stats().days == 0 {
+                sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("normal day move");
+        let moved_at = rt::now();
+        assert_eq!(day(&client).await, DAY + 2);
+
+        let before_deadline = settings.force_after.saturating_sub(settings.tick);
+        rt::sleep_until(moved_at + before_deadline).await;
+        match client.call(&unwrap).await.expect("unwrap before deadline") {
+            Answer::Key(_) => {}
+            Answer::Refused(error) => {
+                panic!("DAY shredded before the normal move's forced deadline: {error:?}")
+            }
+            _ => panic!("expected a key"),
+        }
+        assert_eq!(server.stats().forced, 0);
+
+        rt::sleep_until(moved_at + settings.force_after + 2 * settings.tick).await;
+        assert_eq!(
+            refused(&client.call(&unwrap).await.expect("unwrap after deadline")),
+            Error::Gone
+        );
+        assert_eq!(server.stats().forced, 1);
+    });
+}
+
+#[test]
+fn an_expired_catch_up_window_stays_closed_after_two_normal_moves_and_restart() {
+    let (disk, _, record) = batch_before_catch_up_restart();
+    let settings = Settings {
+        tick: Duration::from_secs(60),
+        day_hold: Duration::from_secs(122),
+        ..Settings::default()
+    };
+    let config = Config {
+        wall_start_ms: record.wall_ms,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(105, config, disk));
+    let (unwrap, wall_start_ms) = run(&driver, async move {
+        let vault = Vault::open(Path::new(DIR)).await.expect("open");
+        let keys = vault.keys(1, 1).expect("keys");
+        assert_eq!(keys.day, DAY + 2);
+        let wrap =
+            seal_batch(&keys.today, 1, 1, keys.day, 0, 7, &Secret::new([9; 32])).expect("wrap");
+        let unwrap = Request::Unwrap {
+            tenant: 1,
+            batch: 7,
+            wrap,
+        };
+        let server = serve_vault(
+            vault,
+            Settings {
+                force_after: Duration::from_hours(72),
+                ..settings
+            },
+        )
+        .await;
+        let started = rt::now();
+        let client = client().await;
+
+        rt::sleep_until(started + MAX_CACHE_AGE + settings.tick).await;
+        assert_eq!(day(&client).await, DAY + 2);
+        rt::sleep_until(started + Duration::from_hours(48) + settings.day_hold + 2 * settings.tick)
+            .await;
+        assert_eq!(day(&client).await, DAY + 4);
+        assert_eq!(server.stats().days, 2);
+        assert_eq!(server.stats().forced, 0);
+        assert!(matches!(
+            client.call(&unwrap).await.expect("unwrap before restart"),
+            Answer::Key(_)
+        ));
+        (unwrap, rt::wall_ms())
+    });
+
+    let config = Config {
+        wall_start_ms,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::with_disk(106, config, driver.crash()));
+    run(&driver, async move {
+        let vault = Vault::open(Path::new(DIR))
+            .await
+            .expect("reopen after moves");
+        assert_eq!(vault.day(), DAY + 4);
+        assert_eq!(
+            vault.catch_up().expect("catch-up record").wall_ms,
+            record.wall_ms
+        );
+        let server = serve_vault(vault, settings).await;
+        let started = rt::now();
+        let client = client().await;
+        assert!(matches!(
+            client.call(&unwrap).await.expect("unwrap after restart"),
+            Answer::Key(_)
+        ));
+
+        rt::sleep_until(started + settings.force_after + settings.tick).await;
+        let answer = client.call(&unwrap).await.expect("unwrap after deadline");
+        assert!(
+            matches!(answer, Answer::Refused(Error::Gone)),
+            "DAY + 2 still readable after the restarted forced deadline"
+        );
+        assert_eq!(server.stats().days, 0);
+        assert_eq!(server.stats().forced, 1);
+    });
+}
+
+#[test]
 fn a_restart_waits_for_the_remainder_of_the_gap_before_catching_up() {
     let record = CatchUp {
         from_day: DAY,

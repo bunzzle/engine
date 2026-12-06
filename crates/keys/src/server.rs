@@ -631,9 +631,7 @@ impl Core {
                     if catch_up {
                         self.catch_up_at = Some(now);
                     }
-                    if !matches!(self.force_shred, Some(ForceShred::Retry)) {
-                        self.force_shred = Some(ForceShred::At(now + self.settings.force_after));
-                    }
+                    self.force_shred = Some(ForceShred::At(now + self.settings.force_after));
                     self.last_write = Some(now);
                     self.stats.borrow_mut().days += 1;
                     self.audit.note(Op::Day, 0, 0, self.vault.day());
