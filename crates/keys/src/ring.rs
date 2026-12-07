@@ -930,6 +930,10 @@ impl Ring {
         tenant: u32,
         generation: u32,
     ) -> Result<Working, Fault> {
+        self.open_direct(tenant, generation).await
+    }
+
+    pub async fn open_direct(&self, tenant: u32, generation: u32) -> Result<Working, Fault> {
         self.adopt();
         self.live(tenant, generation)?;
         self.read_working_direct(tenant, generation).await

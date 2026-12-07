@@ -3244,6 +3244,411 @@ fn keyring_rechecks_search_keys_after_another_tenant_refetches() {
     search_key_after_step_back(SearchAfterStepBack::OtherTenant);
 }
 
+#[test]
+fn keyring_keeps_a_step_back_seen_only_by_batch_reads() {
+    let clock = tick_gap_clock();
+    let machine = Machine::new(Rc::clone(&clock), 1, Stalls::default());
+    keys_up(&machine, fast_vault_settings());
+    machine.block_on(0, async move {
+        timeout(Duration::from_secs(90), async {
+            keys_listening().await;
+            let stream = Rc::default();
+            let disconnected = Rc::new(Cell::new(false));
+            let keyring = cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected));
+            let (wrap, _) = cached_batch_for_step_back(&keyring, 30).await;
+            let ring = keyring.ring();
+            ring.create(2, 1, 30)
+                .await
+                .expect("cache second tenant keys");
+
+            clock.jump_wall_clock(DAY_MS);
+            keyring
+                .batch_key(1, 1, 0, 7, wrap.clone())
+                .await
+                .expect("batch read sees higher day");
+            clock.jump_wall_clock(-DAY_MS);
+            let opens = ring.stats().opens;
+            keyring
+                .batch_key(1, 1, 0, 7, wrap)
+                .await
+                .expect("batch read confirms step back");
+            assert_eq!(ring.stats().opens, opens + 1);
+            assert!(ring.fresh_policy(2, 1));
+            disconnect_vault(&stream, &disconnected).await;
+            assert_eq!(
+                keyring.search(2, 1).await.err(),
+                Some(KeyError::Unavailable),
+                "batch refetch hid the step back from search"
+            );
+        })
+        .await
+        .expect("batch-only step back check timed out");
+    });
+}
+
+#[test]
+fn keyring_ignores_an_open_started_before_the_search_step_back() {
+    use keys::proto::{Answer, Request};
+
+    let clock = Rc::new(SearchTestClock {
+        driver: tick_gap_clock(),
+        reads_until_jump: Cell::new(None),
+    });
+    Runtime::new(Rc::clone(&clock) as Rc<dyn rt::Driver>).block_on(async move {
+        timeout(Duration::from_secs(15), async {
+            let day = keys::wall_day();
+            let gate = Rc::new(SearchReplyGate::default());
+            let opens = Rc::new(Cell::new(0));
+            let keyring = scripted_search_keyring({
+                let gate = Rc::clone(&gate);
+                let opens = Rc::clone(&opens);
+                move |request| {
+                    let gate = Rc::clone(&gate);
+                    let opens = Rc::clone(&opens);
+                    async move {
+                        if matches!(request, Request::Open { .. }) {
+                            opens.set(opens.get() + 1);
+                            if opens.get() > 1 {
+                                return Answer::Refused(keys::Error::Busy);
+                            }
+                            gate.hold().await;
+                        }
+                        search_keys_answer(day, day, None)
+                    }
+                }
+            })
+            .await;
+            let ring = keyring.ring();
+            ring.create(1, 1, 30).await.expect("cache working keys");
+            clock.driver.jump_wall_clock(DAY_MS);
+            keyring.tick();
+            ring.refresh(1, 1);
+            gate.started.wait().await;
+            clock.driver.jump_wall_clock(-DAY_MS);
+
+            clock.reads_until_jump.set(Some(5));
+            let mut search = keyring.search(1, 1);
+            poll_fn(|cx| {
+                assert!(search.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            clock.reads_until_jump.set(None);
+            gate.release.notify();
+            assert_eq!(
+                search.await.err(),
+                Some(KeyError::Unavailable),
+                "search accepted the Open sent before the step back"
+            );
+            assert_eq!(opens.get(), 2);
+        })
+        .await
+        .expect("pre-step Open check timed out");
+    });
+}
+
+#[test]
+fn keyring_search_uses_the_latest_observed_floor_after_a_step_back() {
+    use keys::proto::Request;
+
+    let clock = tick_gap_clock();
+    Runtime::new(Rc::clone(&clock) as Rc<dyn rt::Driver>).block_on(async move {
+        timeout(Duration::from_secs(15), async {
+            let day = keys::wall_day();
+            let oldest = Rc::new(Cell::new(day));
+            let gate = Rc::new(SearchReplyGate::default());
+            let hold = Rc::new(Cell::new(false));
+            let keyring = scripted_search_keyring({
+                let gate = Rc::clone(&gate);
+                let oldest = Rc::clone(&oldest);
+                let hold = Rc::clone(&hold);
+                move |request| {
+                    let gate = Rc::clone(&gate);
+                    let reply = search_keys_answer(day + 1, oldest.get(), None);
+                    let hold = matches!(request, Request::Open { .. }) && hold.replace(false);
+                    async move {
+                        if hold {
+                            gate.hold().await;
+                        }
+                        reply
+                    }
+                }
+            })
+            .await;
+            let ring = keyring.ring();
+            ring.create(1, 1, 30).await.expect("cache working keys");
+            clock.jump_wall_clock(DAY_MS);
+            keyring.tick();
+            clock.jump_wall_clock(-DAY_MS);
+            let keys = keyring.search(1, 1).await.expect("confirm after step back");
+            assert!(keys.get(day).is_some());
+
+            hold.set(true);
+            ring.refresh(1, 1);
+            gate.started.wait().await;
+            oldest.set(day + 1);
+            ring.create(1, 1, 30).await.expect("update observed floor");
+            gate.release.notify();
+            timeout(Duration::from_secs(1), async {
+                while ring.get(1, 1).is_none_or(|working| working.oldest != day) {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("older working keys were not delivered");
+            assert_eq!(ring.floor(1, 1).expect("floor").oldest, day + 1);
+            let keys = keyring
+                .search(1, 1)
+                .await
+                .expect("search with updated floor");
+            assert!(
+                keys.get(day).is_none(),
+                "search used the old confirmed floor"
+            );
+            assert!(keys.get(day + 1).is_some());
+        })
+        .await
+        .expect("observed search floor check timed out");
+    });
+}
+
+#[test]
+fn keyring_search_accepts_one_good_open_after_a_step_back() {
+    use keys::proto::Answer;
+
+    let clock = tick_gap_clock();
+    Runtime::new(Rc::clone(&clock) as Rc<dyn rt::Driver>).block_on(async move {
+        timeout(Duration::from_secs(15), async {
+            let day = keys::wall_day();
+            let first = Cell::new(true);
+            let keyring = scripted_search_keyring(move |_| {
+                let answer = if first.replace(false) {
+                    search_keys_answer(day, day, None)
+                } else {
+                    Answer::Refused(keys::Error::Busy)
+                };
+                std::future::ready(answer)
+            })
+            .await;
+            keyring.tick();
+            clock.jump_wall_clock(DAY_MS);
+            keyring.tick();
+            clock.jump_wall_clock(-DAY_MS);
+            let result = keyring.search(1, 1).await;
+            assert_eq!(
+                result.as_ref().err(),
+                None,
+                "search lost the first good Open"
+            );
+            assert!(result.expect("search keys").get(day).is_some());
+            assert_eq!(keyring.ring().stats().opens, 1);
+        })
+        .await
+        .expect("single Open check timed out");
+    });
+}
+
+#[test]
+fn keyring_search_refreshes_a_stale_pending_floor_after_a_step_back() {
+    use keys::proto::Request;
+
+    let clock = tick_gap_clock();
+    Runtime::new(Rc::clone(&clock) as Rc<dyn rt::Driver>).block_on(async move {
+        timeout(Duration::from_secs(15), async {
+            let day = keys::wall_day();
+            let keyring = scripted_search_keyring(move |request| {
+                let answer = if matches!(request, Request::Open { .. }) {
+                    search_keys_answer(day + 3, day + 2, None)
+                } else {
+                    search_keys_answer(
+                        day,
+                        day,
+                        Some(keys::PendingRetention {
+                            days: 1,
+                            effective_day: day + 2,
+                        }),
+                    )
+                };
+                std::future::ready(answer)
+            })
+            .await;
+            clock.jump_wall_clock(3 * DAY_MS);
+            let ring = keyring.ring();
+            ring.create(1, 1, 30)
+                .await
+                .expect("cache stale pending floor");
+            assert!(ring.fresh_policy(1, 1));
+            let floor = ring.floor(1, 1).expect("pending floor");
+            assert_eq!(
+                (floor.day, floor.seen, floor.projected),
+                (day, day + 3, Some(day + 2))
+            );
+            clock.jump_wall_clock(DAY_MS);
+            keyring.tick();
+            clock.jump_wall_clock(-DAY_MS);
+            let result = keyring.search(1, 1).await;
+            assert_eq!(
+                ring.stats().opens,
+                1,
+                "search sent no Open for the stale pending floor"
+            );
+            assert!(result.expect("fresh search keys").get(day + 3).is_some());
+        })
+        .await
+        .expect("pending search floor check timed out");
+    });
+}
+
+#[derive(Default)]
+struct SearchReplyGate {
+    started: rt::Notify,
+    release: rt::Notify,
+}
+
+impl SearchReplyGate {
+    async fn hold(&self) {
+        self.started.notify();
+        timeout(Duration::from_secs(5), self.release.wait())
+            .await
+            .expect("Open reply was not released");
+    }
+}
+
+struct SearchTestClock {
+    driver: Rc<SimDriver>,
+    reads_until_jump: Cell<Option<u8>>,
+}
+
+impl rt::Driver for SearchTestClock {
+    fn now(&self) -> rt::Instant {
+        self.driver.now()
+    }
+
+    fn wall_ms(&self) -> u64 {
+        let wall = self.driver.wall_ms();
+        match self.reads_until_jump.get() {
+            Some(1) => {
+                self.reads_until_jump.set(None);
+                wall + DAY
+            }
+            Some(reads) => {
+                self.reads_until_jump.set(Some(reads - 1));
+                wall
+            }
+            None => wall,
+        }
+    }
+
+    fn submit(&self, op: rt::Op, waker: &std::task::Waker) -> rt::OpId {
+        self.driver.submit(op, waker)
+    }
+
+    fn poll(&self, id: rt::OpId, waker: &std::task::Waker) -> Option<rt::Completion> {
+        self.driver.poll(id, waker)
+    }
+
+    fn cancel(&self, id: rt::OpId) {
+        self.driver.cancel(id);
+    }
+
+    fn release(&self, handle: rt::Handle) {
+        self.driver.release(handle);
+    }
+
+    fn park(&self, deadline: Option<rt::Instant>) {
+        self.driver.park(deadline);
+    }
+
+    fn unparker(&self) -> std::sync::Arc<dyn rt::Unpark> {
+        self.driver.unparker()
+    }
+}
+
+fn search_keys_answer(
+    day: u32,
+    oldest: u32,
+    pending_retention: Option<keys::PendingRetention>,
+) -> keys::proto::Answer {
+    keys::proto::Answer::Keys {
+        day,
+        oldest,
+        retention: 30,
+        pending_retention,
+        version: 1,
+        data: Secret::new([1; 32]),
+        hash: Secret::new([2; 16]),
+        ret: Secret::new([3; 16]),
+        today: [4; 32],
+        tomorrow: [5; 32],
+        search: (keys::search_floor(oldest, day)..day + 2)
+            .map(|_| Secret::new([6; 16]))
+            .collect(),
+    }
+}
+
+async fn scripted_search_keyring<Fut>(
+    answer: impl Fn(keys::proto::Request) -> Fut + 'static,
+) -> Keyring
+where
+    Fut: Future<Output = keys::proto::Answer> + 'static,
+{
+    use keys::proto::{Answer, Frames, Request};
+
+    let listener = TcpListener::bind(KEYS_AT, 4)
+        .await
+        .expect("bind search vault");
+    spawn(async move {
+        let (stream, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("search client did not connect")
+            .expect("accept search client");
+        let stream = Rc::new(stream);
+        let mut frames = Frames::default();
+        loop {
+            let (read, buf) = timeout(Duration::from_secs(15), stream.read(rt::Buf::new(4096)))
+                .await
+                .expect("search vault did not receive another frame");
+            let Ok(n @ 1..) = read else { return };
+            frames.push(&buf[..n]);
+            while let Some((op, id, body)) = frames.pop().expect("request frame") {
+                let request = Request::decode(op, &body).expect("vault request");
+                if matches!(request, Request::Hello { .. }) {
+                    write_search_answer(
+                        &stream,
+                        id,
+                        Answer::Hello {
+                            day: keys::wall_day(),
+                            naming: Secret::new([7; 16]),
+                            ids: Secret::new([8; 16]),
+                            version: 1,
+                            system: Secret::new([9; 32]),
+                            system_hash: Secret::new([10; 16]),
+                        },
+                    )
+                    .await;
+                } else {
+                    let reply = answer(request);
+                    let stream = Rc::clone(&stream);
+                    spawn(async move { write_search_answer(&stream, id, reply.await).await });
+                }
+            }
+        }
+    });
+    keyring_with(30, RingSettings::new(1))
+}
+
+async fn write_search_answer(stream: &TcpStream, id: u32, answer: keys::proto::Answer) {
+    let mut out = crypto::Plain::with_capacity(answer.size());
+    answer.encode(id, &mut out);
+    let (written, _) = timeout(
+        Duration::from_secs(5),
+        stream.write_all(rt::Buf::from_slice(&out)),
+    )
+    .await
+    .expect("search vault answer was not sent");
+    written.expect("write search vault answer");
+}
+
 enum SearchAfterStepBack {
     Shredded,
     Live,
