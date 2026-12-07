@@ -24,6 +24,7 @@ pub struct Keyring {
     mark: Cell<Option<(u64, rt::Instant)>>,
     tick: Cell<Option<KeyTick>>,
     gap_checks: Rc<RefCell<GapChecks>>,
+    search_checks: RefCell<SearchChecks>,
 }
 
 #[derive(Clone, Copy)]
@@ -39,17 +40,40 @@ struct GapChecks {
 }
 
 impl GapChecks {
-    fn set_gap(&mut self, gap: rt::Instant) {
-        if self.gap != Some(gap) {
-            self.gap = Some(gap);
+    fn set_gap(&mut self, gap: Option<rt::Instant>) {
+        if self.gap != gap {
+            self.gap = gap;
             self.owners.clear();
+        }
+    }
+
+    fn finish_read(&mut self, owner: (u32, u32), result: Result<&Working, Fault>) {
+        let previous = if result.is_ok() {
+            self.owners.insert(owner, GapCheck::Checked)
+        } else if matches!(self.owners.get(&owner), Some(GapCheck::Checking(_))) {
+            self.owners.remove(&owner)
+        } else {
+            None
+        };
+        if let Some(GapCheck::Checking(waiters)) = previous {
+            for waiter in waiters {
+                let _ = waiter.send(result.cloned());
+            }
         }
     }
 }
 
 enum GapCheck {
-    Checking(Vec<rt::Sender<Result<(), Fault>>>),
+    Checking(Vec<rt::Sender<Result<Working, Fault>>>),
     Checked,
+}
+
+#[derive(Default)]
+struct SearchChecks {
+    mark: Option<(u64, rt::Instant)>,
+    step: u64,
+    confirmed: HashMap<(u32, u32), u64>,
+    reads: Rc<RefCell<GapChecks>>,
 }
 
 struct BatchFloor {
@@ -101,6 +125,7 @@ impl Keyring {
             mark: Cell::new(None),
             tick: Cell::new(None),
             gap_checks: Rc::default(),
+            search_checks: RefCell::default(),
         }
     }
 
@@ -127,20 +152,41 @@ impl Keyring {
         &self.ring
     }
 
-    fn high_ms(&self) -> u64 {
+    fn observe_wall(&self) -> (u64, rt::Instant) {
         let now = rt::now();
         let wall = rt::wall_ms();
-        let high = match self.mark.get() {
-            Some(mark) => high_since(mark, now).max(wall),
-            None => wall,
-        };
+        let mut checks = self.search_checks.borrow_mut();
+        let high = checks
+            .mark
+            .map_or(wall, |mark| high_since(mark, now).max(wall));
+        if high / DAY_MS > wall / DAY_MS {
+            checks.step += 1;
+            checks.confirmed.clear();
+            checks.reads = Rc::default();
+            checks.mark = Some((wall, now));
+        } else {
+            checks.mark = Some((high, now));
+        }
+        (wall, now)
+    }
+
+    fn wall_day(&self) -> u32 {
+        u32::try_from(self.observe_wall().0 / DAY_MS).unwrap_or(u32::MAX)
+    }
+
+    fn high_ms(&self) -> u64 {
+        let (wall, now) = self.observe_wall();
+        let high = self
+            .mark
+            .get()
+            .map_or(wall, |mark| high_since(mark, now).max(wall));
         self.mark.set(Some((high, now)));
         high
     }
 
     fn stepped_back(&self) -> Option<(u64, rt::Instant)> {
         let high_day = u32::try_from(self.high_ms() / DAY_MS).unwrap_or(u32::MAX);
-        self.mark.get().filter(|_| high_day > keys::wall_day())
+        self.mark.get().filter(|_| high_day > self.wall_day())
     }
 
     fn refuse_failed(&self) -> Result<(), Unsealable> {
@@ -176,7 +222,7 @@ impl Keyring {
     }
 
     fn refresh_pending(&self, tenant: u32, generation: u32) {
-        let day = keys::wall_day();
+        let day = self.wall_day();
         let mut attempts = self.pending_refreshes.borrow_mut();
         if attempts
             .get(&(tenant, generation))
@@ -226,16 +272,36 @@ impl Keyring {
         generation: u32,
         gap: rt::Instant,
     ) -> Result<bool, Fault> {
-        let owner = (tenant, generation);
+        let result = self
+            .refresh_working((tenant, generation), Some(gap), &self.gap_checks)
+            .await;
+        if matches!(result, Ok(None)) {
+            return Ok(false);
+        }
+        self.check_batch_tick_gap(Some(gap))
+            .map_err(|_| Fault::Unavailable)?;
+        if self.ring.forgotten(tenant, generation) {
+            return Err(Fault::Gone);
+        }
+        self.refuse_failed().map_err(|_| Fault::Failed)?;
+        result.map(|_| true)
+    }
+
+    async fn refresh_working(
+        &self,
+        owner: (u32, u32),
+        gap: Option<rt::Instant>,
+        checks: &Rc<RefCell<GapChecks>>,
+    ) -> Result<Option<Working>, Fault> {
         let (first, mut answer) = {
-            let mut checks = self.gap_checks.borrow_mut();
+            let mut checks = checks.borrow_mut();
             checks.set_gap(gap);
             let GapCheck::Checking(waiters) = checks
                 .owners
                 .entry(owner)
                 .or_insert_with(|| GapCheck::Checking(Vec::new()))
             else {
-                return Ok(false);
+                return Ok(None);
             };
             let (reply, answer) = rt::channel();
             waiters.push(reply);
@@ -243,35 +309,21 @@ impl Keyring {
         };
         if first {
             let ring = self.ring.clone();
-            let checks = Rc::clone(&self.gap_checks);
+            let checks = Rc::clone(checks);
             rt::spawn(async move {
-                let result = ring
-                    .open_after_tick_gap(tenant, generation)
-                    .await
-                    .map(|_| ());
+                let result = ring.open_direct(owner.0, owner.1).await;
                 let mut checks = checks.borrow_mut();
-                if checks.gap != Some(gap) {
+                if checks.gap != gap {
                     return;
                 }
-                if let Some(GapCheck::Checking(waiters)) = checks.owners.remove(&owner) {
-                    if result.is_ok() {
-                        checks.owners.insert(owner, GapCheck::Checked);
-                    }
-                    for waiter in waiters {
-                        let _ = waiter.send(result);
-                    }
-                }
+                checks.finish_read(owner, result.as_ref().map_err(|fault| *fault));
             });
         }
-        let result = answer.recv().await;
-        self.check_batch_tick_gap(Some(gap))
-            .map_err(|_| Fault::Unavailable)?;
-        if self.ring.forgotten(tenant, generation) {
-            return Err(Fault::Gone);
-        }
-        self.refuse_failed().map_err(|_| Fault::Failed)?;
-        result.unwrap_or(Err(Fault::Unavailable))?;
-        Ok(true)
+        answer
+            .recv()
+            .await
+            .unwrap_or(Err(Fault::Unavailable))
+            .map(Some)
     }
 
     fn cached_batch(
@@ -289,7 +341,7 @@ impl Keyring {
     }
 
     fn advance(&self, tenant: u32, generation: u32) -> Result<Option<BatchFloor>, Unsealable> {
-        let wall = keys::wall_day();
+        let wall = self.wall_day();
         let vault_day = self.ring.day();
         let ring_latest = match vault_day {
             0 => 0,
@@ -393,7 +445,7 @@ impl Keyring {
         };
         self.check_batch_tick_gap(gap)?;
         if fresh.is_ok() {
-            self.mark.set(Some((rt::wall_ms(), rt::now())));
+            self.mark.set(Some(self.observe_wall()));
         }
         if self.ring.forgotten(tenant, generation) {
             return Err(Unsealable::Gone);
@@ -441,7 +493,7 @@ impl Keyring {
             {
                 self.check_pending_floor(tenant, generation, wrap.day, high_ms)?;
                 if mark.take().is_some() {
-                    self.mark.set(Some((rt::wall_ms(), rt::now())));
+                    self.mark.set(Some(self.observe_wall()));
                 }
             }
         }
@@ -584,40 +636,76 @@ impl Keys for Keyring {
 
     fn search(&self, tenant: u32, generation: u32) -> Searched<'_> {
         Box::pin(async move {
+            let owner = (tenant, generation);
             for _ in 0..2 {
                 let gap = self.batch_tick_gap();
+                self.observe_wall();
+                let (step, needs_confirmation, reads) = {
+                    let checks = self.search_checks.borrow();
+                    let step = checks.step;
+                    let needs_confirmation =
+                        step != 0 && checks.confirmed.get(&owner) != Some(&step);
+                    let reads = (step != 0 && (needs_confirmation || gap.is_some()))
+                        .then(|| Rc::clone(&checks.reads));
+                    (step, needs_confirmation, reads)
+                };
                 let working = async {
-                    if let Some(gap) = gap {
-                        self.refresh_after_tick_gap(tenant, generation, gap)
-                            .await
-                            .map_err(key_error)?;
+                    if let Some(reads) = reads {
+                        let refreshed = self.refresh_working(owner, gap, &reads).await;
+                        self.refuse_failed().map_err(|_| KeyError::Failed)?;
+                        let refreshed = refreshed.map_err(|fault| {
+                            if needs_confirmation {
+                                KeyError::Unavailable
+                            } else {
+                                key_error(fault)
+                            }
+                        })?;
+                        if let Some(working) = refreshed {
+                            return Ok((working, true));
+                        }
+                    } else if let Some(gap) = gap {
+                        let refreshed = self.refresh_after_tick_gap(tenant, generation, gap).await;
+                        self.refuse_failed().map_err(|_| KeyError::Failed)?;
+                        refreshed.map_err(key_error)?;
                     }
                     self.ring
                         .sealing(tenant, generation)
                         .await
+                        .map(|working| (working, false))
                         .map_err(key_error)
                 }
                 .await;
-                if self.batch_tick_gap() != gap {
+                self.refuse_failed().map_err(|_| KeyError::Failed)?;
+                let wall = self.wall_day();
+                if self.batch_tick_gap() != gap || self.search_checks.borrow().step != step {
                     continue;
                 }
-                let working = working?;
+                let (working, refreshed) = working?;
                 if self.ring.forgotten(tenant, generation) {
                     return Err(KeyError::Unknown);
                 }
-                let wall = keys::wall_day();
-                let projected = self
-                    .ring
-                    .floor(tenant, generation)
-                    .and_then(|floor| floor.projected);
+                if refreshed && gap.is_some() {
+                    let mut checks = self.gap_checks.borrow_mut();
+                    checks.set_gap(gap);
+                    checks.finish_read(owner, Ok(&working));
+                }
+                let floor = self.ring.floor(tenant, generation);
+                let projected = floor.and_then(|floor| floor.projected);
                 if projected.is_some_and(|floor| working.day < floor) {
                     return Err(KeyError::Unavailable);
                 }
+                if needs_confirmation {
+                    self.search_checks
+                        .borrow_mut()
+                        .confirmed
+                        .insert(owner, step);
+                }
+                let floor = projected.max(floor.map(|floor| floor.oldest));
                 return Ok(DayKeys::new(
                     working
                         .search
                         .days()
-                        .filter(|&day| projected.is_none_or(|floor| day >= floor))
+                        .filter(|&day| floor.is_none_or(|floor| day >= floor))
                         .filter_map(|day| {
                             working.search_key(day, wall).map(|key| (day, key.copy()))
                         })
@@ -645,7 +733,7 @@ impl Keys for Keyring {
         if let Some(tick) = KeyTick::current() {
             self.tick.set(Some(tick));
             if let Some(gap) = tick.gap_at(rt::now()) {
-                self.gap_checks.borrow_mut().set_gap(gap);
+                self.gap_checks.borrow_mut().set_gap(Some(gap));
             }
         }
         self.high_ms();
@@ -669,6 +757,15 @@ impl Keys for Keyring {
             .borrow_mut()
             .retain(|&(t, g), _| t != tenant || g > generation);
         self.gap_checks
+            .borrow_mut()
+            .owners
+            .retain(|&(t, g), _| t != tenant || g > generation);
+        let mut search_checks = self.search_checks.borrow_mut();
+        search_checks
+            .confirmed
+            .retain(|&(t, g), _| t != tenant || g > generation);
+        search_checks
+            .reads
             .borrow_mut()
             .owners
             .retain(|&(t, g), _| t != tenant || g > generation);
