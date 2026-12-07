@@ -24,6 +24,7 @@ pub struct Keyring {
     mark: Cell<Option<(u64, rt::Instant)>>,
     tick: Cell<Option<KeyTick>>,
     gap_checks: Rc<RefCell<GapChecks>>,
+    search_checks: RefCell<SearchChecks>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +51,19 @@ impl GapChecks {
 enum GapCheck {
     Checking(Vec<rt::Sender<Result<(), Fault>>>),
     Checked,
+}
+
+#[derive(Default)]
+struct SearchChecks {
+    mark: Option<(u64, rt::Instant)>,
+    handled_shared_mark: Option<(u64, rt::Instant)>,
+    step: u64,
+    owners: HashMap<(u32, u32), SearchCheck>,
+}
+
+enum SearchCheck {
+    GapStarted(rt::Instant),
+    Confirmed(u32),
 }
 
 struct BatchFloor {
@@ -101,6 +115,7 @@ impl Keyring {
             mark: Cell::new(None),
             tick: Cell::new(None),
             gap_checks: Rc::default(),
+            search_checks: RefCell::default(),
         }
     }
 
@@ -141,6 +156,61 @@ impl Keyring {
     fn stepped_back(&self) -> Option<(u64, rt::Instant)> {
         let high_day = u32::try_from(self.high_ms() / DAY_MS).unwrap_or(u32::MAX);
         self.mark.get().filter(|_| high_day > keys::wall_day())
+    }
+
+    fn search_step_back(&self) -> u64 {
+        let shared_step = self.stepped_back();
+        let now = rt::now();
+        let wall = rt::wall_ms();
+        let mut checks = self.search_checks.borrow_mut();
+        let high = checks
+            .mark
+            .map_or(wall, |mark| high_since(mark, now).max(wall));
+        let new_shared_step = shared_step.is_some_and(|(high, at)| {
+            checks
+                .handled_shared_mark
+                .is_none_or(|handled| high > high_since(handled, at))
+        });
+        if new_shared_step {
+            checks.handled_shared_mark = shared_step;
+        }
+        let stepped_back = new_shared_step || high / DAY_MS > wall / DAY_MS;
+        if stepped_back {
+            checks.step += 1;
+            checks.owners.clear();
+        }
+        checks.mark = Some((if stepped_back { wall } else { high }, now));
+        checks.step
+    }
+
+    fn search_gap_after_step_back(&self, owner: (u32, u32), gap: rt::Instant) -> bool {
+        let gaps = self.gap_checks.borrow();
+        let mut checks = self.search_checks.borrow_mut();
+        if gaps.gap != Some(gap) || !gaps.owners.contains_key(&owner) {
+            checks.owners.insert(owner, SearchCheck::GapStarted(gap));
+        }
+        matches!(checks.owners.get(&owner), Some(SearchCheck::GapStarted(at)) if *at == gap)
+    }
+
+    async fn fresh_search(&self, tenant: u32, generation: u32) -> Result<Working, KeyError> {
+        let may_join = !self.ring.fresh_policy(tenant, generation)
+            || self
+                .ring
+                .floor(tenant, generation)
+                .is_some_and(|floor| floor.projected.is_some());
+        let working = self
+            .ring
+            .fresh(tenant, generation)
+            .await
+            .map_err(|_| KeyError::Unavailable)?;
+        if may_join {
+            return self
+                .ring
+                .open_after_tick_gap(tenant, generation)
+                .await
+                .map_err(|_| KeyError::Unavailable);
+        }
+        Ok(working)
     }
 
     fn refuse_failed(&self) -> Result<(), Unsealable> {
@@ -584,13 +654,27 @@ impl Keys for Keyring {
 
     fn search(&self, tenant: u32, generation: u32) -> Searched<'_> {
         Box::pin(async move {
+            let owner = (tenant, generation);
             for _ in 0..2 {
                 let gap = self.batch_tick_gap();
+                let step = self.search_step_back();
+                let needs_fresh = step != 0
+                    && !matches!(
+                        self.search_checks.borrow().owners.get(&owner),
+                        Some(SearchCheck::Confirmed(_))
+                    );
                 let working = async {
-                    if let Some(gap) = gap {
+                    let gap_after_step = if let Some(gap) = gap {
+                        let after_step = needs_fresh && self.search_gap_after_step_back(owner, gap);
                         self.refresh_after_tick_gap(tenant, generation, gap)
                             .await
                             .map_err(key_error)?;
+                        after_step
+                    } else {
+                        false
+                    };
+                    if needs_fresh && !gap_after_step {
+                        return self.fresh_search(tenant, generation).await;
                     }
                     self.ring
                         .sealing(tenant, generation)
@@ -598,7 +682,7 @@ impl Keys for Keyring {
                         .map_err(key_error)
                 }
                 .await;
-                if self.batch_tick_gap() != gap {
+                if self.batch_tick_gap() != gap || self.search_step_back() != step {
                     continue;
                 }
                 let working = working?;
@@ -606,18 +690,26 @@ impl Keys for Keyring {
                     return Err(KeyError::Unknown);
                 }
                 let wall = keys::wall_day();
-                let projected = self
-                    .ring
-                    .floor(tenant, generation)
-                    .and_then(|floor| floor.projected);
+                let floor = self.ring.floor(tenant, generation);
+                let projected = floor.and_then(|floor| floor.projected);
                 if projected.is_some_and(|floor| working.day < floor) {
                     return Err(KeyError::Unavailable);
                 }
+                let mut checks = self.search_checks.borrow_mut();
+                if needs_fresh {
+                    let oldest = floor.map_or(working.oldest, |floor| floor.oldest);
+                    checks.owners.insert(owner, SearchCheck::Confirmed(oldest));
+                }
+                let confirmed = match checks.owners.get(&owner) {
+                    Some(&SearchCheck::Confirmed(oldest)) => Some(oldest),
+                    _ => None,
+                };
+                let floor = projected.max(confirmed);
                 return Ok(DayKeys::new(
                     working
                         .search
                         .days()
-                        .filter(|&day| projected.is_none_or(|floor| day >= floor))
+                        .filter(|&day| floor.is_none_or(|floor| day >= floor))
                         .filter_map(|day| {
                             working.search_key(day, wall).map(|key| (day, key.copy()))
                         })
@@ -648,7 +740,7 @@ impl Keys for Keyring {
                 self.gap_checks.borrow_mut().set_gap(gap);
             }
         }
-        self.high_ms();
+        self.search_step_back();
         if self.ring.failed() {
             self.ring.adopt();
             self.batches.borrow_mut().clear();
@@ -669,6 +761,10 @@ impl Keys for Keyring {
             .borrow_mut()
             .retain(|&(t, g), _| t != tenant || g > generation);
         self.gap_checks
+            .borrow_mut()
+            .owners
+            .retain(|&(t, g), _| t != tenant || g > generation);
+        self.search_checks
             .borrow_mut()
             .owners
             .retain(|&(t, g), _| t != tenant || g > generation);

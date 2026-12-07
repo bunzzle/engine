@@ -3225,6 +3225,173 @@ fn keyring_drops_a_shredded_batch_key_without_working_after_an_unseen_step_back(
 }
 
 #[test]
+fn keyring_drops_a_shredded_search_key_after_a_step_back() {
+    search_key_after_step_back(SearchAfterStepBack::Shredded);
+}
+
+#[test]
+fn keyring_keeps_a_live_search_key_after_a_step_back() {
+    search_key_after_step_back(SearchAfterStepBack::Live);
+}
+
+#[test]
+fn keyring_refuses_cached_search_keys_during_a_step_back_outage() {
+    search_key_after_step_back(SearchAfterStepBack::Outage);
+}
+
+#[test]
+fn keyring_rechecks_search_keys_after_another_tenant_refetches() {
+    search_key_after_step_back(SearchAfterStepBack::OtherTenant);
+}
+
+enum SearchAfterStepBack {
+    Shredded,
+    Live,
+    Outage,
+    OtherTenant,
+}
+
+fn search_key_after_step_back(check: SearchAfterStepBack) {
+    let clock = Rc::new(SimDriver::with_disk(
+        50,
+        Config {
+            wall_start_ms: 20_000 * DAY + 23 * 3_600_000,
+            ..Config::default()
+        },
+        created(50),
+    ));
+    let stream = Rc::default();
+    let disconnected = Rc::new(Cell::new(false));
+    let (cluster, keyring) = start_keyring_for_tick_gap(&clock, {
+        let stream = Rc::clone(&stream);
+        let disconnected = Rc::clone(&disconnected);
+        move || cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected))
+    });
+    let node = cluster.nodes[0].clone();
+    cluster.run(async move {
+        timeout(Duration::from_hours(22), async {
+            keys_listening().await;
+            let ring = keyring.ring();
+            let (day, other) = step_back_with_cached_search_keys(
+                &keyring,
+                &clock,
+                matches!(check, SearchAfterStepBack::OtherTenant),
+            )
+            .await;
+            assert_eq!(node.ticks_late(), 0);
+            assert!(
+                ring.get(1, 1)
+                    .is_some_and(|working| working.search_key(day, day + 1).is_some()),
+                "the old search key must still be cached"
+            );
+
+            if let Some(wrap) = other {
+                let opens = ring.stats().opens;
+                keyring
+                    .batch_key(2, 1, 0, 7, wrap)
+                    .await
+                    .expect("refetch live batch for second tenant");
+                assert_eq!(ring.stats().opens, opens + 1);
+                let keys = keyring.search(2, 1).await.expect("search second tenant");
+                assert!(keys.get(day).is_some());
+            }
+            if matches!(
+                check,
+                SearchAfterStepBack::Outage | SearchAfterStepBack::OtherTenant
+            ) {
+                disconnect_vault(&stream, &disconnected).await;
+                assert_eq!(
+                    keyring.search(1, 1).await.err(),
+                    Some(KeyError::Unavailable),
+                    "search served cached keys without a vault answer for this tenant"
+                );
+                return;
+            }
+
+            let opens = ring.stats().opens;
+            let keys = keyring.search(1, 1).await.expect("search after step back");
+            let opened = ring.stats().opens;
+            match check {
+                SearchAfterStepBack::Shredded => assert!(
+                    keys.get(day).is_none(),
+                    "search returned the shredded day's key from the cache"
+                ),
+                SearchAfterStepBack::Live => {
+                    assert!(keys.get(day + 1).is_some());
+                    assert!(keys.get(day + 2).is_some());
+                    disconnect_vault(&stream, &disconnected).await;
+                    let keys = keyring
+                        .search(1, 1)
+                        .await
+                        .expect("search after vault answer");
+                    assert!(keys.get(day + 1).is_some());
+                    assert!(keys.get(day).is_none());
+                    assert_eq!(ring.stats().opens, opened);
+
+                    clock.jump_wall_clock(4 * 3_600_000);
+                    sleep(Duration::from_secs(2)).await;
+                    clock.jump_wall_clock(-4 * 3_600_000);
+                    assert_eq!(node.ticks_late(), 0);
+                    assert_eq!(
+                        keyring.search(1, 1).await.err(),
+                        Some(KeyError::Unavailable),
+                        "a second step back requires a new vault answer"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(opened, opens + 1);
+        })
+        .await
+        .expect("search step-back test timed out");
+    });
+}
+
+async fn step_back_with_cached_search_keys(
+    keyring: &Keyring,
+    clock: &SimDriver,
+    two_tenants: bool,
+) -> (u32, Option<Wrap>) {
+    use keys::proto::{Answer, Request};
+
+    let ring = keyring.ring();
+    ring.create(1, 1, 1).await.expect("create tenant");
+    let day = keys::wall_day();
+    let other = if two_tenants {
+        ring.create(2, 1, 2).await.expect("create second tenant");
+        let batch = keyring.batch(2, 1, 0, 7).await.expect("seal other batch");
+        Some(Wrap::decode(&batch.wrap).expect("decode other wrap"))
+    } else {
+        None
+    };
+
+    sleep(Duration::from_hours(21)).await;
+    let working = ring.fresh(1, 1).await.expect("cache search keys");
+    assert_eq!((working.day, working.oldest), (day + 1, day));
+    assert!(working.search_key(day, day + 1).is_some());
+    drop(working);
+    if two_tenants {
+        ring.fresh(2, 1).await.expect("renew second tenant keys");
+    }
+    assert!(matches!(
+        ring.call(&Request::Settled { day }).await,
+        Ok(Answer::Done)
+    ));
+
+    clock.jump_wall_clock(4 * 3_600_000);
+    assert_eq!(keys::wall_day(), day + 2);
+    let settings = fast_vault_settings();
+    sleep(settings.day_hold + 2 * settings.tick).await;
+    let observer = keyring_with(1, RingSettings::new(1));
+    let vault = observer.ring().fresh(1, 1).await.expect("read vault floor");
+    assert_eq!((vault.day, vault.oldest), (day + 2, day + 1));
+
+    clock.jump_wall_clock(-4 * 3_600_000);
+    assert_eq!(keys::wall_day(), day + 1);
+    (day, other)
+}
+
+#[test]
 fn keyring_keeps_a_live_batch_key_after_a_step_back() {
     let config = Config {
         wall_start_ms: 20_000 * DAY + 3_600_000,
