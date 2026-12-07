@@ -46,6 +46,21 @@ impl GapChecks {
             self.owners.clear();
         }
     }
+
+    fn finish_read(&mut self, owner: (u32, u32), result: Result<&Working, Fault>) {
+        let previous = if result.is_ok() {
+            self.owners.insert(owner, GapCheck::Checked)
+        } else if matches!(self.owners.get(&owner), Some(GapCheck::Checking(_))) {
+            self.owners.remove(&owner)
+        } else {
+            None
+        };
+        if let Some(GapCheck::Checking(waiters)) = previous {
+            for waiter in waiters {
+                let _ = waiter.send(result.cloned());
+            }
+        }
+    }
 }
 
 enum GapCheck {
@@ -301,14 +316,7 @@ impl Keyring {
                 if checks.gap != gap {
                     return;
                 }
-                if let Some(GapCheck::Checking(waiters)) = checks.owners.remove(&owner) {
-                    if result.is_ok() {
-                        checks.owners.insert(owner, GapCheck::Checked);
-                    }
-                    for waiter in waiters {
-                        let _ = waiter.send(result.clone());
-                    }
-                }
+                checks.finish_read(owner, result.as_ref().map_err(|fault| *fault));
             });
         }
         answer
@@ -643,37 +651,43 @@ impl Keys for Keyring {
                 };
                 let working = async {
                     if let Some(reads) = reads {
-                        let refreshed =
-                            self.refresh_working(owner, gap, &reads)
-                                .await
-                                .map_err(|fault| {
-                                    if needs_confirmation {
-                                        KeyError::Unavailable
-                                    } else {
-                                        key_error(fault)
-                                    }
-                                })?;
+                        let refreshed = self.refresh_working(owner, gap, &reads).await;
+                        self.refuse_failed().map_err(|_| KeyError::Failed)?;
+                        let refreshed = refreshed.map_err(|fault| {
+                            if needs_confirmation {
+                                KeyError::Unavailable
+                            } else {
+                                key_error(fault)
+                            }
+                        })?;
                         if let Some(working) = refreshed {
-                            return Ok(working);
+                            return Ok((working, true));
                         }
                     } else if let Some(gap) = gap {
-                        self.refresh_after_tick_gap(tenant, generation, gap)
-                            .await
-                            .map_err(key_error)?;
+                        let refreshed = self.refresh_after_tick_gap(tenant, generation, gap).await;
+                        self.refuse_failed().map_err(|_| KeyError::Failed)?;
+                        refreshed.map_err(key_error)?;
                     }
                     self.ring
                         .sealing(tenant, generation)
                         .await
+                        .map(|working| (working, false))
                         .map_err(key_error)
                 }
                 .await;
+                self.refuse_failed().map_err(|_| KeyError::Failed)?;
                 let wall = self.wall_day();
                 if self.batch_tick_gap() != gap || self.search_checks.borrow().step != step {
                     continue;
                 }
-                let working = working?;
+                let (working, refreshed) = working?;
                 if self.ring.forgotten(tenant, generation) {
                     return Err(KeyError::Unknown);
+                }
+                if refreshed && gap.is_some() {
+                    let mut checks = self.gap_checks.borrow_mut();
+                    checks.set_gap(gap);
+                    checks.finish_read(owner, Ok(&working));
                 }
                 let floor = self.ring.floor(tenant, generation);
                 let projected = floor.and_then(|floor| floor.projected);

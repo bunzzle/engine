@@ -4416,6 +4416,69 @@ fn keyring_shares_a_tick_gap_refresh_between_concurrent_reads() {
     });
 }
 
+#[test]
+fn keyring_shares_a_search_gap_refresh_with_batch_reads_after_a_step_back() {
+    let clock = tick_gap_clock();
+    let stream = Rc::default();
+    let disconnected = Rc::new(Cell::new(false));
+    let (cluster, keyring) = start_keyring_for_tick_gap(&clock, {
+        let stream = Rc::clone(&stream);
+        let disconnected = Rc::clone(&disconnected);
+        move || cut_keyring(Rc::clone(&stream), Rc::clone(&disconnected))
+    });
+    let (wrap, cached) = cluster.run({
+        let keyring = Rc::clone(&keyring);
+        async move {
+            timeout(Duration::from_secs(90), async {
+                keys_listening().await;
+                let (wrap, cached) = cached_batch_for_step_back(&keyring, 30).await;
+                clock.jump_wall_clock(DAY_MS);
+                keyring.tick();
+                clock.jump_wall_clock(-DAY_MS);
+                let days = keyring
+                    .search(1, 1)
+                    .await
+                    .expect("confirm search step back");
+                assert!(days.get(wrap.day).is_some());
+                let key = keyring
+                    .batch_key(1, 1, 0, 7, wrap.clone())
+                    .await
+                    .expect("confirm batch step back");
+                assert!(Rc::ptr_eq(&key, &cached));
+                (wrap, cached)
+            })
+            .await
+            .expect("step-back setup timed out")
+        }
+    });
+    let node = cluster.nodes[0].clone();
+    assert_eq!(node.ticks_late(), 0);
+    cluster.machine.pause(1, Duration::from_secs(3));
+    cluster.run(async move {
+        timeout(Duration::from_secs(10), async {
+            while node.ticks_late() == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            let ring = keyring.ring();
+            let opens = ring.stats().opens;
+            let days = keyring.search(1, 1).await.expect("confirm search tick gap");
+            assert!(days.get(wrap.day).is_some());
+            assert_eq!(ring.stats().opens, opens + 1);
+            disconnect_vault(&stream, &disconnected).await;
+            let batch = keyring.batch_key(1, 1, 0, 7, wrap).await;
+            assert_eq!(
+                batch.as_ref().err(),
+                None,
+                "batch missed the search gap check"
+            );
+            assert!(Rc::ptr_eq(&batch.expect("cached batch key"), &cached));
+            assert_eq!(ring.stats().opens, opens + 1);
+        })
+        .await
+        .expect("shared search gap check timed out");
+    });
+}
+
 fn keyring_tick_gap_setup() -> (Cluster, Rc<Keyring>, Wrap) {
     let (cluster, keyring) =
         start_keyring_for_tick_gap(&tick_gap_clock(), || keyring_with(2, RingSettings::new(1)));
@@ -5983,6 +6046,88 @@ fn keyring_refuses_cached_batch_keys_after_a_peer_ring_fails() {
         .await
         .expect("keyring group failure test timed out");
     });
+}
+
+#[test]
+fn keyring_refuses_a_queued_search_reply_after_a_peer_ring_fails() {
+    const OTHER_AT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)), 7000);
+
+    let clock = tick_gap_clock();
+    let machine = Machine::new(Rc::clone(&clock), 1, Stalls::default());
+    keys_up(&machine, fast_vault_settings());
+    keys_serving(&machine, "/other", OTHER_AT, fast_vault_settings());
+    machine.block_on(0, async move {
+        timeout(Duration::from_secs(90), async {
+            keys_listening().await;
+            let first: Rc<RefCell<Option<Rc<TcpStream>>>> = Rc::default();
+            let kept = Rc::clone(&first);
+            let peer_connect: Connect = Rc::new(move || {
+                let kept = Rc::clone(&kept);
+                Box::pin(async move {
+                    let at = if kept.borrow().is_some() {
+                        OTHER_AT
+                    } else {
+                        KEYS_AT
+                    };
+                    let stream = Rc::new(TcpStream::connect(at).await?);
+                    kept.borrow_mut().get_or_insert_with(|| Rc::clone(&stream));
+                    Ok(KeyClient::new(Cut(stream)))
+                })
+            });
+            let group = Group::default();
+            let peer = Ring::grouped(peer_connect, RingSettings::new(1), group.clone());
+            let connect: Connect = Rc::new(|| {
+                Box::pin(async { Ok(KeyClient::new(TcpStream::connect(KEYS_AT).await?)) })
+            });
+            let keyring = Keyring::new(
+                Ring::grouped(connect, RingSettings::new(1), group),
+                30,
+                BatchSettings::default(),
+            );
+            peer.hello().await.expect("connect peer ring");
+            peer.create(2, 1, 30).await.expect("create search tenant");
+            let (_, _cached) = cached_batch_for_step_back(&keyring, 30).await;
+            clock.jump_wall_clock(DAY_MS);
+            keyring.tick();
+            clock.jump_wall_clock(-DAY_MS);
+
+            let (send, mut ready) = rt::channel();
+            let waker = std::task::Waker::from(std::sync::Arc::new(SearchReplyReady(send)));
+            let mut search = keyring.search(2, 1);
+            assert!(
+                search
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker))
+                    .is_pending()
+            );
+            ready.recv().await.expect("search reply queued");
+            assert!(keyring.ring().get(2, 1).is_some());
+            assert_eq!(keyring.batch_counts().2, 1);
+
+            let stream = first.borrow().clone().expect("peer connection");
+            stream.shutdown().await.expect("cut peer connection");
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(peer.hello().await, Err(keys::Error::Changed));
+            assert!(keyring.ring().failed());
+            assert_eq!(
+                search.await.err(),
+                Some(KeyError::Failed),
+                "search returned queued keys after the group failed"
+            );
+            assert_eq!(keyring.batch_counts().2, 0);
+            assert_eq!(keyring.ring().stats().held_tenants, 0);
+        })
+        .await
+        .expect("queued search group failure check timed out");
+    });
+}
+
+struct SearchReplyReady(rt::Sender<()>);
+
+impl std::task::Wake for SearchReplyReady {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.send(()).expect("search reply waiter");
+    }
 }
 
 #[test]
