@@ -3665,7 +3665,18 @@ fn stale_ring_after_catch_up(send_settled: bool) -> Result<Secret<32>, Error> {
             batch.day, DAY,
             "new mail sealed with a day the vault already left"
         );
-        let wrap = Wrap::decode(&batch.wrap).expect("wrap");
+        let unwrap = Request::Unwrap {
+            tenant: 4,
+            batch: 7,
+            wrap: Wrap::decode(&batch.wrap).expect("wrap"),
+        };
+        assert!(matches!(
+            client
+                .call_within(&unwrap, vault_settings.tick)
+                .await
+                .expect("unwrap during cache window"),
+            Answer::Key(_)
+        ));
 
         rt::timeout(Duration::from_hours(21), async {
             while server.stats().days < 2 {
@@ -3680,14 +3691,7 @@ fn stale_ring_after_catch_up(send_settled: bool) -> Result<Secret<32>, Error> {
             "second move just happened"
         );
         assert_eq!(server.stats().forced, 0);
-        let answer = ring
-            .call(&Request::Unwrap {
-                tenant: 4,
-                batch: 7,
-                wrap,
-            })
-            .await
-            .expect("unwrap");
+        let answer = ring.call(&unwrap).await.expect("unwrap");
         match answer {
             Answer::Key(key) => Ok(key),
             Answer::Refused(error) => Err(error),
@@ -3702,6 +3706,6 @@ fn without_settled_a_stale_ring_key_lives_until_the_forced_deadline() {
 }
 
 #[test]
-fn a_settled_report_after_a_catch_up_move_keeps_the_day_a_stale_ring_seals_with() {
-    assert_eq!(stale_ring_after_catch_up(true).err(), None);
+fn a_settled_report_keeps_the_stale_ring_key_until_the_catch_up_floor_moves() {
+    assert_eq!(stale_ring_after_catch_up(true).err(), Some(Error::Gone));
 }

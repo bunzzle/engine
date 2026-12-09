@@ -160,6 +160,7 @@ impl Server {
             last_step: Step::Wait,
             catch_up_at,
             settled: None,
+            requested_settled: None,
             force_shred: Some(ForceShred::At(now + settings.force_after)),
             commands: commands.clone(),
             signers: Signers::new(settings.signers),
@@ -205,6 +206,7 @@ struct Core {
     last_step: Step,
     catch_up_at: Option<Instant>,
     settled: Option<u32>,
+    requested_settled: Option<u32>,
     force_shred: Option<ForceShred>,
     commands: Sender<Command>,
     signers: Signers,
@@ -403,22 +405,28 @@ impl Core {
             .map_or(self.vault.day(), |record| record.from_day)
     }
 
-    async fn settle(&mut self, day: u32) -> Answer {
-        let floor = self.settled_floor(rt::wall_ms(), rt::now());
-        let day = day.min(floor.saturating_sub(1));
-        self.settled = Some(self.settled.map_or(day, |known| known.max(day)));
-        if self.force_shred.is_some() {
-            match self
-                .vault
-                .shred(self.settled, false, self.vault.day())
-                .await
-            {
-                Ok(true) => self.audit.note(Op::Shred, 0, 0, self.vault.day()),
-                Ok(false) => {}
-                Err(error) => return self.refused(error),
-            }
+    fn clamp_settled(settled: Option<u32>, floor: u32) -> Option<u32> {
+        settled
+            .zip(floor.checked_sub(1))
+            .map(|(day, limit)| day.min(limit))
+    }
+
+    async fn apply_settled(&mut self, settled: Option<u32>) -> Result<(), Error> {
+        if self.force_shred.is_some() && self.vault.shred(settled, false, self.vault.day()).await? {
+            self.audit.note(Op::Shred, 0, 0, self.vault.day());
         }
-        Answer::Done
+        self.settled = self.settled.max(settled);
+        Ok(())
+    }
+
+    async fn settle(&mut self, day: u32) -> Answer {
+        self.requested_settled = self.requested_settled.max(Some(day));
+        let floor = self.settled_floor(rt::wall_ms(), rt::now());
+        let settled = Self::clamp_settled(self.requested_settled, floor);
+        match self.apply_settled(settled).await {
+            Ok(()) => Answer::Done,
+            Err(error) => self.refused(error),
+        }
     }
 
     fn hook(&mut self, tenant: u32, generation: u32, hook: u32, version: u8) -> Answer {
@@ -618,13 +626,15 @@ impl Core {
         match step {
             Step::Move => {
                 let catch_up = day.checked_add(1).is_some_and(|next| wall_day > next);
+                let floor = self.settled_floor(wall_ms, now);
+                let settled = Self::clamp_settled(self.settled, floor);
                 let result = if catch_up {
-                    let from_day = self.settled_floor(wall_ms, now).min(day);
+                    let from_day = floor.min(day);
                     self.vault
-                        .catch_up_day(self.settled, false, CatchUp { from_day, wall_ms })
+                        .catch_up_day(settled, false, CatchUp { from_day, wall_ms })
                         .await
                 } else {
-                    self.vault.new_day(self.settled, false).await
+                    self.vault.new_day(settled, false).await
                 };
                 if result.is_ok() {
                     self.clock.moved(now);
@@ -642,6 +652,15 @@ impl Core {
             _ => {}
         }
         self.last_step = step;
+        if self.requested_settled > self.settled {
+            let floor = self.settled_floor(rt::wall_ms(), rt::now());
+            let settled = Self::clamp_settled(self.requested_settled, floor);
+            if settled > self.settled
+                && let Err(error) = self.apply_settled(settled).await
+            {
+                self.refused(error);
+            }
+        }
         if self.force_shred.as_ref().is_some_and(|force| match force {
             ForceShred::At(at) => now >= *at,
             ForceShred::Retry => true,
