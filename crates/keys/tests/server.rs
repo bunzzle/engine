@@ -382,6 +382,48 @@ fn a_clock_rollback_during_flush_prevents_a_day_move() {
 }
 
 #[test]
+fn a_slow_flush_between_sightings_restarts_the_day_hold() {
+    let sync = Duration::from_secs(31);
+    let config = Config {
+        sync_latency: (sync, sync),
+        wall_start_ms: u64::from(DAY + 1) * 86_400_000,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::new(15, config));
+    run(&driver, async {
+        rt::timeout(Duration::from_mins(30), async {
+            let settings = Settings {
+                tick: Duration::from_secs(60),
+                day_hold: Duration::from_secs(180),
+                ..Settings::default()
+            };
+            let server = start(settings).await;
+            let started = rt::now();
+            let client = client().await;
+            rt::sleep_until(started + Duration::from_secs(185)).await;
+            let create = Request::Create {
+                tenant: 1,
+                generation: 1,
+                retention: 1,
+            };
+            let answer = client
+                .call_within(&create, 2 * settings.day_hold)
+                .await
+                .expect("create");
+
+            rt::sleep_until(started + Duration::from_secs(500)).await;
+            assert_eq!(server.stats().days, 0, "the slow flush restarts the hold");
+            assert_eq!(keys(answer).0, DAY);
+
+            sleep(Duration::from_mins(4)).await;
+            assert_eq!(server.stats().days, 1);
+        })
+        .await
+        .expect("scenario deadline");
+    });
+}
+
+#[test]
 fn a_settled_day_ahead_of_the_vault_cannot_shred_live_keys_on_catch_up() {
     let config = Config {
         wall_start_ms: u64::from(DAY + 2) * 86_400_000,
