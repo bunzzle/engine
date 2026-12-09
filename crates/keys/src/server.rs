@@ -612,6 +612,7 @@ impl Core {
             self.last_write = Some(now);
         }
         let wall_ms = rt::wall_ms();
+        let now = rt::now();
         let wall_day = u32::try_from(wall_ms / DAY_MS).unwrap_or(u32::MAX);
         let day = self.vault.day();
         let step = self.clock.step(day, wall_day, now);
