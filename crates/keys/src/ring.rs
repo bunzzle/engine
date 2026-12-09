@@ -364,7 +364,6 @@ struct Inner {
     loading: RefCell<HashMap<(u32, u32, u32), Loading>>,
     refreshed: RefCell<HashMap<(u32, u32), Instant>>,
     gone: RefCell<HashMap<u32, u32>>,
-    settled: Cell<u32>,
     settling: Cell<bool>,
     stats: Cell<RingStats>,
 }
@@ -441,7 +440,6 @@ impl Ring {
                 loading: RefCell::new(HashMap::new()),
                 refreshed: RefCell::new(HashMap::new()),
                 gone: RefCell::new(HashMap::new()),
-                settled: Cell::new(0),
                 settling: Cell::new(false),
                 stats: Cell::new(RingStats::default()),
             }),
@@ -966,7 +964,7 @@ impl Ring {
 
     pub fn settled(&self, day: u32) {
         self.adopt();
-        if self.failed() || self.inner.settling.get() || day <= self.inner.settled.get() {
+        if self.failed() || self.inner.settling.get() {
             return;
         }
         self.inner.settling.set(true);
@@ -975,7 +973,6 @@ impl Ring {
             let answer = ring.call(&Request::Settled { day }).await;
             ring.inner.settling.set(false);
             if let Ok(Answer::Done) = answer {
-                ring.inner.settled.set(ring.inner.settled.get().max(day));
                 ring.count(|s| s.settled = s.settled.max(day));
             }
         });
