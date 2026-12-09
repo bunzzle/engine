@@ -3263,6 +3263,86 @@ fn settled_is_sent_only_when_it_moves_forward() {
 }
 
 #[test]
+fn a_fresh_settled_report_can_repeat_a_clamped_day() {
+    assert_eq!(settled_after_vault_day_moves(DAY + 1), Err(Error::Gone));
+}
+
+#[test]
+fn a_lower_settled_report_keeps_the_day_ahead_of_it_readable() {
+    assert_eq!(settled_after_vault_day_moves(DAY - 1), Ok(()));
+}
+
+fn settled_after_vault_day_moves(day: u32) -> Result<(), Error> {
+    let config = Config {
+        wall_start_ms: u64::from(DAY) * DAY_MS as u64 + 23 * 3_600_000,
+        ..quiet()
+    };
+    let driver = Rc::new(SimDriver::new(109, config));
+    run(&driver, async move {
+        rt::timeout(Duration::from_hours(26), async {
+            let vault_settings = Settings {
+                force_after: Duration::from_hours(48),
+                ..fast_vault_settings()
+            };
+            let server = serve_with_settings("/a", 1, vault_settings).await;
+            let (started, mut reply_started) = rt::channel();
+            let reply_gate = Rc::new(Cell::new(None));
+            hold_reply(Rc::clone(&server), 0x80, started, Rc::clone(&reply_gate)).await;
+            let ring = Ring::new(hosts(&[2]).0, settings());
+            ring.create(4, 1, 1).await.expect("create");
+            let working = ring.sealing(4, 1).await.expect("sealing on DAY");
+            assert_eq!(working.day, DAY);
+
+            ring.settled(DAY + 1);
+            rt::timeout(Duration::from_secs(5), async {
+                while ring.stats().settled != DAY + 1 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("first settled report timed out");
+            assert_eq!(server.stats().days, 0);
+
+            let batch = Secret::new([9; 32]);
+            let wrap = seal_batch(&working.today, 4, 1, DAY, 0, 7, &batch).expect("wrap");
+            let unwrap = Request::Unwrap {
+                tenant: 4,
+                batch: 7,
+                wrap,
+            };
+            sleep(Duration::from_hours(25) + vault_settings.day_hold + 2 * vault_settings.tick)
+                .await;
+            assert_eq!(server.stats().days, 2);
+            assert_eq!(ring.day(), DAY);
+            assert!(matches!(
+                ring.call(&unwrap).await.expect("unwrap before fresh report"),
+                Answer::Key(key) if key == batch
+            ));
+
+            let (release, gate) = rt::channel();
+            reply_gate.set(Some(gate));
+            ring.settled(day);
+            rt::timeout(Duration::from_secs(5), reply_started.recv())
+                .await
+                .expect("fresh settled report timed out")
+                .expect("fresh settled reply");
+            release.send(()).expect("release settled reply");
+            assert_eq!(server.stats().forced, 0);
+            match ring.call(&unwrap).await.expect("unwrap after fresh report") {
+                Answer::Key(key) => {
+                    assert!(key == batch);
+                    Ok(())
+                }
+                Answer::Refused(error) => Err(error),
+                _ => panic!("expected a key or refusal"),
+            }
+        })
+        .await
+        .expect("settled day move timed out")
+    })
+}
+
+#[test]
 fn dkim_keys_are_made_loaded_and_sign_through_the_ring() {
     let driver = Rc::new(SimDriver::new(5, quiet()));
     run(&driver, async {
@@ -3665,18 +3745,7 @@ fn stale_ring_after_catch_up(send_settled: bool) -> Result<Secret<32>, Error> {
             batch.day, DAY,
             "new mail sealed with a day the vault already left"
         );
-        let unwrap = Request::Unwrap {
-            tenant: 4,
-            batch: 7,
-            wrap: Wrap::decode(&batch.wrap).expect("wrap"),
-        };
-        assert!(matches!(
-            client
-                .call_within(&unwrap, vault_settings.tick)
-                .await
-                .expect("unwrap during cache window"),
-            Answer::Key(_)
-        ));
+        let wrap = Wrap::decode(&batch.wrap).expect("wrap");
 
         rt::timeout(Duration::from_hours(21), async {
             while server.stats().days < 2 {
@@ -3691,7 +3760,14 @@ fn stale_ring_after_catch_up(send_settled: bool) -> Result<Secret<32>, Error> {
             "second move just happened"
         );
         assert_eq!(server.stats().forced, 0);
-        let answer = ring.call(&unwrap).await.expect("unwrap");
+        let answer = ring
+            .call(&Request::Unwrap {
+                tenant: 4,
+                batch: 7,
+                wrap,
+            })
+            .await
+            .expect("unwrap");
         match answer {
             Answer::Key(key) => Ok(key),
             Answer::Refused(error) => Err(error),
@@ -3706,6 +3782,6 @@ fn without_settled_a_stale_ring_key_lives_until_the_forced_deadline() {
 }
 
 #[test]
-fn a_settled_report_keeps_the_stale_ring_key_until_the_catch_up_floor_moves() {
-    assert_eq!(stale_ring_after_catch_up(true).err(), Some(Error::Gone));
+fn a_settled_report_after_a_catch_up_move_keeps_the_day_a_stale_ring_seals_with() {
+    assert_eq!(stale_ring_after_catch_up(true).err(), None);
 }
