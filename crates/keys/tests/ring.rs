@@ -3240,7 +3240,7 @@ fn search_keys_start_at_oldest_or_seven_days_back() {
 }
 
 #[test]
-fn settled_is_sent_only_when_it_moves_forward() {
+fn settled_stat_keeps_the_highest_day() {
     let driver = Rc::new(SimDriver::new(13, quiet()));
     run(&driver, async {
         let _server = serve("/a", 1).await;
