@@ -18,7 +18,7 @@ use rt::{JoinHandle, Runtime, sleep, spawn, timeout};
 use sched::{
     Answer, Answered, Attempt, Batched, Bounced, Clock, Draft, Keys, Kind, Limits, Meshes, Node,
     OwnStats, Parts, QueueDone, QueueRefusal, Reason, Refusal, Running, SITE_PAGE, Settings,
-    SiteRow, Transport, Unsealable, Unwrapped,
+    SiteRow, Suppression, Transport, Unsealable, Unwrapped,
 };
 use spool::{Body, Head, HeadClear, Message, MessageId, SLICE, Slice};
 use store::{Client, DataFile, Options, SLOT_SIZE, Setup, boot};
@@ -60,6 +60,7 @@ const REBOUND: [&str; 2] = ["example.org", "a.example"];
 
 type Key = (u16, u64, u32);
 type Named = (u32, Box<str>, u32);
+type Pair = (u32, Box<str>);
 
 #[derive(Default)]
 struct World {
@@ -81,6 +82,9 @@ struct World {
     taken: BTreeMap<u32, u64>,
     counted: BTreeMap<u32, u64>,
     bounces: Vec<(u32, Box<str>, bool)>,
+    earlier: BTreeSet<Pair>,
+    recovered: Vec<(Pair, Option<Suppression>)>,
+    unread: u64,
 }
 
 type Shared = Rc<RefCell<World>>;
@@ -266,35 +270,57 @@ impl Transport for Simulated {
             }
         }
         sleep(Duration::from_millis(1 + self.below(2_000))).await;
-        let mut world = self.world.borrow_mut();
-        attempt
-            .recipients
-            .iter()
-            .map(|c| {
-                let answer = self.answer();
-                if matches!(answer, Answer::Delivered | Answer::Failed) {
-                    world.finals.insert(key(attempt.message, c.recipient));
-                }
-                let bounced = (answer == Answer::Failed).then(|| {
-                    let id = attempt.message;
-                    let address: Box<str> =
-                        format!("gone{}x{}x{}@example.org", id.shard, id.key, c.recipient).into();
-                    let live = !self.below(4).is_multiple_of(4);
-                    world.bounces.push((attempt.tenant, address.clone(), live));
-                    Bounced {
-                        generation: if live { 1 } else { 2 },
-                        address,
+        let answered: Vec<Answered> = {
+            let mut world = self.world.borrow_mut();
+            attempt
+                .recipients
+                .iter()
+                .map(|c| {
+                    let answer = self.answer();
+                    if matches!(answer, Answer::Delivered | Answer::Failed) {
+                        world.finals.insert(key(attempt.message, c.recipient));
                     }
-                });
-                Answered {
-                    recipient: c.recipient,
-                    answer,
-                    reply: Vec::new(),
-                    event: None,
-                    bounced,
-                }
-            })
-            .collect()
+                    let bounced = (answer == Answer::Failed).then(|| {
+                        let id = attempt.message;
+                        let address: Box<str> =
+                            format!("gone{}x{}x{}@example.org", id.shard, id.key, c.recipient)
+                                .into();
+                        let live = !self.below(4).is_multiple_of(4);
+                        world.bounces.push((attempt.tenant, address.clone(), live));
+                        Bounced {
+                            generation: if live { 1 } else { 2 },
+                            address,
+                        }
+                    });
+                    Answered {
+                        recipient: c.recipient,
+                        answer,
+                        reply: Vec::new(),
+                        event: None,
+                        bounced,
+                    }
+                })
+                .collect()
+        };
+        for bounced in answered.iter().filter_map(|a| a.bounced.as_ref()) {
+            let pair = (attempt.tenant, bounced.address.clone());
+            if bounced.generation == 1 || !self.world.borrow().earlier.contains(&pair) {
+                continue;
+            }
+            let node = self.world.borrow().nodes[usize::from(self.core)].clone();
+            let lists = node.suppressions();
+            let read = timeout(
+                Duration::from_secs(60),
+                lists.get(attempt.tenant, &bounced.address),
+            )
+            .await;
+            let mut world = self.world.borrow_mut();
+            match read {
+                Ok(Ok(read)) => world.recovered.push((pair, read)),
+                _ => world.unread += 1,
+            }
+        }
+        answered
     }
 
     fn sites(&self) -> Vec<SiteRow> {
@@ -878,7 +904,14 @@ fn session(
     let Some((runnings, shards)) = start(&machine, booted.starts, driver, world, cores) else {
         return Session::default();
     };
-    world.borrow_mut().bounces.clear();
+    let before = std::mem::take(&mut world.borrow_mut().bounces);
+    let live = before
+        .into_iter()
+        .filter(|(_, _, live)| *live)
+        .map(|(t, a, _)| (t, a));
+    world.borrow_mut().earlier.extend(live);
+    world.borrow_mut().recovered.clear();
+    world.borrow_mut().unread = 0;
     started(&world.borrow());
     let running = Rc::new(Cell::new(true));
     let nodes = world.borrow().nodes.clone();
@@ -955,11 +988,12 @@ async fn bounce_check(
     nodes: &[Node<Simulated>],
     session: &mut Session,
 ) {
-    let bounces = std::mem::take(&mut world.borrow_mut().bounces);
+    let bounces = world.borrow().bounces.clone();
     let checked = Rc::new(Cell::new(None));
     let check = {
         let checked = Rc::clone(&checked);
         let nodes = nodes.to_vec();
+        let world = Rc::clone(world);
         async move {
             let want = u64::try_from(bounces.len()).expect("fits");
             while nodes
@@ -970,7 +1004,12 @@ async fn bounce_check(
             {
                 sleep(Duration::from_millis(100)).await;
             }
-            checked.set(bounces_checked(&nodes[0], bounces).await);
+            let (earlier, recovered, unread) = {
+                let world = world.borrow();
+                (world.earlier.clone(), world.recovered.clone(), world.unread)
+            };
+            let found = bounces_checked(&nodes[0], bounces, &earlier, &recovered, unread);
+            checked.set(found.await);
         }
     };
     let _ = timeout(
@@ -987,15 +1026,37 @@ async fn bounce_check(
 async fn bounces_checked(
     node: &Node<Simulated>,
     bounces: Vec<(u32, Box<str>, bool)>,
+    earlier: &BTreeSet<Pair>,
+    recovered: &[(Pair, Option<Suppression>)],
+    unread: u64,
 ) -> Option<(u64, u64)> {
-    let (mut suppressed, mut wrong) = (0, 0);
+    let current: BTreeSet<Pair> = bounces
+        .iter()
+        .filter(|(_, _, live)| *live)
+        .map(|(t, a, _)| (*t, a.clone()))
+        .collect();
+    let (mut suppressed, mut wrong) = (0, unread);
     for (tenant, address, live) in bounces {
         let other = tenant % 3 + 1;
         let mine = node.suppressions().get(tenant, &address).await.ok()?;
         let theirs = node.suppressions().get(other, &address).await.ok()?;
+        let valid = |s: Option<Suppression>| {
+            s.is_none_or(|s| s.reason == Reason::Bounce && s.until.is_none())
+        };
+        let permanent = mine.is_some() && valid(mine);
+        let pair = (tenant, address);
+        let reads: Vec<Option<Suppression>> = recovered
+            .iter()
+            .filter(|(p, _)| *p == pair)
+            .map(|(_, r)| *r)
+            .collect();
+        let captured = !reads.is_empty() && reads.iter().all(|r| valid(*r));
+        let recovering = !live && earlier.contains(&pair);
         let right = theirs.is_none()
-            && if live {
-                mine.is_some_and(|s| s.reason == Reason::Bounce && s.until.is_none())
+            && if current.contains(&pair) {
+                permanent && (!recovering || captured)
+            } else if recovering {
+                captured && reads.iter().all(|r| *r == mine)
             } else {
                 mine.is_none()
             };
@@ -1278,8 +1339,17 @@ where
     Fut: Future<Output = ()> + 'static,
 {
     let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    two_cores(&driver, true, check);
+}
+
+fn two_cores<F, Fut, T>(driver: &Rc<SimDriver>, stop: bool, check: F) -> T
+where
+    F: FnOnce(Vec<Node<Simulated>>, u16) -> Fut + 'static,
+    Fut: Future<Output = T> + 'static,
+    T: 'static,
+{
     let world: Shared = Rc::default();
-    let machine = Machine::new(Rc::clone(&driver), 3, Stalls::default());
+    let machine = Machine::new(Rc::clone(driver), 3, Stalls::default());
     let setup_store = Setup {
         cores: 2,
         credits: 4,
@@ -1288,7 +1358,7 @@ where
     };
     let booted = machine.block_on(0, boot(PATH, setup_store)).expect("boot");
     let committer = machine.spawn_on(0, booted.committer.run());
-    let (runnings, shards) = start(&machine, booted.starts, &driver, &world, 2).expect("start");
+    let (runnings, shards) = start(&machine, booted.starts, driver, &world, 2).expect("start");
     let nodes = world.borrow().nodes.clone();
     let configured = {
         let node = nodes[0].clone();
@@ -1298,10 +1368,14 @@ where
     assert!(configured);
     let checked = nodes.clone();
     let shard = shards[0][0];
-    machine.block_on(1, async move {
+    let out = machine.block_on(1, async move {
         ready(&checked[0]).await;
-        check(checked, shard).await;
+        check(checked, shard).await
     });
+    if !stop {
+        world.borrow_mut().nodes.clear();
+        return out;
+    }
     let client = booted.client;
     machine.block_on(0, async move {
         for node in &nodes {
@@ -1315,6 +1389,7 @@ where
         drop(client);
         drop(committer.await);
     });
+    out
 }
 
 #[test]
@@ -1476,4 +1551,81 @@ async fn site_admin(nodes: Vec<Node<Simulated>>, _shard: u16) {
 #[test]
 fn admin_site_list_merges_and_pages_rows_from_every_core() {
     on_two_cores(7, site_admin);
+}
+
+async fn bounce_kept(nodes: Vec<Node<Simulated>>, _shard: u16) -> Suppression {
+    timeout(Duration::from_secs(60), async {
+        for core in &nodes {
+            ready(core).await;
+        }
+        let lists = nodes[0].suppressions();
+        lists
+            .bounce(1, 1, "kept@example.org")
+            .await
+            .expect("bounce");
+        let kept = lists.get(1, "kept@example.org").await.expect("get");
+        let kept = kept.expect("kept");
+        assert_eq!((kept.reason, kept.until), (Reason::Bounce, None));
+        assert_eq!(
+            lists.bounce(1, 2, "kept@example.org").await,
+            Err(Refusal::Tenant)
+        );
+        assert_eq!(lists.get(1, "kept@example.org").await, Ok(Some(kept)));
+        assert_eq!(
+            lists.bounce(1, 2, "clean@example.org").await,
+            Err(Refusal::Tenant)
+        );
+        assert_eq!(lists.get(1, "clean@example.org").await, Ok(None));
+        kept
+    })
+    .await
+    .expect("bounce written in time")
+}
+
+async fn refused_after_crash(nodes: Vec<Node<Simulated>>, kept: Suppression) {
+    timeout(Duration::from_secs(60), async {
+        for core in &nodes {
+            ready(core).await;
+        }
+        let lists = nodes[0].suppressions();
+        assert_eq!(lists.get(1, "kept@example.org").await, Ok(Some(kept)));
+        assert_eq!(lists.get(1, "clean@example.org").await, Ok(None));
+        assert_eq!(
+            lists.bounce(1, 2, "kept@example.org").await,
+            Err(Refusal::Tenant)
+        );
+        assert_eq!(lists.get(1, "kept@example.org").await, Ok(Some(kept)));
+        assert_eq!(
+            lists.bounce(1, 2, "clean@example.org").await,
+            Err(Refusal::Tenant)
+        );
+        assert_eq!(lists.get(1, "clean@example.org").await, Ok(None));
+        for other in [2, 3] {
+            assert_eq!(lists.get(other, "kept@example.org").await, Ok(None));
+            assert_eq!(lists.get(other, "clean@example.org").await, Ok(None));
+        }
+        assert_eq!(lists.remove(2, "kept@example.org").await, Ok(false));
+        assert_eq!(lists.get(1, "kept@example.org").await, Ok(Some(kept)));
+        lists
+            .bounce(1, 1, "fresh@example.org")
+            .await
+            .expect("bounce");
+        let fresh = lists.get(1, "fresh@example.org").await.expect("get");
+        assert_eq!(
+            fresh.map(|s| (s.reason, s.until)),
+            Some((Reason::Bounce, None))
+        );
+        assert_eq!(lists.get(2, "fresh@example.org").await, Ok(None));
+    })
+    .await
+    .expect("refused bounce checked in time");
+}
+
+#[test]
+fn a_refused_bounce_keeps_suppressions_across_a_crash() {
+    let first = Rc::new(SimDriver::with_disk(8, Config::default(), created(8)));
+    let kept = two_cores(&first, false, bounce_kept);
+    let second = Rc::new(SimDriver::with_disk(9, Config::default(), first.crash()));
+    let check = move |nodes, _| refused_after_crash(nodes, kept);
+    two_cores(&second, true, check);
 }
