@@ -84,6 +84,7 @@ struct World {
     bounces: Vec<(u32, Box<str>, bool)>,
     earlier: BTreeSet<Pair>,
     recovered: Vec<(Pair, Option<Suppression>)>,
+    before_suspend: BTreeMap<Pair, Option<Suppression>>,
     unread: u64,
 }
 
@@ -304,7 +305,7 @@ impl Transport for Simulated {
         };
         for bounced in answered.iter().filter_map(|a| a.bounced.as_ref()) {
             let pair = (attempt.tenant, bounced.address.clone());
-            if bounced.generation == 1 || !self.world.borrow().earlier.contains(&pair) {
+            if !self.world.borrow().earlier.contains(&pair) {
                 continue;
             }
             let node = self.world.borrow().nodes[usize::from(self.core)].clone();
@@ -314,10 +315,20 @@ impl Transport for Simulated {
                 lists.get(attempt.tenant, &bounced.address),
             )
             .await;
+            let suspended = node
+                .table()
+                .tenant(attempt.tenant)
+                .is_some_and(|t| t.state == State::Suspended);
             let mut world = self.world.borrow_mut();
-            match read {
-                Ok(Ok(read)) => world.recovered.push((pair, read)),
-                _ => world.unread += 1,
+            let captured = match read {
+                Ok(Ok(value)) => Some(value),
+                Ok(Err(Refusal::Tenant)) if suspended => world.before_suspend.get(&pair).copied(),
+                _ => None,
+            };
+            if let Some(value) = captured {
+                world.recovered.push((pair, value));
+            } else {
+                world.unread += 1;
             }
         }
         answered
@@ -656,6 +667,19 @@ async fn setup(node: &Node<Simulated>, world: &Shared) -> bool {
             }
         }
     }
+    let earlier: Vec<Pair> = world
+        .borrow()
+        .earlier
+        .iter()
+        .filter(|(tenant, _)| *tenant == 3)
+        .cloned()
+        .collect();
+    for pair in earlier {
+        let Ok(value) = node.suppressions().get(pair.0, &pair.1).await else {
+            return false;
+        };
+        world.borrow_mut().before_suspend.insert(pair, value);
+    }
     true
 }
 
@@ -911,6 +935,7 @@ fn session(
         .map(|(t, a, _)| (t, a));
     world.borrow_mut().earlier.extend(live);
     world.borrow_mut().recovered.clear();
+    world.borrow_mut().before_suspend.clear();
     world.borrow_mut().unread = 0;
     started(&world.borrow());
     let running = Rc::new(Cell::new(true));
@@ -1051,10 +1076,11 @@ async fn bounces_checked(
             .map(|(_, r)| *r)
             .collect();
         let captured = !reads.is_empty() && reads.iter().all(|r| valid(*r));
-        let recovering = !live && earlier.contains(&pair);
+        let recovering = earlier.contains(&pair);
         let right = theirs.is_none()
             && if current.contains(&pair) {
-                permanent && (!recovering || captured)
+                permanent
+                    && (!recovering || captured && reads.iter().all(|r| r.is_none() || *r == mine))
             } else if recovering {
                 captured && reads.iter().all(|r| *r == mine)
             } else {
@@ -1600,6 +1626,11 @@ async fn refused_after_crash(nodes: Vec<Node<Simulated>>, kept: Suppression) {
             Err(Refusal::Tenant)
         );
         assert_eq!(lists.get(1, "clean@example.org").await, Ok(None));
+        lists
+            .bounce(1, 1, "kept@example.org")
+            .await
+            .expect("duplicate bounce");
+        assert_eq!(lists.get(1, "kept@example.org").await, Ok(Some(kept)));
         for other in [2, 3] {
             assert_eq!(lists.get(other, "kept@example.org").await, Ok(None));
             assert_eq!(lists.get(other, "clean@example.org").await, Ok(None));
@@ -1628,4 +1659,61 @@ fn a_refused_bounce_keeps_suppressions_across_a_crash() {
     let second = Rc::new(SimDriver::with_disk(9, Config::default(), first.crash()));
     let check = move |nodes, _| refused_after_crash(nodes, kept);
     two_cores(&second, true, check);
+}
+
+#[test]
+fn acknowledged_scheduler_bounces_survive_a_crash() {
+    let first = Rc::new(SimDriver::with_disk(8, Config::default(), created(8)));
+    let kept = two_cores(&first, false, |nodes, shard| async move {
+        timeout(HORIZON, async {
+            let node = &nodes[0];
+            let transport = node.sched().transport();
+            let world = Rc::clone(&transport.world);
+            let driver = Rc::clone(&transport.driver);
+            intake(
+                node.clone(),
+                vec![shard],
+                Rc::clone(&driver),
+                Rc::clone(&world),
+            )
+            .await;
+            settle(&world).await;
+            let mut run = Session::default();
+            bounce_check(&driver, &world, &nodes, &mut run).await;
+            assert_eq!(run.bounce_wrong, 0);
+            assert!(run.bounced > 0);
+            assert_eq!(
+                nodes.iter().map(|n| n.sched().bounced()).sum::<u64>(),
+                run.bounced
+            );
+            let bounces = world.borrow().bounces.clone();
+            let mut kept = Vec::new();
+            for (tenant, address, live) in bounces {
+                if live {
+                    let value = node
+                        .suppressions()
+                        .get(tenant, &address)
+                        .await
+                        .expect("get")
+                        .expect("bounce");
+                    kept.push((tenant, address, value));
+                }
+            }
+            kept
+        })
+        .await
+        .expect("scheduler bounces acknowledged in time")
+    });
+    let second = Rc::new(SimDriver::with_disk(9, Config::default(), first.crash()));
+    two_cores(&second, true, |nodes, _| async move {
+        timeout(Duration::from_secs(60), async {
+            let lists = nodes[0].suppressions();
+            for (tenant, address, value) in kept {
+                assert_eq!(lists.get(tenant, &address).await, Ok(Some(value)));
+                assert_eq!(lists.get(tenant % 3 + 1, &address).await, Ok(None));
+            }
+        })
+        .await
+        .expect("scheduler bounces checked in time");
+    });
 }
