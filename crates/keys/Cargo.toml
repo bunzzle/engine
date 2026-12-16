@@ -13,7 +13,7 @@ rt = { path = "../rt" }
 sys = { path = "../sys" }
 
 [dev-dependencies]
-aws-lc-rs = "=1.19.0"
+aws-lc-rs = "=1.20.0"
 
 [[test]]
 name = "keys"
