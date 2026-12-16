@@ -620,7 +620,11 @@ fn blocked(seed: u64) {
                 }
             }
         });
-        sleep(Duration::from_millis(50)).await;
+        let deadline = rt::now() + Duration::from_secs(1);
+        while lease.used(&QUEUED) + leases[other].used(&QUEUED) < LIMIT {
+            assert!(rt::now() < deadline, "capacity not reached, seed {seed}");
+            sleep(Duration::from_millis(1)).await;
+        }
         leases[other].block(&QUEUED);
         let (held, refused) = waiter.await;
         assert!(matches!(refused, Error::Blocked), "{refused}");
@@ -638,6 +642,7 @@ fn blocked(seed: u64) {
             ));
             assert_eq!(core.held(&QUEUED), core.used(&QUEUED));
         }
+        assert_eq!(leases[owner].granted(&QUEUED), LIMIT);
         lease.free(&QUEUED, 9);
         lease.give_back(
             &QUEUED,
@@ -647,7 +652,10 @@ fn blocked(seed: u64) {
             },
         );
         leases[other].free(&QUEUED, held);
-        sleep(Duration::from_millis(10)).await;
+        let deadline = rt::now() + Duration::from_secs(1);
+        while leases[owner].granted(&QUEUED) > 0 && rt::now() < deadline {
+            sleep(Duration::from_millis(1)).await;
+        }
         assert_eq!(leases[owner].granted(&QUEUED), 0);
         lease.unblock(&QUEUED);
         let deadline = rt::now() + Duration::from_secs(1);
