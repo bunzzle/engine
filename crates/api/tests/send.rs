@@ -2748,7 +2748,19 @@ fn webhook_get_and_list_include_reported_status_and_lost() {
             .await
             .expect("cursor");
             let task = node.start_hooks(Rc::new(ApiStatus(first_private, second_private)));
-            check_hook_status(&mut http, &tokens.first, &first_id, &second_id).await;
+            let deadline = rt::now() + Duration::from_secs(65);
+            while hooks
+                .iter()
+                .any(|hook| node.hook_status(hook).last_status.is_none())
+            {
+                assert!(rt::now() < deadline, "missing hook report, seed {seed}");
+                sleep(Duration::from_millis(100)).await;
+            }
+            let since = node
+                .hook_status(&hooks[0])
+                .failing_since
+                .expect("failure time");
+            check_hook_status(&mut http, &tokens.first, &first_id, &second_id, since).await;
             drop(task);
             owners.stop();
             ports.close().await;
@@ -2758,8 +2770,14 @@ fn webhook_get_and_list_include_reported_status_and_lost() {
     });
 }
 
-async fn check_hook_status(http: &mut Http, token: &str, first_id: &str, second_id: &str) {
-    sleep(Duration::from_secs(61)).await;
+async fn check_hook_status(
+    http: &mut Http,
+    token: &str,
+    first_id: &str,
+    second_id: &str,
+    since: u64,
+) {
+    let failing_since = rfc3339(since);
     *http = Http::plain().await;
     let first_path = format!("/v1/webhooks/{first_id}");
     let failed = http
@@ -2767,6 +2785,7 @@ async fn check_hook_status(http: &mut Http, token: &str, first_id: &str, second_
         .await
         .json();
     assert!(text_of(&failed, "failing_since").ends_with('Z'));
+    assert_eq!(text_of(&failed, "failing_since"), failing_since);
     assert_eq!(failed.get("last_status").and_then(Value::as_u64), Some(503));
     assert_eq!(failed.get("lost").and_then(Value::as_u64), Some(7));
     let succeeded = http
@@ -2783,6 +2802,7 @@ async fn check_hook_status(http: &mut Http, token: &str, first_id: &str, second_
         succeeded.get("last_status").and_then(Value::as_u64),
         Some(204)
     );
+    assert_eq!(succeeded.get("lost").and_then(Value::as_u64), Some(0));
     let listed = listed(
         &http
             .send_reply(&hook_call("GET", "/v1/webhooks", token, None))
@@ -2792,11 +2812,25 @@ async fn check_hook_status(http: &mut Http, token: &str, first_id: &str, second_
         .iter()
         .find(|hook| text_of(hook, "id") == first_id)
         .expect("failed hook");
+    assert_eq!(text_of(listed_failed, "failing_since"), failing_since);
     assert_eq!(
         listed_failed.get("last_status").and_then(Value::as_u64),
         Some(503)
     );
     assert_eq!(listed_failed.get("lost").and_then(Value::as_u64), Some(7));
+    let listed_succeeded = listed
+        .iter()
+        .find(|hook| text_of(hook, "id") == second_id)
+        .expect("succeeded hook");
+    assert_eq!(listed_succeeded.get("failing_since"), Some(&Value::Null));
+    assert_eq!(
+        listed_succeeded.get("last_status").and_then(Value::as_u64),
+        Some(204)
+    );
+    assert_eq!(
+        listed_succeeded.get("lost").and_then(Value::as_u64),
+        Some(0)
+    );
 
     let paused = http
         .send_reply(&hook_call(
