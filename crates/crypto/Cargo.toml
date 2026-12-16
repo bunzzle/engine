@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-aws-lc-rs = "=1.19.0"
+aws-lc-rs = "=1.20.0"
 sys = { path = "../sys" }
 
 [lints]

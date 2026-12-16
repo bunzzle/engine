@@ -19,7 +19,7 @@ spool = { path = "../spool" }
 store = { path = "../store" }
 
 [dev-dependencies]
-aws-lc-rs = "=1.19.0"
+aws-lc-rs = "=1.20.0"
 
 [[test]]
 name = "sched"
