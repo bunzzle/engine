@@ -512,6 +512,32 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_hook_keeps_its_failure_when_the_lost_count_changes() {
+        let (mut table, mut hook) = fixture();
+        let mut reports = Reports::new(1);
+        reports.prune(&table, 0);
+        reports.ingest(0, 2, vec![report(1, false, Some(1))], true, &table, 2);
+        hook.state = HookState::Paused;
+        let note = Note::Update(control::Update {
+            version: 2,
+            object: Object::Hook(hook.clone()),
+        });
+        reports.change(&note, &table, 3);
+        table.take(note);
+        reports.prune(&table, 3);
+        let idle = HookReport {
+            stream: None,
+            lost: 8,
+            ..report(1, false, None)
+        };
+        reports.ingest(0, 4, vec![idle], true, &table, 4);
+        let status = reports.status(&hook);
+        assert_eq!(status.failing_since, Some(1));
+        assert_eq!(status.last_status, Some(500));
+        assert_eq!(status.lost, 8);
+    }
+
+    #[test]
     fn a_generation_change_prunes_the_old_hook_status() {
         let (mut table, hook) = fixture();
         let mut reports = Reports::new(1);
