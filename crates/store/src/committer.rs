@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use metrics::Slab;
@@ -118,6 +118,7 @@ impl Drop for Lease {
 #[derive(Clone)]
 pub struct Client {
     pub(crate) sender: Sender<Request>,
+    pub(crate) failed: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -203,6 +204,7 @@ pub struct Committer {
     part_timeout: Duration,
     compaction: Compaction,
     failed: bool,
+    failure: Arc<AtomicBool>,
     probe: Probe,
     tally: Tally,
 }
@@ -213,6 +215,7 @@ impl Committer {
         assert_eq!(state.regions.count(), count, "region count mismatch");
         assert_eq!(state.epochs.len(), count as usize, "epoch count mismatch");
         let (sender, inbox) = channel();
+        let failure = Arc::new(AtomicBool::new(false));
         let committer = Self {
             data,
             journal,
@@ -245,10 +248,15 @@ impl Committer {
             part_timeout: PART_TIMEOUT,
             compaction: Compaction::new(count),
             failed: false,
+            failure: Arc::clone(&failure),
             probe: Probe::default(),
             tally: Tally::default(),
         };
-        (committer, Client { sender })
+        let client = Client {
+            sender,
+            failed: failure,
+        };
+        (committer, client)
     }
 
     pub fn session(&mut self, client: &Client, credits: u32, flush: u32) -> (Session, Results) {
@@ -299,6 +307,11 @@ impl Committer {
                 self.send_event(session, event);
             }
         }
+    }
+
+    fn fail(&mut self) {
+        self.failed = true;
+        self.failure.store(true, Ordering::Release);
     }
 
     fn send_event(&mut self, session: usize, event: Event) {
@@ -656,7 +669,7 @@ impl Committer {
     ) {
         let Ok(sequence) = self.write(buffers, &commit).await else {
             self.usage.forget();
-            self.failed = true;
+            self.fail();
             for entry in accepted {
                 self.reply(entry.reply, Err(Error::Failed));
             }

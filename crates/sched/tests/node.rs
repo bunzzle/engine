@@ -16,7 +16,7 @@ use sched::{
     Oldest, Sched, Transport, Unsealable, Unwrapped,
 };
 use spool::{Body, Head, HeadClear, Message, MessageId, SLICE, Slice, Spool};
-use store::{Client, DataFile, Keeper, Options, SLOT_SIZE, Setup, boot};
+use store::{Claim, Client, DataFile, Keeper, Options, SLOT_SIZE, Setup, boot};
 
 const PATH: &str = "/data/store";
 const SHARDS: u16 = 4;
@@ -26,6 +26,9 @@ const SLACK: u64 = 1_000;
 const HORIZON: Duration = Duration::from_hours(7 * 24);
 const FIRST: Duration = Duration::from_mins(30);
 const MILLION: u32 = 1_000_000;
+const SETTLED: u64 = 1_000;
+const FILL_AT: Duration = Duration::from_mins(29);
+const FILL_FOR: Duration = Duration::from_mins(20);
 
 const OPTIONS: Options = Options {
     journal_size: 8 * SLOT_SIZE,
@@ -66,6 +69,13 @@ struct World {
     spools: Vec<Spool>,
     closing: bool,
     given: BTreeMap<u32, AnswerStats>,
+    fault: Option<u64>,
+    fault_seen: Option<u64>,
+    after_fault: u64,
+    fill: bool,
+    scheds: Vec<Sched<Simulated>>,
+    unsaved_seen: BTreeMap<usize, u64>,
+    while_unsaved: u64,
 }
 
 type Shared = Rc<RefCell<World>>;
@@ -155,11 +165,25 @@ impl Simulated {
         let now = self.clock.now();
         let mut world = self.world.borrow_mut();
         world.attempts += 1;
+        if world.fault.is_some_and(|n| self.driver.syncs() >= n) {
+            let seen = *world.fault_seen.get_or_insert(now);
+            if now > seen + SETTLED {
+                world.after_fault += 1;
+            }
+        }
+        let owner = usize::from(attempt.message.shard % CORES);
+        if world.scheds.get(owner).is_some_and(|s| s.unsaved() > 0) {
+            let seen = *world.unsaved_seen.entry(owner).or_insert(now);
+            if now > seen + SETTLED {
+                world.while_unsaved += 1;
+            }
+        } else {
+            world.unsaved_seen.remove(&owner);
+        }
         let destination = &attempt.destination;
         if *destination.domain != domain(attempt.queue) || destination.pool != attempt.queue % 3 {
             world.misrouted += 1;
         }
-        let owner = usize::from(attempt.message.shard % CORES);
         let Some(spool) = world.spools.get(owner).cloned() else {
             assert!(world.closing, "attempt without its spool");
             return;
@@ -427,6 +451,17 @@ fn ticker(client: Client, running: Rc<Cell<bool>>) -> JoinHandle<()> {
     })
 }
 
+async fn fill(client: Client) {
+    sleep(FILL_AT).await;
+    let mut leases = Vec::new();
+    for _ in 0..FILL_FOR.as_secs() {
+        while let Ok(lease) = client.allocate(Claim::Control).await {
+            leases.push(lease);
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn halted(driver: Rc<SimDriver>) {
     while !driver.is_halted() {
         sleep(Duration::from_secs(1)).await;
@@ -544,6 +579,7 @@ fn start_cores(
         });
         started.1.push(done);
         started.2.push((core, spool, shards));
+        world.borrow_mut().scheds.push(sched.clone());
         started.0.push(sched);
     }
     Some(started)
@@ -559,7 +595,7 @@ fn session(driver: &Rc<SimDriver>, world: &Shared, intake_on: bool, limit: Durat
         cores: CORES,
         credits: 4,
         reserve: 0,
-        flush: 0,
+        flush: u32::from(world.borrow().fill),
     };
     let Ok(Ok(booted)) = machine.block_on(0, async move {
         timeout(Duration::from_secs(60), boot(PATH, setup)).await
@@ -568,6 +604,7 @@ fn session(driver: &Rc<SimDriver>, world: &Shared, intake_on: bool, limit: Durat
     };
     let committer = machine.spawn_on(0, booted.committer.run());
     world.borrow_mut().spools.clear();
+    world.borrow_mut().scheds.clear();
     world.borrow_mut().in_attempt.clear();
     world.borrow_mut().closing = false;
     let Some((scheds, meshes, feeds, owners, closers)) =
@@ -590,6 +627,9 @@ fn session(driver: &Rc<SimDriver>, world: &Shared, intake_on: bool, limit: Durat
         }
     }
     let client = booted.client;
+    if world.borrow().fill {
+        drop(machine.spawn_on(0, fill(client.clone())));
+    }
     let watched = Rc::clone(world);
     let power = Rc::clone(driver);
     let result = machine.block_on(0, async move {
@@ -632,6 +672,7 @@ fn session(driver: &Rc<SimDriver>, world: &Shared, intake_on: bool, limit: Durat
             }
             drop(scheds);
             watched.borrow_mut().spools.clear();
+            watched.borrow_mut().scheds.clear();
             drop(client);
             drop(committer.await);
         };
@@ -639,6 +680,7 @@ fn session(driver: &Rc<SimDriver>, world: &Shared, intake_on: bool, limit: Durat
         session
     });
     world.borrow_mut().spools.clear();
+    world.borrow_mut().scheds.clear();
     result
 }
 
@@ -788,6 +830,71 @@ fn restart(seed: u64) {
     assert_eq!(run.refused, 0, "seed {seed}: enqueue refused");
     assert!(world.borrow().restored > 0, "seed {seed}: nothing restored");
     verify(seed, &world.borrow());
+}
+
+fn store_failure(seed: u64) {
+    let fault = 25 + seed;
+    let world: Shared = Rc::default();
+    world.borrow_mut().fault = Some(fault);
+    let first = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    first.fail_sync(fault);
+    let run = session(&first, &world, true, Duration::from_hours(12));
+    assert!(first.syncs() >= fault, "seed {seed}: no sync failed");
+    assert!(run.errors > 0, "seed {seed}: no result write failed");
+    {
+        let mut world = world.borrow_mut();
+        let most = world.finals.values().max().copied();
+        assert_eq!(
+            most,
+            Some(1),
+            "seed {seed}: sent again after a final answer"
+        );
+        assert_eq!(world.after_fault, 0, "seed {seed}: attempt after the fault");
+        world.fault = None;
+    }
+    let second = Rc::new(SimDriver::with_disk(
+        seed + 1,
+        Config::default(),
+        first.crash(),
+    ));
+    let run = session(&second, &world, false, HORIZON);
+    assert!(
+        run.finished,
+        "seed {seed}: not every message finished after restart"
+    );
+    let world = world.borrow();
+    assert!(world.restored > 0, "seed {seed}: nothing restored");
+    verify(seed, &world);
+    assert!(
+        world.finals.values().all(|n| *n <= 2),
+        "seed {seed}: sent again more than once"
+    );
+}
+
+fn store_full(seed: u64) {
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let world: Shared = Rc::default();
+    world.borrow_mut().fill = true;
+    let run = session(&driver, &world, true, HORIZON);
+    assert!(run.finished, "seed {seed}: not every message finished");
+    assert!(run.errors > 0, "seed {seed}: no result write failed");
+    let world = world.borrow();
+    verify(seed, &world);
+    assert_eq!(world.while_unsaved, 0, "seed {seed}: attempt while paused");
+    assert!(
+        world.finals.values().all(|n| *n == 1),
+        "seed {seed}: sent again after a final answer"
+    );
+}
+
+#[test]
+fn a_store_failure_stops_delivery_and_a_restart_resends_at_most_once() {
+    check(0..8, store_failure);
+}
+
+#[test]
+fn a_full_store_keeps_results_until_they_are_saved() {
+    check(0..8, store_full);
 }
 
 #[test]

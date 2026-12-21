@@ -62,7 +62,7 @@ pub use node::{
 pub use normal::{MAX_ADDRESS, normalize, punycode};
 pub use policy::{
     Answer, BACKOFF, CLASS_FULL, CLASS_GREYLIST, CLASS_RETRY_AFTER, CLASS_THROTTLE, Kind, LONGEST,
-    clamp, delay, report_retry,
+    clamp, delay,
 };
 pub use reader::{EventPage, MAX_LIMIT as EVENTS_LIMIT, Read as EventRead, ReadError, SearchStats};
 pub use requests::{

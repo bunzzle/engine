@@ -36,15 +36,15 @@ struct Node {
 
 impl Node {
     async fn open() -> Self {
-        Self::open_with(None).await
+        Self::open_with(None, 0).await
     }
 
-    async fn open_with(tiering: Option<Tiering>) -> Self {
+    async fn open_with(tiering: Option<Tiering>, flush: u32) -> Self {
         let setup = Setup {
             cores: 1,
             credits: 4,
             reserve: 0,
-            flush: 0,
+            flush,
         };
         let booted = boot(PATH, setup).await.expect("boot");
         let committer = spawn(async move { drop(booted.committer.run().await) });
@@ -209,12 +209,12 @@ async fn tails(spool: &Spool) -> Vec<(u64, u8)> {
 #[test]
 fn event_units_are_written_and_dropped_whole_and_counted_by_cause() {
     on(created(), || async {
-        let node = Node::open_with(Some(Tiering {
+        let tiering = Tiering {
             flush_size: 0,
             fan_in: 64,
             ..Tiering::default()
-        }))
-        .await;
+        };
+        let node = Node::open_with(Some(tiering), 0).await;
         let spool = &node.spool;
         let id = node.accept(0, 4, 500).await;
         let report = |n: u8, event: Event| Report {
@@ -436,6 +436,50 @@ fn reports_need_a_claim_and_a_valid_reply() {
             Err(Error::Limit("report"))
         ));
         assert_eq!(spool.recipient(id, 0), Some(READY));
+        node.close().await;
+    });
+}
+
+#[test]
+fn a_report_that_cannot_be_written_keeps_its_claim_and_event() {
+    on(created(), || async {
+        let node = Node::open_with(None, 1).await;
+        let spool = &node.spool;
+        let id = node.accept(0, 100, 500).await;
+        let mut leases = Vec::new();
+        while let Ok(lease) = node.client.allocate(Claim::Control).await {
+            leases.push(lease);
+        }
+        let mut written = 0;
+        let unsaved = loop {
+            spool.claim(id, written).expect("claim");
+            let stamp = spool.stamp(0).expect("stamp");
+            let report = Report {
+                event: Some(Event {
+                    recipient: written,
+                    ..event(1, stamp)
+                }),
+                ..done(written, Outcome::Delivered)
+            };
+            match spool.report(id, vec![report.clone()]).await {
+                Ok(done) => assert_eq!(done, Done::Kept),
+                Err(Error::Store(store::Error::Full)) => break report,
+                Err(error) => panic!("{error:?}"),
+            }
+            written += 1;
+        };
+        refused(spool.claim(id, written), "claimed");
+        assert_eq!(spool.lost_events(), 0);
+        assert_eq!(events(spool).await.len(), written as usize);
+        drop(leases);
+        node.client.checkpoint().await.expect("checkpoint");
+        assert_eq!(
+            spool.report(id, vec![unsaved]).await.expect("report"),
+            Done::Kept
+        );
+        refused(spool.claim(id, written), "final");
+        assert_eq!(spool.lost_events(), 0);
+        assert_eq!(events(spool).await.len(), written as usize + 1);
         node.close().await;
     });
 }

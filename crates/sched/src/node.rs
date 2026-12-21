@@ -15,7 +15,7 @@ use spool::{
 use crate::clock::Clock;
 use crate::error::Refusal;
 use crate::lanes::{Entry, Lanes, Limits, QueueId, Take, Waiting, ranges};
-use crate::policy::{Answer, BACKOFF, Kind, clamp, delay, report_retry};
+use crate::policy::{Answer, BACKOFF, Kind, clamp, delay};
 use crate::sealing::{Keys, Unsealable};
 use crate::sign::{Outgoing, Signing, expiry_events};
 use crate::start::Node;
@@ -27,6 +27,7 @@ const HOLD: u64 = 3_600_000;
 const QUARANTINE: u64 = u64::MAX / 2;
 const UNREADABLE: u64 = 30_000;
 const UNROUTED: u64 = 30_000;
+const UNSAVED: u64 = 60_000;
 const DAMAGED_TRIES: u8 = 3;
 const DAMAGED_KEPT: usize = 4096;
 const UPKEEP: u64 = 60_000;
@@ -202,7 +203,7 @@ struct Inner<T> {
     attempts: RefCell<BTreeMap<u64, u64>>,
     next_attempt: Cell<u64>,
     report_errors: Cell<ReportErrors>,
-    report_streak: Cell<u32>,
+    unsaved: Cell<u64>,
     refused: Cell<u64>,
     unreadable: Cell<u64>,
     unrouted: Cell<u64>,
@@ -234,12 +235,17 @@ impl ReportErrors {
     pub fn count(&mut self, error: &Error) {
         use store::Error as E;
         match error {
-            Error::Store(E::Full | E::Reserve | E::JournalFull) => self.space += 1,
+            error if is_full(error) => self.space += 1,
             Error::Store(E::Busy) => self.busy += 1,
             Error::Store(E::Failed | E::Io(_)) => self.failed += 1,
             _ => self.other += 1,
         }
     }
+}
+
+fn is_full(error: &Error) -> bool {
+    use store::Error as E;
+    matches!(error, Error::Store(E::Full | E::Reserve | E::JournalFull))
 }
 
 pub struct Sched<T> {
@@ -286,7 +292,7 @@ impl<T: Transport + 'static> Sched<T> {
             attempts: RefCell::new(BTreeMap::new()),
             next_attempt: Cell::new(0),
             report_errors: Cell::new(ReportErrors::default()),
-            report_streak: Cell::new(0),
+            unsaved: Cell::new(0),
             refused: Cell::new(0),
             unreadable: Cell::new(0),
             unrouted: Cell::new(0),
@@ -335,6 +341,14 @@ impl<T: Transport + 'static> Sched<T> {
 
     pub fn closed(&self) -> bool {
         self.inner.closed.get()
+    }
+
+    fn store_failed(&self) -> bool {
+        self.inner.spool.changes().store_failed()
+    }
+
+    pub fn unsaved(&self) -> u64 {
+        self.inner.unsaved.get()
     }
 
     pub fn active(&self) -> u32 {
@@ -715,6 +729,7 @@ impl<T: Transport + 'static> Sched<T> {
         let spool = &self.inner.spool;
         let now = self.inner.clock.now();
         let id = route.message;
+        let paused = self.unsaved() > 0 || self.store_failed();
         let mut answers = Vec::new();
         for r in recipients.iter().flat_map(Clone::clone) {
             let answer = match spool.recipient(id, r) {
@@ -723,6 +738,7 @@ impl<T: Transport + 'static> Sched<T> {
                 Some(state) if !forced && state.due > now + self.inner.config.slack => {
                     Claim::Early(state.due)
                 }
+                Some(_) if paused => Claim::Early(now + UNSAVED),
                 Some(_) => match spool.claim(id, r) {
                     Ok(state) => {
                         if let Ok(stamp) = spool.stamp(id.shard) {
@@ -1145,35 +1161,53 @@ impl<T: Transport + 'static> Sched<T> {
                     Outcome::Delivered | Outcome::Failed => (r.recipient, None),
                 })
                 .collect();
-            let recipients: Vec<u32> = back.iter().map(|(r, _)| *r).collect();
-            let spool = &sched.inner.spool;
-            let written = spool.report(route.message, reports).await;
-            let streak = &sched.inner.report_streak;
-            let wait = match &written {
-                Ok(_) => {
-                    streak.set(0);
-                    0
-                }
-                Err(error) => {
-                    spool.release(route.message, &recipients);
-                    let mut errors = sched.inner.report_errors.get();
-                    errors.count(error);
-                    sched.inner.report_errors.set(errors);
-                    streak.set(streak.get().saturating_add(1));
-                    report_retry(streak.get())
-                }
+            let Some(saved) = sched.save(route.message, reports).await else {
+                return;
             };
+            if saved.is_err() {
+                let recipients: Vec<u32> = back.iter().map(|(r, _)| *r).collect();
+                sched.inner.spool.release(route.message, &recipients);
+            }
             let core = queue_core(route.queue, sched.inner.config.shards, sched.inner.cores);
             sched.send(
                 core,
                 Note::Reported {
                     route,
                     reports: back,
-                    done: written.ok(),
-                    wait,
+                    done: saved.ok(),
+                    wait: UNSAVED,
                 },
             );
         }));
+    }
+
+    async fn save(&self, id: MessageId, reports: Vec<Report>) -> Option<Result<Done, Error>> {
+        let unsaved = &self.inner.unsaved;
+        let mut full = false;
+        let saved = loop {
+            let saved = self.inner.spool.report(id, reports.clone()).await;
+            let Err(error) = &saved else {
+                break Some(saved);
+            };
+            let mut errors = self.inner.report_errors.get();
+            errors.count(error);
+            self.inner.report_errors.set(errors);
+            if !matches!(error, Error::Store(_)) {
+                break Some(saved);
+            }
+            if self.closed() || self.store_failed() {
+                break None;
+            }
+            if is_full(error) && !full {
+                full = true;
+                unsaved.set(unsaved.get() + 1);
+            }
+            rt::sleep(std::time::Duration::from_millis(UNSAVED)).await;
+        };
+        if full {
+            unsaved.set(unsaved.get() - 1);
+        }
+        saved
     }
 
     fn reported(

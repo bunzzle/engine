@@ -4,6 +4,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use api::Forward;
 use control::Naming;
@@ -13,10 +14,11 @@ use dns::Resolver;
 use intake::{Ask, Guard, LOADS, Listener, Reports, Watch, listen, watch};
 use keys::{BatchSettings, Client, Connect, Group, Ring, RingSettings};
 use rt::{
-    JoinHandle, Mesh, Notify, Peers, Signal, Signals, TcpListener, UnixListener, spawn, timeout,
+    JoinHandle, Mesh, Notify, Peers, Signal, Signals, TcpListener, UnixListener, sleep, spawn,
+    timeout,
 };
 use sched::{Clock, Keyring, Meshes, Node, Parts, Running, Settings, Transport};
-use store::Core;
+use store::{Changes, Core};
 use tls::rustls::crypto::CryptoProvider;
 use tls::{Acceptor, Certs, Connector};
 
@@ -28,6 +30,7 @@ use crate::{Config, Error, Listen};
 const BACKLOG: u32 = 1024;
 const NAMES: usize = 65_536;
 const RETENTION: u16 = 30;
+const FAILURE_CHECK: Duration = Duration::from_secs(1);
 const STOP: [Signal; 3] = [Signal::Hangup, Signal::Interrupt, Signal::Terminate];
 
 #[derive(Clone)]
@@ -255,7 +258,8 @@ pub async fn run<T: Transport + 'static>(
         admin: admin.as_ref(),
     };
     let publishing = scrape::publishing(metrics, index, sources);
-    let stopping = stop(watched, &orders, &peers, cores);
+    let changes = up.node.spool().changes();
+    let stopping = stop(watched, changes, &orders, &peers, cores);
     let stopped = scrape::alongside(stopping, publishing).await;
     let mut closing: Vec<_> = (listeners.submission.into_iter())
         .chain(listeners.mx)
@@ -280,21 +284,41 @@ pub async fn run<T: Transport + 'static>(
 
 async fn stop(
     watched: Option<Watch>,
+    changes: &Changes,
     orders: &Orders,
     peers: &Peers<Order>,
     cores: u16,
 ) -> Result<(), Error> {
     if let Some(watched) = watched {
-        let requested = watched.stop_requested().await;
+        let requested = requested_or_failed(&watched, changes).await;
         watched.close().await;
         for core in 1..cores {
             peers.send(core, Order::Stop);
         }
-        requested.map(drop).map_err(Error::Io)
+        requested
     } else {
         orders.until(|o| o.stop.get()).await;
         Ok(())
     }
+}
+
+async fn failed(changes: &Changes) {
+    while !changes.store_failed() {
+        sleep(FAILURE_CHECK).await;
+    }
+}
+
+async fn requested_or_failed(watched: &Watch, changes: &Changes) -> Result<(), Error> {
+    let mut requested = pin!(watched.stop_requested());
+    let mut failed = pin!(failed(changes));
+    poll_fn(|cx| {
+        if failed.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(Error::Store(store::Error::Failed)));
+        }
+        let requested = requested.as_mut().poll(cx);
+        requested.map(|r| r.map(drop).map_err(Error::Io))
+    })
+    .await
 }
 
 async fn halt<T: Transport + 'static>(
