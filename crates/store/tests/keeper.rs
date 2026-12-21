@@ -802,6 +802,7 @@ type Shared = Rc<RefCell<Model>>;
 
 const MILLION: u32 = 1_000_000;
 const HORIZON: Duration = Duration::from_secs(60);
+const DRAIN: Duration = Duration::from_secs(1);
 const CORES: u16 = 2;
 const STEPS: u64 = 24;
 
@@ -881,8 +882,25 @@ async fn keep(start: Start, model: Shared) {
                 Some(Event::Published { sequence }) => core.keeper.published(sequence),
                 Some(Event::Abandoned { sequence }) => core.keeper.abandoned(sequence),
                 Some(Event::Compact { .. }) => panic!("no survey was sent"),
-                Some(Event::Rejected { .. }) | None => return,
+                Some(Event::Rejected { .. }) => {
+                    let _ = timeout(DRAIN, answer_cuts(&mut core)).await;
+                    return;
+                }
+                None => return,
             }
+        }
+    }
+}
+
+async fn answer_cuts(core: &mut store::Core) {
+    while let Some(event) = core.results.recv().await {
+        match event {
+            Event::Cut { sequence } => {
+                let _ = core.keeper.cut(&core.session, &core.file, sequence).await;
+            }
+            Event::Published { sequence } => core.keeper.published(sequence),
+            Event::Abandoned { sequence } => core.keeper.abandoned(sequence),
+            _ => {}
         }
     }
 }
@@ -894,6 +912,15 @@ async fn halted(driver: Rc<SimDriver>) {
 }
 
 fn workload(seed: u64, halt_after: Option<u64>, disk: Disk) -> (Rc<SimDriver>, Model) {
+    faulted_workload(seed, halt_after, None, disk)
+}
+
+fn faulted_workload(
+    seed: u64,
+    halt_after: Option<u64>,
+    failing_sync: Option<u64>,
+    disk: Disk,
+) -> (Rc<SimDriver>, Model) {
     let config = Config {
         halt_after,
         faults: rt::sim::Faults {
@@ -903,6 +930,9 @@ fn workload(seed: u64, halt_after: Option<u64>, disk: Disk) -> (Rc<SimDriver>, M
         ..Config::default()
     };
     let driver = Rc::new(SimDriver::with_disk(seed, config, disk));
+    if let Some(index) = failing_sync {
+        driver.fail_sync(index);
+    }
     let stalls = Stalls {
         per_mille: 100,
         max: Duration::from_millis(2),
@@ -1032,6 +1062,105 @@ fn shard_state_survives_a_crash_at_every_disk_operation() {
         for point in points {
             if let Err(failure) = panic::catch_unwind(AssertUnwindSafe(|| crash_at(seed, point))) {
                 eprintln!("crash point {point} of {total}; replay with SIM_CRASH_AT={point}");
+                panic::resume_unwind(failure);
+            }
+        }
+    });
+}
+
+#[test]
+fn a_failed_commit_sync_abandons_the_checkpoint_in_flight() {
+    let driver = Rc::new(SimDriver::with_disk(1, Config::default(), created(1)));
+    let faults = Rc::clone(&driver);
+    let entries = Runtime::new(driver.clone()).block_on(async move {
+        let (client, mut sessions, source, committer) = start(2).await;
+        let (slow, mut slow_results) = sessions.pop().expect("second session");
+        let mut core = Core::owning(sessions.pop().expect("first session"), &source, &[0, 2]).await;
+        for key in 0..20 {
+            core.change(0, put(key, 1)).await;
+        }
+        let asked = client.clone();
+        let request = spawn(async move { asked.checkpoint().await });
+        while !matches!(core.pump().await, Event::Cut { .. }) {}
+        let Some(Event::Cut { sequence }) = slow_results.recv().await else {
+            panic!("the second session was not cut");
+        };
+        faults.fail_sync(faults.syncs() + 1);
+        let submission = Submission {
+            claim: Claim::Intake,
+            records: vec![Write {
+                kind: KIND_STATE,
+                counted: true,
+                shard: 0,
+                tenant: 7,
+                payload: put(99, 1).payload(&[0xCD; 32]),
+            }],
+            bodies: Vec::new(),
+            dead: Vec::new(),
+        };
+        core.session.submit(99, submission).expect("credit");
+        assert!(matches!(
+            core.results.recv().await,
+            Some(Event::Rejected {
+                error: Error::Failed,
+                ..
+            })
+        ));
+        let before = faults.disk_ops();
+        let parts = [1, 3].map(|tag| Part {
+            tag,
+            replay_sequence: sequence,
+            bytes: encode_part(&[], &[]),
+        });
+        slow.parts(sequence, parts.into()).expect("parts");
+        let answer = timeout(HORIZON, request).await.expect("answer");
+        assert!(matches!(answer, Err(Error::Failed)), "{answer:?}");
+        assert_eq!(faults.disk_ops(), before, "written after the failure");
+        assert!(matches!(
+            core.results.recv().await,
+            Some(Event::Abandoned { .. })
+        ));
+        let entries = core.keeper.state(0).expect("kept").entries().clone();
+        drop((client, core, slow));
+        assert!(committer.await.is_failed());
+        entries
+    });
+    let after = Rc::new(SimDriver::with_disk(2, Config::default(), driver.crash()));
+    Runtime::new(after).block_on(async move {
+        let data = DataFile::inspect(PATH).await.expect("inspect");
+        assert!(
+            data.superblock().checkpoint().is_none(),
+            "nothing published"
+        );
+        drop(data);
+        let rebuilt = rebuild(&ALL).await;
+        assert_eq!(rebuilt.state(0).expect("kept").entries(), &entries);
+    });
+}
+
+#[test]
+fn shard_state_survives_every_failed_sync() {
+    let only = env::var("SIM_FAIL_SYNC")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok());
+    check(0..1, |seed| {
+        let total = workload(seed, None, created(seed)).0.syncs();
+        let points: Vec<u64> = only.map_or_else(|| (1..=total).collect(), |p| vec![p]);
+        for point in points {
+            let survives = AssertUnwindSafe(|| {
+                let (driver, model) = faulted_workload(seed, None, Some(point), created(seed));
+                assert!(driver.syncs() >= point, "sync {point} not reached");
+                let after = Rc::new(SimDriver::with_disk(
+                    seed + 1,
+                    Config::default(),
+                    driver.crash(),
+                ));
+                Runtime::new(after).block_on(async move {
+                    audit(&model, &rebuild(&ALL).await);
+                });
+            });
+            if let Err(failure) = panic::catch_unwind(survives) {
+                eprintln!("failed sync {point} of {total}; replay with SIM_FAIL_SYNC={point}");
                 panic::resume_unwind(failure);
             }
         }

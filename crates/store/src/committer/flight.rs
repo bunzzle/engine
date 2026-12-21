@@ -366,6 +366,9 @@ impl Committer {
     }
 
     async fn write_flight(&mut self, flight: Flight, renew: bool) -> Result<Position, Error> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
         let Flight {
             mut snapshot,
             regions,
