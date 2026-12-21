@@ -351,7 +351,12 @@ impl Ring {
         if queued == 0 {
             return;
         }
-        if let Err(e) = self.enter(queued, 0, 0)
+        let result = self.enter(queued, 0, 0);
+        self.submitted(result, out);
+    }
+
+    fn submitted(&mut self, result: io::Result<()>, out: &mut Vec<Done>) {
+        if let Err(e) = result
             && !e.raw_os_error().is_some_and(retryable)
         {
             self.retract(&e, out);
@@ -409,7 +414,8 @@ impl Ring {
         let Ok(index) = usize::try_from(user_data) else {
             return;
         };
-        if res < 0 && retryable(-res) && self.slots.get(index).is_some_and(Option::is_some) {
+        let slot = self.slots.get(index).and_then(Option::as_ref);
+        if res < 0 && retryable(-res) && slot.is_some_and(|s| s.opcode != OP_FSYNC) {
             self.queue(index);
             return;
         }
@@ -545,4 +551,191 @@ fn probe(fd: &OwnedFd) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::FileExt;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{Done, Request, Ring};
+    use crate::buf::Buf;
+
+    const RETRYABLE: [i32; 3] = [libc::EINTR, libc::EAGAIN, libc::EBUSY];
+    const BEFORE: &[u8] = b"head-read-write-tail";
+    const AFTER: &[u8] = b"head-read-DATA!-tail";
+
+    fn ring() -> Option<Ring> {
+        match Ring::new(8) {
+            Ok(ring) => Some(ring),
+            Err(e) if std::env::var_os("CI").is_none() => {
+                eprintln!("io_uring unavailable: {e}");
+                None
+            }
+            Err(e) => panic!("io_uring unavailable in CI: {e}"),
+        }
+    }
+
+    fn bounded(test: impl FnOnce(Ring) + Send + 'static) {
+        let (done, finished) = channel();
+        let running = thread::spawn(move || {
+            if let Some(ring) = ring() {
+                test(ring);
+            }
+            drop(done);
+        });
+        let result: Result<(), _> = finished.recv_timeout(Duration::from_secs(20));
+        assert_ne!(result, Err(RecvTimeoutError::Timeout), "the ring hangs");
+        assert!(running.join().is_ok(), "the test failed");
+    }
+
+    fn scratch(name: &str) -> (PathBuf, Rc<File>) {
+        let path = std::env::temp_dir().join(format!("sys-uring-{}-{name}", std::process::id()));
+        fs::write(&path, BEFORE).expect("write");
+        let file = OpenOptions::new().read(true).write(true).open(&path);
+        (path, Rc::new(file.expect("open")))
+    }
+
+    fn read(file: &Rc<File>) -> Request {
+        Request::Read {
+            file: Rc::clone(file),
+            offset: 5,
+            buf: Buf::new(4),
+        }
+    }
+
+    fn write(file: &Rc<File>) -> Request {
+        Request::Write {
+            file: Rc::clone(file),
+            offset: 10,
+            buf: Buf::from_slice(b"DATA!"),
+        }
+    }
+
+    fn sync(file: &Rc<File>) -> Request {
+        Request::SyncData {
+            file: Rc::clone(file),
+        }
+    }
+
+    fn complete_with(ring: &mut Ring, request: Request, code: i32) -> Vec<Done> {
+        assert!(ring.push(7, request).is_ok());
+        let index = ring.slots.iter().position(Option::is_some).expect("slot");
+        ring.tail = ring.atomic(ring.sq_head).load(Ordering::Acquire);
+        ring.atomic(ring.sq_tail)
+            .store(ring.tail, Ordering::Release);
+        let mut out = Vec::new();
+        ring.finish(index as u64, -code, &mut out);
+        out
+    }
+
+    fn drive(ring: &mut Ring, count: usize) -> Vec<Done> {
+        let mut out = Vec::new();
+        for _ in 0..5000 {
+            ring.submit(&mut out);
+            ring.complete(&mut out);
+            if out.len() >= count {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(out.len(), count, "requests without an answer");
+        assert!(ring.idle());
+        out
+    }
+
+    fn assert_failed(ring: &Ring, out: &[Done], count: usize, code: i32) {
+        assert_eq!(ring.queued(), 0, "queued again after error {code}");
+        assert_eq!(out.len(), count);
+        for done in out {
+            let error = done.result.as_ref().expect_err("failed");
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+        assert!(ring.idle());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_completed_sync_is_never_retried() {
+        bounded(|mut ring| {
+            let (path, file) = scratch("sync");
+            for code in RETRYABLE.into_iter().chain([libc::EIO]) {
+                let out = complete_with(&mut ring, sync(&file), code);
+                assert_failed(&ring, &out, 1, code);
+                assert_eq!(out[0].id, 7);
+            }
+            fs::remove_file(path).expect("clean up");
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn completed_reads_and_writes_are_retried() {
+        bounded(|mut ring| {
+            let (path, file) = scratch("retry");
+            for code in RETRYABLE {
+                file.write_all_at(BEFORE, 0).expect("reset");
+                for (request, data) in [(read(&file), &b"read"[..]), (write(&file), b"DATA!")] {
+                    let out = complete_with(&mut ring, request, code);
+                    assert!(out.is_empty(), "answered with error {code}");
+                    assert_eq!(ring.queued(), 1);
+                    let done = drive(&mut ring, 1);
+                    assert_eq!(done[0].id, 7);
+                    assert_eq!(done[0].result.as_ref().ok(), Some(&data.len()));
+                    assert_eq!(done[0].buf.as_deref(), Some(data));
+                }
+                assert_eq!(fs::read(&path).expect("read"), AFTER);
+            }
+            file.write_all_at(BEFORE, 0).expect("reset");
+            for request in [read(&file), write(&file)] {
+                let out = complete_with(&mut ring, request, libc::EIO);
+                assert_failed(&ring, &out, 1, libc::EIO);
+                assert!(out[0].buf.is_some());
+            }
+            assert_eq!(fs::read(&path).expect("read"), BEFORE);
+            fs::remove_file(path).expect("clean up");
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_failed_submission_is_retried() {
+        bounded(|mut ring| {
+            let (path, file) = scratch("submit");
+            let push = |ring: &mut Ring| {
+                for (id, request) in [(1, read(&file)), (2, write(&file)), (3, sync(&file))] {
+                    assert!(ring.push(id, request).is_ok());
+                }
+            };
+            for code in RETRYABLE {
+                file.write_all_at(BEFORE, 0).expect("reset");
+                push(&mut ring);
+                let mut out = Vec::new();
+                ring.submitted(Err(io::Error::from_raw_os_error(code)), &mut out);
+                assert!(out.is_empty(), "answered with error {code}");
+                assert_eq!(ring.queued(), 3);
+                let mut done = drive(&mut ring, 3);
+                done.sort_by_key(|d| d.id);
+                let results = done.iter().map(|d| d.result.as_ref().ok().copied());
+                assert_eq!(results.collect::<Vec<_>>(), [Some(4), Some(5), Some(0)]);
+                assert_eq!(done[0].buf.as_deref(), Some(&b"read"[..]));
+                assert_eq!(fs::read(&path).expect("read"), AFTER);
+            }
+            file.write_all_at(BEFORE, 0).expect("reset");
+            push(&mut ring);
+            let mut out = Vec::new();
+            let error = io::Error::from_raw_os_error(libc::EINVAL);
+            ring.submitted(Err(error), &mut out);
+            assert_failed(&ring, &out, 3, libc::EINVAL);
+            assert_eq!(fs::read(&path).expect("read"), BEFORE);
+            fs::remove_file(path).expect("clean up");
+        });
+    }
 }
