@@ -392,13 +392,13 @@ impl Committer {
                     return Err(Error::CheckpointTooLarge);
                 }
                 Err(e) => {
-                    self.failed = true;
+                    self.fail();
                     return Err(e);
                 }
             }
         }
         if let Err(e) = self.data.file().sync_data().await {
-            self.failed = true;
+            self.fail();
             return Err(e.into());
         }
         let checkpoint = Checkpoint {
@@ -408,7 +408,7 @@ impl Committer {
         let oldest = self.data.superblock().oldest_format();
         let boot = self.data.superblock().boot() + u32::from(renew);
         if let Err(e) = self.data.update(Some(checkpoint), oldest, boot).await {
-            self.failed = true;
+            self.fail();
             return Err(e);
         }
         self.journal.release(position.sequence - 1);

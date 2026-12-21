@@ -229,6 +229,15 @@ impl Entry {
         lost
     }
 
+    fn answered(&mut self, calls: &[Call], saved: bool) {
+        for report in calls.iter().flat_map(|c| c.reports.iter()) {
+            self.reported.remove(&report.recipient);
+            if saved {
+                self.claimed.remove(&report.recipient);
+            }
+        }
+    }
+
     fn next(&self, report: &Report) -> Recipient {
         let current = self.recipient(report.recipient).expect("claimed recipient");
         let attempts = current.attempts.saturating_add(1);
@@ -842,9 +851,10 @@ impl Spool {
                     None => stats.search_skipped += u64::from(merge.units.skipped),
                 }
             }
-            if !kept || merge.lost > 0 {
-                let lost = if kept { 0 } else { events }.saturating_add(merge.lost);
-                let carried = if kept { 0 } else { merge.carried };
+            let dropped = result.is_ok() && !kept;
+            if dropped || merge.lost > 0 {
+                let lost = if dropped { events } else { 0 }.saturating_add(merge.lost);
+                let carried = if dropped { merge.carried } else { 0 };
                 let count = table.lost.entry(tenant).or_default();
                 *count = count.saturating_add(lost).saturating_add(carried);
                 table.lost_total += u64::from(lost);
@@ -875,10 +885,7 @@ impl Spool {
             };
             if let Some(entry) = table.messages.get_mut(&key) {
                 entry.dropping = false;
-                for report in merge.calls.iter().flat_map(|c| c.reports.iter()) {
-                    entry.claimed.remove(&report.recipient);
-                    entry.reported.remove(&report.recipient);
-                }
+                entry.answered(&merge.calls, answer.is_ok());
             }
             drop(table);
             if let Some((tenant, count)) = closed.filter(|c| c.1 > 0) {
@@ -909,6 +916,7 @@ fn clone_answer(answer: &Result<Done, store::Error>) -> Result<Done, Error> {
         Err(store::Error::NotFound) => Err(Error::Store(store::Error::NotFound)),
         Err(store::Error::Reserve) => Err(Error::Store(store::Error::Reserve)),
         Err(store::Error::Full) => Err(Error::Store(store::Error::Full)),
+        Err(store::Error::JournalFull) => Err(Error::Store(store::Error::JournalFull)),
         Err(_) => Err(Error::Store(store::Error::Failed)),
     }
 }

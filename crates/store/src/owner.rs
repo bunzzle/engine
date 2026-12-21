@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range as Keys;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rt::{Receiver, Sender, channel, sleep, spawn};
@@ -209,9 +211,14 @@ enum Input {
 pub struct Changes {
     sender: Sender<Input>,
     watch: Rc<Watch>,
+    failed: Arc<AtomicBool>,
 }
 
 impl Changes {
+    pub fn store_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     pub async fn change(
         &self,
         shard: u16,
@@ -494,6 +501,7 @@ impl Shards {
         } = core;
         let (sender, inputs) = channel();
         let watch = Rc::new(Watch::starting(durable));
+        let failed = Arc::clone(&session.client().failed);
         let owner = Self {
             session,
             results: Some(results),
@@ -513,7 +521,12 @@ impl Shards {
             merging: false,
             closing: false,
         };
-        (owner, Changes { sender, watch })
+        let changes = Changes {
+            sender,
+            watch,
+            failed,
+        };
+        (owner, changes)
     }
 
     pub async fn run(mut self) -> Keeper {

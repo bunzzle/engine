@@ -28,6 +28,7 @@ const API: &str = "127.0.0.1:8080";
 const METRICS: &str = "127.0.0.1:9464";
 const ADMIN: &str = "/run/admin.sock";
 const WAIT: Duration = Duration::from_secs(5);
+const STOPS_IN: Duration = Duration::from_secs(30);
 const OPTIONS: Options = Options {
     journal_size: 8 * SLOT_SIZE,
     region_size: 8 * SLOT_SIZE,
@@ -415,6 +416,42 @@ fn a_failed_signal_watch_stops_the_node_with_the_error() {
                 .is_err()
         );
     });
+}
+
+#[test]
+fn a_store_failure_stops_every_core_with_the_error() {
+    let driver = created(9);
+    let faults = Rc::clone(&driver);
+    let extra = format!("[admin]\nsocket = \"{ADMIN}\"\n");
+    let Booted {
+        machine,
+        cores,
+        committer,
+    } = booted(&driver, config_with(7, &extra), CORES);
+    let ended = machine.block_on(0, async move {
+        drop(serving().await);
+        faults.fail_sync(faults.syncs() + 1);
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        let (code, _) = ask(admin::Request::PoolSet(pool)).await;
+        assert_ne!(code, admin::Code::Ok);
+        timeout(STOPS_IN, async move {
+            let mut cores = cores.into_iter();
+            let first = cores.next().expect("core 0").await;
+            assert!(
+                matches!(first, Err(Error::Store(store::Error::Failed))),
+                "{first:?}"
+            );
+            for core in cores {
+                core.await.expect("stopped");
+            }
+            assert!(committer.await.is_failed());
+        })
+        .await
+    });
+    ended.expect("every core stops in time");
 }
 
 #[test]

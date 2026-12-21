@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use control::{Name, Tenancy};
 use rt::sim::{Config, SimDriver};
-use rt::{Mesh, Runtime, spawn, yield_now};
-use sched::{Answered, Arrival, Attempt, Clock, Note, Sched, Transport};
+use rt::{Runtime, spawn, yield_now};
+use sched::{Answered, Arrival, Attempt, Clock, NoteMesh, Sched, Transport};
 use spool::{MessageId, Spool};
 use store::{DataFile, Options, SLOT_SIZE, Setup, boot};
 
@@ -72,7 +72,7 @@ fn enqueue_with_another_tenant_or_generation_is_refused() {
             .expect("open");
         let (spool, owner, _) = Spool::open(core, 1, LIMITS).await.expect("spool");
         let owner = spawn(owner.run());
-        let mesh = Arc::new(Mesh::<Note>::new(1));
+        let mesh = Arc::new(NoteMesh::new(1));
         let ends = mesh.take(0).expect("ends");
         let clock = Clock::start();
         let (sched, done) = Sched::start(
