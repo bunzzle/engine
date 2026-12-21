@@ -19,6 +19,7 @@ mod lanes;
 mod message;
 mod node;
 mod normal;
+mod pause;
 mod policy;
 mod reader;
 mod requests;
@@ -60,6 +61,7 @@ pub use node::{
     AnswerStats, Arrival, Claim, Config, Note, ReportErrors, Route, Sched, TenantStats, queue_core,
 };
 pub use normal::{MAX_ADDRESS, normalize, punycode};
+pub use pause::{NoteEnds, NoteMesh, Pause};
 pub use policy::{
     Answer, BACKOFF, CLASS_FULL, CLASS_GREYLIST, CLASS_RETRY_AFTER, CLASS_THROTTLE, Kind, LONGEST,
     clamp, delay,

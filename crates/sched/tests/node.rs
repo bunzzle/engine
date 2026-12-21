@@ -10,9 +10,9 @@ use std::time::Duration;
 use control::{Created, KeyError, KeySource, Name, Ready, Tenancy};
 use crypto::{TenantKeys, Wrap};
 use rt::sim::{Config, Disk, Faults, Machine, SimDriver, Stalls, check};
-use rt::{JoinHandle, Mesh, Runtime, sleep, spawn, timeout};
+use rt::{JoinHandle, Runtime, sleep, spawn, timeout};
 use sched::{
-    Answer, AnswerStats, Answered, Arrival, Attempt, Batched, Clock, Keys, Kind, Limits, Note,
+    Answer, AnswerStats, Answered, Arrival, Attempt, Batched, Clock, Keys, Kind, Limits, NoteMesh,
     Oldest, Sched, Transport, Unsealable, Unwrapped,
 };
 use spool::{Body, Head, HeadClear, Message, MessageId, SLICE, Slice, Spool};
@@ -74,7 +74,6 @@ struct World {
     after_fault: u64,
     fill: bool,
     scheds: Vec<Sched<Simulated>>,
-    unsaved_at: BTreeMap<usize, rt::Instant>,
     while_unsaved: u64,
 }
 
@@ -173,9 +172,7 @@ impl Simulated {
             world.after_fault += 1;
         }
         let owner = usize::from(attempt.message.shard % CORES);
-        let paused = world.scheds.get(owner).is_some_and(|s| s.unsaved() > 0);
-        let since = world.unsaved_at.get(&owner);
-        if paused && since.is_some_and(|at| rt::now().saturating_duration_since(*at) > NOTICED) {
+        if world.scheds.get(owner).is_some_and(|s| s.unsaved() > 0) {
             world.while_unsaved += 1;
         }
         let destination = &attempt.destination;
@@ -464,27 +461,7 @@ fn disturb(machine: &Machine, driver: &Rc<SimDriver>, world: &Shared, client: &C
     }
     if world.borrow().fill {
         drop(machine.spawn_on(0, fill(client.clone())));
-        drop(machine.spawn_on(0, note_unsaved(Rc::clone(world))));
     }
-}
-
-async fn note_unsaved(world: Shared) {
-    sleep(FILL_AT).await;
-    let end = rt::now() + 2 * FILL_FOR;
-    while rt::now() < end {
-        {
-            let mut world = world.borrow_mut();
-            for owner in 0..world.scheds.len() {
-                if world.scheds[owner].unsaved() > 0 {
-                    world.unsaved_at.entry(owner).or_insert_with(rt::now);
-                } else {
-                    world.unsaved_at.remove(&owner);
-                }
-            }
-        }
-        sleep(Duration::from_millis(10)).await;
-    }
-    world.borrow_mut().unsaved_at.clear();
 }
 
 async fn fill(client: Client) {
@@ -565,7 +542,7 @@ fn start_cores(
     driver: &Rc<SimDriver>,
     world: &Shared,
 ) -> Option<Started> {
-    let mesh = Arc::new(Mesh::<Note>::new(CORES));
+    let mesh = Arc::new(NoteMesh::new(CORES));
     let mut started: Started = Default::default();
     for start in starts {
         let index = start.index();
@@ -930,7 +907,7 @@ fn a_store_failure_stops_delivery_and_a_restart_resends_at_most_once() {
 
 #[test]
 fn a_full_store_keeps_results_until_they_are_saved() {
-    check(0..8, store_full);
+    check(16..24, store_full);
 }
 
 #[test]

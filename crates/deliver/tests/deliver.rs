@@ -24,13 +24,14 @@ use sched::{
     Made, Node, Recipient, Records as Saving, Reported, Required, Restore, Running, Saved, Signed,
     Transport, Unsealable, Unwrapped, encode_slice,
 };
-use store::{Committer, DataFile, Options, SLOT_SIZE, Setup, boot};
+use store::{Claim, Client, Committer, DataFile, Lease, Options, SLOT_SIZE, Setup, boot};
 use tls::{Connector, simulated};
 
 const EGRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 const EGRESS2: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
 const MX1: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
 const MX2: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2));
+const MX3: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 3));
 const WEB: IpAddr = IpAddr::V4(Ipv4Addr::new(11, 0, 2, 1));
 const OWN: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 9));
 const ROOTS: &[u8] = include_bytes!("data/ca.pem");
@@ -366,6 +367,16 @@ impl Transport for ObservedDelivery {
 }
 
 async fn enqueue_delivery(node: &Node<ObservedDelivery>) {
+    let sender = prepare_sender(node).await;
+    enqueue_to(node, &sender, &["a@example.com", "gone@example.com"]).await;
+}
+
+struct Sending {
+    envelope: Vec<u8>,
+    headers: Vec<u8>,
+}
+
+async fn prepare_sender(node: &Node<ObservedDelivery>) -> Sending {
     node.write(Object::Pool(Pool {
         id: 1,
         addresses: vec![(EGRESS, 1)],
@@ -407,10 +418,13 @@ async fn enqueue_delivery(node: &Node<ObservedDelivery>) {
     )
     .expect("unsigned signature");
     let headers = [b"Received: by test\r\n".as_slice(), &signature, from].concat();
+    Sending { envelope, headers }
+}
 
+async fn enqueue_to(node: &Node<ObservedDelivery>, sender: &Sending, addresses: &[&str]) {
     let mut draft = node.draft(1, None).expect("draft");
     let mut recipients = Vec::new();
-    for address in ["a@example.com", "gone@example.com"] {
+    for &address in addresses {
         node.recipient(&mut draft, address)
             .await
             .expect("recipient");
@@ -421,13 +435,18 @@ async fn enqueue_delivery(node: &Node<ObservedDelivery>) {
     }
     let mut sealing = node.sealing(&mut draft, 1).await.expect("sealing");
     let clear = spool::HeadClear {
-        recipients: 2,
+        recipients: u32::try_from(addresses.len()).expect("count"),
         accepted: rt::wall_ms(),
         body_size: 7,
         ..spool::HeadClear::default()
     };
     let head = sealing
-        .head(clear, clear.accepted + 60_000, &envelope, &headers)
+        .head(
+            clear,
+            clear.accepted + 3_600_000,
+            &sender.envelope,
+            &sender.headers,
+        )
         .expect("head");
     let body = sealing.inline_body(b"hello\r\n").expect("body");
     let plain = encode_slice(&recipients).expect("encode recipients");
@@ -449,9 +468,10 @@ type Delivering = (
     Running,
     JoinHandle<Committer>,
     Receiver<Vec<Answered>>,
+    Client,
 );
 
-async fn delivering(keys: Rc<DeliveryKeys>) -> Delivering {
+async fn delivering(keys: Rc<DeliveryKeys>, zone: Zone) -> Delivering {
     let options = Options {
         journal_size: 8 * SLOT_SIZE,
         region_size: 8 * SLOT_SIZE,
@@ -470,7 +490,7 @@ async fn delivering(keys: Rc<DeliveryKeys>) -> Delivering {
     };
     let booted = boot(path, setup).await.expect("boot store");
     let committer = spawn(booted.committer.run());
-    drop(booted.client);
+    let client = booted.client;
     let core = booted.starts.into_iter().next().expect("core");
     let core = core.open().await.expect("open core");
     let node_settings = sched::Settings {
@@ -494,7 +514,7 @@ async fn delivering(keys: Rc<DeliveryKeys>) -> Delivering {
     let parts = sched::Parts {
         keys,
         transport: ObservedDelivery {
-            deliver: deliverer(zone(), settings()),
+            deliver: deliverer(zone, settings()),
             answers,
         },
         clock: sched::Clock::at(rt::wall_ms(), now()),
@@ -503,7 +523,7 @@ async fn delivering(keys: Rc<DeliveryKeys>) -> Delivering {
     let (node, running) = Node::start(core, links, node_settings, parts)
         .await
         .expect("start node");
-    (node, running, committer, observed)
+    (node, running, committer, observed, client)
 }
 
 #[test]
@@ -511,7 +531,7 @@ fn no_transaction_starts_after_the_store_fails() {
     let driver = Rc::new(SimDriver::new(7, Config::default()));
     let faults = Rc::clone(&driver);
     let work = async move {
-        let (node, running, _, mut observed) = delivering(Rc::default()).await;
+        let (node, running, _, mut observed, _) = delivering(Rc::default(), zone()).await;
         let mut script = Script::new(&["PIPELINING"]);
         script.ehlo_wait = Duration::from_secs(1);
         let writer = node.clone();
@@ -546,6 +566,125 @@ fn no_transaction_starts_after_the_store_fails() {
     });
 }
 
+async fn fill(node: &Node<ObservedDelivery>, client: &Client) -> Vec<Lease> {
+    let mut leases = Vec::new();
+    while let Ok(lease) = client.allocate(Claim::Control).await {
+        leases.push(lease);
+    }
+    for _ in 0..10_000 {
+        let pool = Pool {
+            id: 2,
+            addresses: vec![(EGRESS, 1)],
+        };
+        match node.write(Object::Pool(pool)).await {
+            Ok(_) => {}
+            Err(sched::Error::Control(control::Error::Store(store::Error::Full))) => return leases,
+            Err(error) => panic!("fill: {error:?}"),
+        }
+    }
+    panic!("the store never filled");
+}
+
+struct Waits {
+    node: Node<ObservedDelivery>,
+    running: Running,
+    observed: Receiver<Vec<Answered>>,
+    client: Client,
+    leases: Vec<Lease>,
+    first: Rc<RefCell<Seen>>,
+    open: Rc<RefCell<Seen>>,
+    next: Rc<RefCell<Seen>>,
+}
+
+async fn waits_for_space(greeting: u64) -> Waits {
+    let zone = Zone::default();
+    for (name, ip) in [("first", MX1), ("open", MX2), ("next", MX3)] {
+        let host = format!("mx.{name}.example");
+        zone.set(&format!("{name}.example"), Type::Mx, mx(&[(10, &host)]));
+        zone.set(&host, Type::A, a(&[ip]));
+    }
+    let (node, running, _, mut observed, client) = delivering(Rc::default(), zone).await;
+    let script = |ehlo, done| {
+        let mut script = Script::new(&["PIPELINING"]);
+        script.ehlo_wait = Duration::from_secs(ehlo);
+        script.done_wait = Duration::from_secs(done);
+        script
+    };
+    let first = serve(MX1, script(0, 10));
+    let open = serve(MX2, script(0, 20));
+    let next = serve(MX3, script(greeting, 0));
+    let sender = prepare_sender(&node).await;
+    for address in ["a@first.example", "a@open.example", "a@next.example"] {
+        enqueue_to(&node, &sender, &[address]).await;
+    }
+    sleep(Duration::from_secs(2)).await;
+    assert!(mailed(&first) && mailed(&open));
+    let leases = fill(&node, &client).await;
+    assert_eq!(node.sched().unsaved(), 0);
+    for unsaved in 0..2 {
+        let answers = observed.recv().await.expect("answers");
+        assert_eq!(answers[0].answer, Answer::Delivered);
+        assert_eq!(node.sched().unsaved(), unsaved);
+    }
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(node.sched().unsaved(), 2);
+    assert_eq!(next.borrow().connections, 1);
+    Waits {
+        node,
+        running,
+        observed,
+        client,
+        leases,
+        first,
+        open,
+        next,
+    }
+}
+
+#[test]
+fn no_transaction_starts_while_results_wait_for_space() {
+    run(async {
+        let mut waits = waits_for_space(30).await;
+        let node = &waits.node;
+        let answers = waits.observed.recv().await.expect("answers");
+        assert!(matches!(answers[0].answer, Answer::Later(_)), "{answers:?}");
+        sleep(Duration::from_secs(300)).await;
+        assert_eq!(node.sched().unsaved(), 2);
+        assert!(!mailed(&waits.next), "{:?}", commands(&waits.next));
+        assert!(!node.spool().changes().store_failed());
+
+        drop(waits.leases);
+        waits.client.checkpoint().await.expect("checkpoint");
+        let answers = timeout(Duration::from_secs(300), waits.observed.recv())
+            .await
+            .expect("delivery resumes")
+            .expect("answers");
+        assert_eq!(answers[0].answer, Answer::Delivered);
+        sleep(Duration::from_secs(300)).await;
+        assert_eq!(node.sched().unsaved(), 0);
+        for seen in [&waits.first, &waits.open, &waits.next] {
+            assert_eq!(seen.borrow().bodies.len(), 1);
+        }
+        assert_eq!(node.spool().messages(), []);
+        node.close();
+        drop(waits.running.stop().await);
+    });
+}
+
+#[test]
+fn no_transaction_starts_after_a_close_loses_unsaved_results() {
+    run(async {
+        let mut waits = waits_for_space(100).await;
+        waits.node.close();
+        let answers = timeout(Duration::from_secs(300), waits.observed.recv())
+            .await
+            .expect("answers in time")
+            .expect("answers");
+        assert!(!mailed(&waits.next), "{:?}", commands(&waits.next));
+        assert!(matches!(answers[0].answer, Answer::Later(_)), "{answers:?}");
+    });
+}
+
 #[test]
 fn delivery_does_not_seal_after_tenant_is_forgotten() {
     for forget in [false, true] {
@@ -565,7 +704,9 @@ fn delivery_does_not_seal_after_tenant_is_forgotten() {
                     script.before_done = Rc::new(move || keys.forget(1, 1));
                 }
                 let seen = serve(MX1, script);
-                let (node, running, committer, mut observed) = delivering(keys.clone()).await;
+                let (node, running, committer, mut observed, client) =
+                    delivering(keys.clone(), zone()).await;
+                drop(client);
                 enqueue_delivery(&node).await;
                 let answers = observed.recv().await.expect("delivery answers");
                 assert_eq!(seen.borrow().bodies.len(), 1);

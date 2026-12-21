@@ -20,7 +20,8 @@ use crate::events::{self, KIND_EVENT};
 use crate::finder::Query;
 use crate::inbound::{self, Reports as ReportService};
 use crate::message::{self, MESSAGE_LIMIT, MessagePage};
-use crate::node::{Config, Note, Sched};
+use crate::node::{Config, Sched};
+use crate::pause::{NoteEnds, NoteMesh};
 use crate::reader::{self, EventPage, ReadError, Reader};
 use crate::requests::{KIND_REQUEST, RequestInputs, Requests, retain_request};
 use crate::sealing::{Holds, Keys};
@@ -36,7 +37,7 @@ pub struct Meshes {
     config: Mesh<control::Note>,
     names: Mesh<Call>,
     leases: Mesh<Ask<u32>>,
-    sched: Mesh<Note>,
+    sched: NoteMesh,
     suppress: Mesh<suppress::Ask>,
     events: Mesh<reader::Ask>,
     reports: Mesh<inbound::Ask>,
@@ -50,7 +51,7 @@ impl Meshes {
             config: Mesh::new(cores),
             names: Mesh::new(cores),
             leases: Mesh::new(cores),
-            sched: Mesh::new(cores),
+            sched: NoteMesh::new(cores),
             suppress: Mesh::new(cores),
             events: Mesh::new(cores),
             reports: Mesh::new(cores),
@@ -78,7 +79,7 @@ pub struct Links {
     config: Ends<control::Note>,
     names: Ends<Call>,
     leases: Ends<Ask<u32>>,
-    sched: Ends<Note>,
+    sched: NoteEnds,
     suppress: Ends<suppress::Ask>,
     events: Ends<reader::Ask>,
     reports: Ends<inbound::Ask>,

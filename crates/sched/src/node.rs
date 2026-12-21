@@ -7,7 +7,7 @@ use std::rc::{Rc, Weak};
 use std::task::Poll;
 
 use control::{Table, Tenancy, queue_shard};
-use rt::{Ends, JoinHandle, Notify, Peers, sleep_until, spawn};
+use rt::{JoinHandle, Notify, Peers, sleep_until, spawn};
 use spool::{
     Done, Error, Event, Message, MessageId, Outcome, Pending, Reply, Report, Spool, Stamp, Stored,
 };
@@ -15,6 +15,7 @@ use spool::{
 use crate::clock::Clock;
 use crate::error::Refusal;
 use crate::lanes::{Entry, Lanes, Limits, QueueId, Take, Waiting, ranges};
+use crate::pause::{NoteEnds, Pause, Unsaved};
 use crate::policy::{Answer, BACKOFF, Kind, clamp, delay};
 use crate::sealing::{Keys, Unsealable};
 use crate::sign::{Outgoing, Signing, expiry_events};
@@ -203,7 +204,7 @@ struct Inner<T> {
     attempts: RefCell<BTreeMap<u64, u64>>,
     next_attempt: Cell<u64>,
     report_errors: Cell<ReportErrors>,
-    unsaved: Cell<u64>,
+    unsaved: Unsaved,
     refused: Cell<u64>,
     unreadable: Cell<u64>,
     unrouted: Cell<u64>,
@@ -262,7 +263,7 @@ impl<T> Clone for Sched<T> {
 
 impl<T: Transport + 'static> Sched<T> {
     pub fn start(
-        ends: Ends<Note>,
+        ends: NoteEnds,
         spool: Spool,
         transport: T,
         tenancy: Rc<dyn Tenancy>,
@@ -272,8 +273,8 @@ impl<T: Transport + 'static> Sched<T> {
     ) -> (Self, JoinHandle<()>) {
         let inner = Rc::new(Inner {
             config,
-            index: ends.index(),
-            cores: ends.cores(),
+            index: ends.notes.index(),
+            cores: ends.notes.cores(),
             lows: RefCell::new(BTreeMap::new()),
             keys: OnceCell::new(),
             breaker: RefCell::new(Breaker::default()),
@@ -292,7 +293,7 @@ impl<T: Transport + 'static> Sched<T> {
             attempts: RefCell::new(BTreeMap::new()),
             next_attempt: Cell::new(0),
             report_errors: Cell::new(ReportErrors::default()),
-            unsaved: Cell::new(0),
+            unsaved: ends.unsaved,
             refused: Cell::new(0),
             unreadable: Cell::new(0),
             unrouted: Cell::new(0),
@@ -314,7 +315,7 @@ impl<T: Transport + 'static> Sched<T> {
         });
         let sched = Self { inner };
         let handler = sched.clone();
-        let (peers, mesh) = ends.start(move |_, note| handler.handle(note));
+        let (peers, mesh) = ends.notes.start(move |_, note| handler.handle(note));
         let _ = sched.inner.peers.set(peers);
         let runner = sched.clone();
         let run = spawn(async move { runner.run().await });
@@ -348,7 +349,12 @@ impl<T: Transport + 'static> Sched<T> {
     }
 
     pub fn unsaved(&self) -> u64 {
-        self.inner.unsaved.get()
+        self.inner.unsaved.count(self.inner.index)
+    }
+
+    fn pause(&self, owner: u16) -> Pause {
+        let changes = self.inner.spool.changes().clone();
+        Pause::new(changes, self.inner.unsaved.clone(), owner)
     }
 
     pub fn active(&self) -> u32 {
@@ -729,7 +735,7 @@ impl<T: Transport + 'static> Sched<T> {
         let spool = &self.inner.spool;
         let now = self.inner.clock.now();
         let id = route.message;
-        let paused = self.unsaved() > 0 || self.store_failed();
+        let paused = self.pause(self.inner.index).stopped();
         let mut answers = Vec::new();
         for r in recipients.iter().flat_map(Clone::clone) {
             let answer = match spool.recipient(id, r) {
@@ -852,7 +858,7 @@ impl<T: Transport + 'static> Sched<T> {
         let Some(attempt) = self.prepare(route, &claimed, stored).await else {
             return;
         };
-        if self.store_failed() {
+        if self.pause(self.owner(route.message)).stopped() {
             self.put_back(route, &claimed, UNSAVED);
             return;
         }
@@ -1009,7 +1015,7 @@ impl<T: Transport + 'static> Sched<T> {
                 opened,
                 self.inner.signing.get().cloned(),
                 claimed.iter().map(|c| c.recipient).collect(),
-                self.inner.spool.changes().clone(),
+                self.pause(self.owner(route.message)),
             ),
         })
     }
@@ -1191,7 +1197,6 @@ impl<T: Transport + 'static> Sched<T> {
     }
 
     async fn save(&self, id: MessageId, reports: Vec<Report>) -> Option<Result<Done, Error>> {
-        let unsaved = &self.inner.unsaved;
         let mut full = false;
         let saved = loop {
             let saved = self.inner.spool.report(id, reports.clone()).await;
@@ -1209,12 +1214,12 @@ impl<T: Transport + 'static> Sched<T> {
             }
             if is_full(error) && !full {
                 full = true;
-                unsaved.set(unsaved.get() + 1);
+                self.inner.unsaved.add(self.inner.index);
             }
             rt::sleep(std::time::Duration::from_millis(UNSAVED)).await;
         };
-        if full {
-            unsaved.set(unsaved.get() - 1);
+        if full && saved.is_some() {
+            self.inner.unsaved.remove(self.inner.index);
         }
         saved
     }

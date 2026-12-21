@@ -1406,7 +1406,7 @@ impl<D: Dns, L: Local> Transport for Deliver<D, L> {
             header,
             body: &mut body,
             size,
-            stopped: &|| prepared.store_failed(),
+            stopped: &|| prepared.stopped(),
         };
         let outcomes = self.deliver(&destination, message).await;
         let forgotten = prepared.forgotten();

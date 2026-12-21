@@ -5,11 +5,11 @@ use std::rc::Rc;
 use control::{Table, tenant_keys};
 use crypto::{Ids, Opener as ChunkOpener, Wrap};
 use spool::{Chunks, Event, MessageId, Opened, Pinned, SLICE, Source, Spool, Stored};
-use store::Changes;
 
 use crate::dkim::{sign, signer};
 use crate::envelope::{Envelope, Recipient, Ret, decode_slice};
 use crate::error::Refusal;
+use crate::pause::Pause;
 use crate::policy::Answer;
 use crate::returns::{RETURN_PREFIX, fits, return_sender};
 use crate::sealing::{Keys, Opener, Unsealable, opener};
@@ -75,7 +75,7 @@ pub struct Prepared {
     pub opener: Opener,
     keys: Rc<dyn Keys>,
     tenant: u32,
-    changes: Changes,
+    pause: Pause,
     _pins: Pinned,
 }
 
@@ -88,8 +88,8 @@ impl Prepared {
         self.keys.forgotten(self.tenant, self.opener.generation())
     }
 
-    pub fn store_failed(&self) -> bool {
-        self.changes.store_failed()
+    pub fn stopped(&self) -> bool {
+        self.pause.stopped()
     }
 }
 
@@ -175,7 +175,7 @@ pub struct Outgoing {
     opened: Opened,
     signing: Option<Rc<Signing>>,
     wanted: Vec<u32>,
-    changes: Changes,
+    pause: Pause,
 }
 
 impl Outgoing {
@@ -184,14 +184,14 @@ impl Outgoing {
         opened: Opened,
         signing: Option<Rc<Signing>>,
         wanted: Vec<u32>,
-        changes: Changes,
+        pause: Pause,
     ) -> Self {
         Self {
             stored,
             opened,
             signing,
             wanted,
-            changes,
+            pause,
         }
     }
 
@@ -204,7 +204,7 @@ impl Outgoing {
             &self.stored,
             self.opened,
             &self.wanted,
-            self.changes,
+            self.pause,
         )
         .await;
         if matches!(prepared, Err(Fault::Format(_))) {
@@ -271,7 +271,7 @@ async fn prepare(
     stored: &Stored,
     read: Opened,
     wanted: &[u32],
-    changes: Changes,
+    pause: Pause,
 ) -> Result<Prepared, Fault> {
     let (keys, table, cache) = (&*signing.keys, &*signing.table, &signing.cache);
     let unopened = |fault, generation| Fault::Unopened {
@@ -366,7 +366,7 @@ async fn prepare(
         opener,
         keys: signing.keys.clone(),
         tenant: stored.tenant,
-        changes,
+        pause,
         _pins: read.pins,
     })
 }

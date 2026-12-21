@@ -96,6 +96,7 @@ pub struct Script {
     pub rcpt: Rc<dyn Fn(&str) -> String>,
     pub done: &'static str,
     pub before_done: Rc<dyn Fn()>,
+    pub done_wait: Duration,
     pub before_ehlo: Rc<dyn Fn()>,
     pub ehlo_wait: Duration,
     pub stalls: Rc<Cell<u32>>,
@@ -118,6 +119,7 @@ impl Script {
             rcpt: Rc::new(|_| "250 2.1.5 ok".to_owned()),
             done: "250 2.0.0 queued",
             before_done: Rc::new(|| {}),
+            done_wait: Duration::ZERO,
             before_ehlo: Rc::new(|| {}),
             ehlo_wait: Duration::ZERO,
             stalls: Rc::default(),
@@ -337,6 +339,9 @@ async fn session(io: TcpStream, script: Script, seen: Rc<RefCell<Seen>>, accepto
                     return;
                 }
                 (script.before_done)();
+                if script.done_wait > Duration::ZERO {
+                    sleep(script.done_wait).await;
+                }
                 io.write(script.done).await;
             }
             "RSET" => io.write("250 2.0.0 ok").await,
