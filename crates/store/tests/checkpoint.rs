@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use metrics::{Board, Format, Slab};
 use rt::sim::{Config, Faults, SimDriver, check};
-use rt::{Buf, File, JoinHandle, OpenOptions, Runtime, sleep, spawn};
+use rt::{Buf, File, JoinHandle, OpenOptions, Runtime, sleep, spawn, timeout};
 use store::{
-    Body, Claim, Client, Committer, DataFile, Durable, Error, Location, Options, Range, Record,
-    Recovered, SLOT_SIZE, Setup, Submission, Write, boot, checksum, load, recover,
+    Body, Claim, Client, Committer, DataFile, Durable, Error, Event, Location, Options, Part,
+    Range, Record, Recovered, Results, SLOT_SIZE, Session, Setup, Submission, Write, boot,
+    checksum, encode_part, load, recover,
 };
 
 const MILLION: u32 = 1_000_000;
@@ -505,5 +506,183 @@ fn acknowledged_records_survive_crashes_during_checkpoints() {
                 }
             }
         });
+    });
+}
+
+const WAIT: Duration = Duration::from_millis(100);
+const HORIZON: Duration = Duration::from_secs(60);
+
+struct Waiting {
+    client: Client,
+    committer: JoinHandle<Committer>,
+    session: Session,
+    results: Results,
+    cut: u64,
+    checkpoint: JoinHandle<Result<u64, Error>>,
+    acked: Acked,
+}
+
+impl Waiting {
+    async fn event(&mut self) -> Event {
+        let event = timeout(HORIZON, self.results.recv()).await;
+        event.expect("event").expect("open")
+    }
+
+    fn submit(&self, step: u64) -> Vec<Vec<u8>> {
+        let records = vec![payload(1, step, 200)];
+        let submission = Submission {
+            claim: Claim::Control,
+            ..submission(records.clone())
+        };
+        self.session.submit(step, submission).expect("credit");
+        records
+    }
+
+    fn send_parts(&self, sequence: u64) {
+        let parts = (0..4)
+            .map(|tag| Part {
+                tag,
+                replay_sequence: sequence,
+                bytes: encode_part(&[], &[]),
+            })
+            .collect();
+        self.session.parts(sequence, parts).expect("parts");
+    }
+}
+
+async fn commit_waiting_for_journal_space() -> Waiting {
+    let (data, recovered) = reopen().await;
+    let recovered = recovered.expect("recover");
+    let (mut committer, client) = Committer::new(data, recovered.journal, recovered.state);
+    let (session, results) = committer.session(&client, 1, 0);
+    let committer = spawn(committer.run());
+    let asked = client.clone();
+    let mut waiting = Waiting {
+        client,
+        committer,
+        session,
+        results,
+        cut: 0,
+        checkpoint: spawn(async move {
+            sleep(WAIT).await;
+            asked.checkpoint().await
+        }),
+        acked: Vec::new(),
+    };
+    for step in 0..100 {
+        if step == 3 {
+            let Event::Cut { sequence } = waiting.event().await else {
+                panic!("the checkpoint did not start");
+            };
+            waiting.cut = sequence;
+        }
+        let records = waiting.submit(step);
+        match timeout(WAIT, waiting.results.recv()).await {
+            Ok(Some(Event::Durable {
+                sequence,
+                locations,
+                ..
+            })) => {
+                let durable = Durable {
+                    sequence,
+                    locations,
+                };
+                waiting.acked.push((durable, records));
+            }
+            Ok(_) => panic!("commit {step} was not made durable"),
+            Err(_) => {
+                assert!(waiting.cut > waiting.acked[0].0.sequence);
+                return waiting;
+            }
+        }
+    }
+    panic!("the journal never filled");
+}
+
+async fn restart_keeps(acked: &Acked) {
+    let (data, recovered) = reopen().await;
+    let recovered = recovered.expect("recover");
+    let last = acked.last().expect("commits").0.sequence;
+    assert_eq!(recovered.journal.position().sequence, last + 1);
+    verify(&data, acked).await;
+}
+
+#[test]
+fn a_commit_waiting_for_journal_space_fails_with_the_checkpoint() {
+    let started = created(5);
+    let syncs = run(&started, {
+        let driver = Rc::clone(&started);
+        async move {
+            let waiting = commit_waiting_for_journal_space().await;
+            let before = driver.syncs();
+            waiting.send_parts(waiting.cut);
+            waiting.checkpoint.await.expect("checkpoint");
+            driver.syncs() - before
+        }
+    });
+    assert!(syncs > 1, "{syncs} syncs");
+    for failing in 1..=syncs {
+        let driver = created(5);
+        let faults = Rc::clone(&driver);
+        let acked = run(&driver, async move {
+            let mut waiting = commit_waiting_for_journal_space().await;
+            let last = faults.syncs() + failing;
+            faults.fail_sync(last);
+            waiting.send_parts(waiting.cut);
+            assert!(matches!(waiting.event().await, Event::Abandoned { .. }));
+            assert!(matches!(
+                waiting.event().await,
+                Event::Rejected {
+                    error: Error::Failed,
+                    ..
+                }
+            ));
+            assert_eq!(faults.syncs(), last, "nothing is synced after the failure");
+            assert!(waiting.checkpoint.await.is_err());
+            drop((waiting.client, waiting.session, waiting.results));
+            assert!(waiting.committer.await.is_failed());
+            waiting.acked
+        });
+        let after = Rc::new(SimDriver::with_disk(6, Config::default(), driver.crash()));
+        run(&after, async move { restart_keeps(&acked).await });
+    }
+}
+
+#[test]
+fn a_commit_waiting_for_journal_space_is_refused_when_a_core_fails_the_checkpoint() {
+    run(&created(7), async {
+        let mut waiting = commit_waiting_for_journal_space().await;
+        waiting.session.fail(waiting.cut).expect("fail");
+        assert!(matches!(waiting.event().await, Event::Abandoned { .. }));
+        assert!(matches!(
+            waiting.event().await,
+            Event::Rejected {
+                error: Error::JournalFull,
+                ..
+            }
+        ));
+        let records = waiting.submit(100);
+        let Event::Cut { sequence } = waiting.event().await else {
+            panic!("no new checkpoint started");
+        };
+        waiting.send_parts(sequence);
+        assert!(matches!(waiting.event().await, Event::Published { .. }));
+        let Event::Durable {
+            sequence,
+            locations,
+            ..
+        } = waiting.event().await
+        else {
+            panic!("the commit did not go through");
+        };
+        let durable = Durable {
+            sequence,
+            locations,
+        };
+        waiting.acked.push((durable, records));
+        assert!(waiting.checkpoint.await.is_err());
+        drop((waiting.client, waiting.session, waiting.results));
+        assert!(!waiting.committer.await.is_failed());
+        restart_keeps(&waiting.acked).await;
     });
 }

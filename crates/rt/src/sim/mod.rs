@@ -116,6 +116,8 @@ struct State {
     waiting: BTreeSet<OpId>,
     done: BTreeMap<OpId, Completion>,
     disk_ops: u64,
+    syncs: u64,
+    failing_sync: Option<u64>,
     halted: bool,
     uid: u32,
     signals: u32,
@@ -286,7 +288,14 @@ impl State {
                 None => Completion::Bytes(Err(bad_handle()), buf),
             },
             Op::SyncData { handle } => Completion::Unit(match self.file(handle) {
-                Some(path) => self.disk.sync(&path, &mut self.rng, &self.config.faults),
+                Some(path) => {
+                    self.syncs += 1;
+                    let mut faults = self.config.faults.clone();
+                    if self.failing_sync == Some(self.syncs) {
+                        faults.sync_error = rng::MILLION;
+                    }
+                    self.disk.sync(&path, &mut self.rng, &faults)
+                }
                 None => Err(bad_handle()),
             }),
             Op::SyncDir { path } => {
@@ -665,6 +674,8 @@ impl SimDriver {
                 waiting: BTreeSet::new(),
                 done: BTreeMap::new(),
                 disk_ops: 0,
+                syncs: 0,
+                failing_sync: None,
                 halted: false,
                 uid: 0,
                 signals: 0,
@@ -683,6 +694,14 @@ impl SimDriver {
 
     pub fn disk_ops(&self) -> u64 {
         self.state.borrow().disk_ops
+    }
+
+    pub fn syncs(&self) -> u64 {
+        self.state.borrow().syncs
+    }
+
+    pub fn fail_sync(&self, index: u64) {
+        self.state.borrow_mut().failing_sync = Some(index);
     }
 
     pub fn is_halted(&self) -> bool {
