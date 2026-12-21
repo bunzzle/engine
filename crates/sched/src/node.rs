@@ -852,6 +852,10 @@ impl<T: Transport + 'static> Sched<T> {
         let Some(attempt) = self.prepare(route, &claimed, stored).await else {
             return;
         };
+        if self.store_failed() {
+            self.put_back(route, &claimed, UNSAVED);
+            return;
+        }
         let id = self.inner.next_attempt.get();
         self.inner.next_attempt.set(id + 1);
         let started = self.inner.clock.now();
@@ -1005,6 +1009,7 @@ impl<T: Transport + 'static> Sched<T> {
                 opened,
                 self.inner.signing.get().cloned(),
                 claimed.iter().map(|c| c.recipient).collect(),
+                self.inner.spool.changes().clone(),
             ),
         })
     }
@@ -1093,7 +1098,11 @@ impl<T: Transport + 'static> Sched<T> {
 
     fn unroute(&self, route: Route, claimed: &[Claimed]) {
         self.inner.unrouted.set(self.inner.unrouted.get() + 1);
-        let due = self.inner.clock.now() + UNROUTED;
+        self.put_back(route, claimed, UNROUTED);
+    }
+
+    fn put_back(&self, route: Route, claimed: &[Claimed], wait: u64) {
+        let due = self.inner.clock.now() + wait;
         self.send(
             self.owner(route.message),
             Note::Released {

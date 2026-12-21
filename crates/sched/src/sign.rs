@@ -5,6 +5,7 @@ use std::rc::Rc;
 use control::{Table, tenant_keys};
 use crypto::{Ids, Opener as ChunkOpener, Wrap};
 use spool::{Chunks, Event, MessageId, Opened, Pinned, SLICE, Source, Spool, Stored};
+use store::Changes;
 
 use crate::dkim::{sign, signer};
 use crate::envelope::{Envelope, Recipient, Ret, decode_slice};
@@ -74,6 +75,7 @@ pub struct Prepared {
     pub opener: Opener,
     keys: Rc<dyn Keys>,
     tenant: u32,
+    changes: Changes,
     _pins: Pinned,
 }
 
@@ -84,6 +86,10 @@ impl Prepared {
 
     pub fn forgotten(&self) -> bool {
         self.keys.forgotten(self.tenant, self.opener.generation())
+    }
+
+    pub fn store_failed(&self) -> bool {
+        self.changes.store_failed()
     }
 }
 
@@ -169,6 +175,7 @@ pub struct Outgoing {
     opened: Opened,
     signing: Option<Rc<Signing>>,
     wanted: Vec<u32>,
+    changes: Changes,
 }
 
 impl Outgoing {
@@ -177,12 +184,14 @@ impl Outgoing {
         opened: Opened,
         signing: Option<Rc<Signing>>,
         wanted: Vec<u32>,
+        changes: Changes,
     ) -> Self {
         Self {
             stored,
             opened,
             signing,
             wanted,
+            changes,
         }
     }
 
@@ -190,7 +199,14 @@ impl Outgoing {
         let Some(signing) = self.signing else {
             return Err(Fault::Keys);
         };
-        let prepared = prepare(&signing, &self.stored, self.opened, &self.wanted).await;
+        let prepared = prepare(
+            &signing,
+            &self.stored,
+            self.opened,
+            &self.wanted,
+            self.changes,
+        )
+        .await;
         if matches!(prepared, Err(Fault::Format(_))) {
             signing.unsigned.set(signing.unsigned.get() + 1);
         }
@@ -255,6 +271,7 @@ async fn prepare(
     stored: &Stored,
     read: Opened,
     wanted: &[u32],
+    changes: Changes,
 ) -> Result<Prepared, Fault> {
     let (keys, table, cache) = (&*signing.keys, &*signing.table, &signing.cache);
     let unopened = |fault, generation| Fault::Unopened {
@@ -349,6 +366,7 @@ async fn prepare(
         opener,
         keys: signing.keys.clone(),
         tenant: stored.tenant,
+        changes,
         _pins: read.pins,
     })
 }

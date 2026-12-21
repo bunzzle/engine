@@ -26,7 +26,7 @@ const SLACK: u64 = 1_000;
 const HORIZON: Duration = Duration::from_hours(7 * 24);
 const FIRST: Duration = Duration::from_mins(30);
 const MILLION: u32 = 1_000_000;
-const SETTLED: u64 = 1_000;
+const NOTICED: Duration = Duration::from_millis(50);
 const FILL_AT: Duration = Duration::from_mins(29);
 const FILL_FOR: Duration = Duration::from_mins(20);
 
@@ -70,11 +70,11 @@ struct World {
     closing: bool,
     given: BTreeMap<u32, AnswerStats>,
     fault: Option<u64>,
-    fault_seen: Option<u64>,
+    failed_at: Option<rt::Instant>,
     after_fault: u64,
     fill: bool,
     scheds: Vec<Sched<Simulated>>,
-    unsaved_seen: BTreeMap<usize, u64>,
+    unsaved_at: BTreeMap<usize, rt::Instant>,
     while_unsaved: u64,
 }
 
@@ -165,20 +165,18 @@ impl Simulated {
         let now = self.clock.now();
         let mut world = self.world.borrow_mut();
         world.attempts += 1;
-        if world.fault.is_some_and(|n| self.driver.syncs() >= n) {
-            let seen = *world.fault_seen.get_or_insert(now);
-            if now > seen + SETTLED {
-                world.after_fault += 1;
-            }
+        let visible = world.spools.iter().any(|s| s.changes().store_failed());
+        let late = world
+            .failed_at
+            .is_some_and(|at| rt::now().saturating_duration_since(at) > NOTICED);
+        if visible || late {
+            world.after_fault += 1;
         }
         let owner = usize::from(attempt.message.shard % CORES);
-        if world.scheds.get(owner).is_some_and(|s| s.unsaved() > 0) {
-            let seen = *world.unsaved_seen.entry(owner).or_insert(now);
-            if now > seen + SETTLED {
-                world.while_unsaved += 1;
-            }
-        } else {
-            world.unsaved_seen.remove(&owner);
+        let paused = world.scheds.get(owner).is_some_and(|s| s.unsaved() > 0);
+        let since = world.unsaved_at.get(&owner);
+        if paused && since.is_some_and(|at| rt::now().saturating_duration_since(*at) > NOTICED) {
+            world.while_unsaved += 1;
         }
         let destination = &attempt.destination;
         if *destination.domain != domain(attempt.queue) || destination.pool != attempt.queue % 3 {
@@ -451,6 +449,44 @@ fn ticker(client: Client, running: Rc<Cell<bool>>) -> JoinHandle<()> {
     })
 }
 
+async fn note_failure(driver: Rc<SimDriver>, world: Shared, fault: u64) {
+    while driver.syncs() < fault {
+        sleep(Duration::from_millis(1)).await;
+    }
+    world.borrow_mut().failed_at = Some(rt::now());
+}
+
+fn disturb(machine: &Machine, driver: &Rc<SimDriver>, world: &Shared, client: &Client) {
+    let fault = world.borrow().fault;
+    if let Some(fault) = fault {
+        let noting = note_failure(Rc::clone(driver), Rc::clone(world), fault);
+        drop(machine.spawn_on(0, noting));
+    }
+    if world.borrow().fill {
+        drop(machine.spawn_on(0, fill(client.clone())));
+        drop(machine.spawn_on(0, note_unsaved(Rc::clone(world))));
+    }
+}
+
+async fn note_unsaved(world: Shared) {
+    sleep(FILL_AT).await;
+    let end = rt::now() + 2 * FILL_FOR;
+    while rt::now() < end {
+        {
+            let mut world = world.borrow_mut();
+            for owner in 0..world.scheds.len() {
+                if world.scheds[owner].unsaved() > 0 {
+                    world.unsaved_at.entry(owner).or_insert_with(rt::now);
+                } else {
+                    world.unsaved_at.remove(&owner);
+                }
+            }
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    world.borrow_mut().unsaved_at.clear();
+}
+
 async fn fill(client: Client) {
     sleep(FILL_AT).await;
     let mut leases = Vec::new();
@@ -627,9 +663,7 @@ fn session(driver: &Rc<SimDriver>, world: &Shared, intake_on: bool, limit: Durat
         }
     }
     let client = booted.client;
-    if world.borrow().fill {
-        drop(machine.spawn_on(0, fill(client.clone())));
-    }
+    disturb(&machine, driver, world, &client);
     let watched = Rc::clone(world);
     let power = Rc::clone(driver);
     let result = machine.block_on(0, async move {
@@ -850,7 +884,9 @@ fn store_failure(seed: u64) {
             "seed {seed}: sent again after a final answer"
         );
         assert_eq!(world.after_fault, 0, "seed {seed}: attempt after the fault");
+        assert!(world.failed_at.is_some(), "seed {seed}: fault not seen");
         world.fault = None;
+        world.failed_at = None;
     }
     let second = Rc::new(SimDriver::with_disk(
         seed + 1,
@@ -889,7 +925,7 @@ fn store_full(seed: u64) {
 
 #[test]
 fn a_store_failure_stops_delivery_and_a_restart_resends_at_most_once() {
-    check(0..8, store_failure);
+    check(10..22, store_failure);
 }
 
 #[test]

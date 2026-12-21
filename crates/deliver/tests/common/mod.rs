@@ -96,6 +96,8 @@ pub struct Script {
     pub rcpt: Rc<dyn Fn(&str) -> String>,
     pub done: &'static str,
     pub before_done: Rc<dyn Fn()>,
+    pub before_ehlo: Rc<dyn Fn()>,
+    pub ehlo_wait: Duration,
     pub stalls: Rc<Cell<u32>>,
 }
 
@@ -116,6 +118,8 @@ impl Script {
             rcpt: Rc::new(|_| "250 2.1.5 ok".to_owned()),
             done: "250 2.0.0 queued",
             before_done: Rc::new(|| {}),
+            before_ehlo: Rc::new(|| {}),
+            ehlo_wait: Duration::ZERO,
             stalls: Rc::default(),
         }
     }
@@ -268,7 +272,13 @@ async fn session(io: TcpStream, script: Script, seen: Rc<RefCell<Seen>>, accepto
         let upper = command.to_ascii_uppercase();
         let verb = upper.split(' ').next().unwrap_or_default();
         match verb {
-            "EHLO" => io.write(&script.ehlo).await,
+            "EHLO" => {
+                (script.before_ehlo)();
+                if script.ehlo_wait > Duration::ZERO {
+                    sleep(script.ehlo_wait).await;
+                }
+                io.write(&script.ehlo).await;
+            }
             "HELO" => io.write("250 mx.example.com").await,
             "STARTTLS" if script.starttls => {
                 if script.inject {

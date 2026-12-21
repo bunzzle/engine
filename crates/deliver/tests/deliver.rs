@@ -18,13 +18,13 @@ use deliver::{
 };
 use dns::{Found, Name, Record, Type};
 use rt::sim::{Config, SimDriver};
-use rt::{Mesh, Runtime, Sender, channel, now, sleep, spawn, timeout};
+use rt::{JoinHandle, Mesh, Receiver, Runtime, Sender, channel, now, sleep, spawn, timeout};
 use sched::{
     Answer, Answered, Attempt, Batched, Body, Bounced, Destination, Done, Envelope, Keys, Kind,
-    Made, Node, Recipient, Records as Saving, Reported, Required, Restore, Saved, Signed,
+    Made, Node, Recipient, Records as Saving, Reported, Required, Restore, Running, Saved, Signed,
     Transport, Unsealable, Unwrapped, encode_slice,
 };
-use store::{DataFile, Options, SLOT_SIZE, Setup, boot};
+use store::{Committer, DataFile, Options, SLOT_SIZE, Setup, boot};
 use tls::{Connector, simulated};
 
 const EGRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
@@ -259,6 +259,7 @@ async fn send<L: Local>(
         header: HEADER,
         body: &mut body,
         size: 100,
+        stopped: &|| false,
     };
     deliver.deliver(destination, message).await
 }
@@ -443,6 +444,108 @@ async fn enqueue_delivery(node: &Node<ObservedDelivery>) {
     node.accept(draft, message).await.expect("accept");
 }
 
+type Delivering = (
+    Node<ObservedDelivery>,
+    Running,
+    JoinHandle<Committer>,
+    Receiver<Vec<Answered>>,
+);
+
+async fn delivering(keys: Rc<DeliveryKeys>) -> Delivering {
+    let options = Options {
+        journal_size: 8 * SLOT_SIZE,
+        region_size: 8 * SLOT_SIZE,
+        region_count: 96,
+        shards: 8,
+    };
+    let path = "/data/store";
+    DataFile::create(path, &options)
+        .await
+        .expect("create store");
+    let setup = Setup {
+        cores: 1,
+        credits: 4,
+        reserve: 4,
+        flush: 1,
+    };
+    let booted = boot(path, setup).await.expect("boot store");
+    let committer = spawn(booted.committer.run());
+    drop(booted.client);
+    let core = booted.starts.into_iter().next().expect("core");
+    let core = core.open().await.expect("open core");
+    let node_settings = sched::Settings {
+        node: 3,
+        spool: spool::Limits {
+            recipients: 100,
+            inline: 2048,
+            body: 64 * 1024,
+            read: 1024 * 1024,
+        },
+        naming: control::Naming {
+            key: [7; 16],
+            shards: options.shards,
+            cache: 16,
+        },
+        sched: sched::Config::new(options.shards),
+        budget: usize::try_from(options.region_size / 2).expect("budget"),
+        watched: Vec::new(),
+    };
+    let (answers, observed) = channel();
+    let parts = sched::Parts {
+        keys,
+        transport: ObservedDelivery {
+            deliver: deliverer(zone(), settings()),
+            answers,
+        },
+        clock: sched::Clock::at(rt::wall_ms(), now()),
+    };
+    let links = sched::Meshes::new(1).take(0).expect("links");
+    let (node, running) = Node::start(core, links, node_settings, parts)
+        .await
+        .expect("start node");
+    (node, running, committer, observed)
+}
+
+#[test]
+fn no_transaction_starts_after_the_store_fails() {
+    let driver = Rc::new(SimDriver::new(7, Config::default()));
+    let faults = Rc::clone(&driver);
+    let work = async move {
+        let (node, running, _, mut observed) = delivering(Rc::default()).await;
+        let mut script = Script::new(&["PIPELINING"]);
+        script.ehlo_wait = Duration::from_secs(1);
+        let writer = node.clone();
+        script.before_ehlo = Rc::new(move || {
+            faults.fail_sync(faults.syncs() + 1);
+            let writer = writer.clone();
+            drop(spawn(async move {
+                let pool = Pool {
+                    id: 2,
+                    addresses: vec![(EGRESS, 1)],
+                };
+                assert!(writer.write(Object::Pool(pool)).await.is_err());
+            }));
+        });
+        let seen = serve(MX1, script);
+        enqueue_delivery(&node).await;
+        let answers = observed.recv().await.expect("delivery answers");
+        assert!(node.spool().changes().store_failed());
+        assert_eq!(seen.borrow().connections, 1);
+        assert!(!mailed(&seen), "{:?}", commands(&seen));
+        assert_eq!(answers.len(), 2);
+        for answer in answers {
+            assert!(matches!(answer.answer, Answer::Later(_)), "{answer:?}");
+        }
+        node.close();
+        drop(running.stop().await);
+    };
+    Runtime::new(driver).block_on(async move {
+        timeout(Duration::from_secs(30), work)
+            .await
+            .expect("delivery test in time");
+    });
+}
+
 #[test]
 fn delivery_does_not_seal_after_tenant_is_forgotten() {
     for forget in [false, true] {
@@ -462,57 +565,7 @@ fn delivery_does_not_seal_after_tenant_is_forgotten() {
                     script.before_done = Rc::new(move || keys.forget(1, 1));
                 }
                 let seen = serve(MX1, script);
-                let options = Options {
-                    journal_size: 8 * SLOT_SIZE,
-                    region_size: 8 * SLOT_SIZE,
-                    region_count: 96,
-                    shards: 8,
-                };
-                let path = "/data/store";
-                DataFile::create(path, &options)
-                    .await
-                    .expect("create store");
-                let setup = Setup {
-                    cores: 1,
-                    credits: 4,
-                    reserve: 4,
-                    flush: 1,
-                };
-                let booted = boot(path, setup).await.expect("boot store");
-                let committer = spawn(booted.committer.run());
-                drop(booted.client);
-                let core = booted.starts.into_iter().next().expect("core");
-                let core = core.open().await.expect("open core");
-                let node_settings = sched::Settings {
-                    node: 3,
-                    spool: spool::Limits {
-                        recipients: 100,
-                        inline: 2048,
-                        body: 64 * 1024,
-                        read: 1024 * 1024,
-                    },
-                    naming: control::Naming {
-                        key: [7; 16],
-                        shards: options.shards,
-                        cache: 16,
-                    },
-                    sched: sched::Config::new(options.shards),
-                    budget: usize::try_from(options.region_size / 2).expect("budget"),
-                    watched: Vec::new(),
-                };
-                let (answers, mut observed) = channel();
-                let parts = sched::Parts {
-                    keys: keys.clone(),
-                    transport: ObservedDelivery {
-                        deliver: deliverer(zone(), settings()),
-                        answers,
-                    },
-                    clock: sched::Clock::at(rt::wall_ms(), now()),
-                };
-                let links = sched::Meshes::new(1).take(0).expect("links");
-                let (node, running) = Node::start(core, links, node_settings, parts)
-                    .await
-                    .expect("start node");
+                let (node, running, committer, mut observed) = delivering(keys.clone()).await;
                 enqueue_delivery(&node).await;
                 let answers = observed.recv().await.expect("delivery answers");
                 assert_eq!(seen.borrow().bodies.len(), 1);
