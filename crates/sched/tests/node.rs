@@ -12,8 +12,8 @@ use crypto::{TenantKeys, Wrap};
 use rt::sim::{Config, Disk, Faults, Machine, SimDriver, Stalls, check};
 use rt::{JoinHandle, Runtime, sleep, spawn, timeout};
 use sched::{
-    Answer, AnswerStats, Answered, Arrival, Attempt, Batched, Clock, Keys, Kind, Limits, NoteMesh,
-    Oldest, Sched, Transport, Unsealable, Unwrapped,
+    Answer, AnswerStats, Answered, Arrival, Attempt, Batched, Clock, Cursor, Keys, Kind, Limits,
+    NoteMesh, Oldest, Sched, Transport, Unsealable, Unwrapped, write_cursor,
 };
 use spool::{Body, Head, HeadClear, Message, MessageId, SLICE, Slice, Spool};
 use store::{Claim, Client, DataFile, Keeper, Options, SLOT_SIZE, Setup, boot};
@@ -29,6 +29,8 @@ const MILLION: u32 = 1_000_000;
 const NOTICED: Duration = Duration::from_millis(50);
 const FILL_AT: Duration = Duration::from_mins(29);
 const FILL_FOR: Duration = Duration::from_mins(20);
+const FIRST_FAULT: u64 = 25;
+const FAULTS: u64 = 300;
 
 const OPTIONS: Options = Options {
     journal_size: 8 * SLOT_SIZE,
@@ -460,11 +462,11 @@ fn disturb(machine: &Machine, driver: &Rc<SimDriver>, world: &Shared, client: &C
         drop(machine.spawn_on(0, noting));
     }
     if world.borrow().fill {
-        drop(machine.spawn_on(0, fill(client.clone())));
+        drop(machine.spawn_on(0, fill(client.clone(), Rc::clone(world))));
     }
 }
 
-async fn fill(client: Client) {
+async fn fill(client: Client, world: Shared) {
     sleep(FILL_AT).await;
     let mut leases = Vec::new();
     for _ in 0..FILL_FOR.as_secs() {
@@ -473,6 +475,22 @@ async fn fill(client: Client) {
         }
         sleep(Duration::from_secs(1)).await;
     }
+    let Some(changes) = world.borrow().spools.first().map(|s| s.changes().clone()) else {
+        return;
+    };
+    let cursor = Cursor::default();
+    while !refused(&world) {
+        if let Ok(lease) = client.allocate(Claim::Control).await {
+            leases.push(lease);
+        } else if write_cursor(&changes, 0, 0, 1, &cursor).await.is_err() {
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+fn refused(world: &Shared) -> bool {
+    let world = world.borrow();
+    world.closing || world.scheds.iter().any(|s| s.report_errors().total() > 0)
 }
 
 async fn halted(driver: Rc<SimDriver>) {
@@ -844,7 +862,7 @@ fn restart(seed: u64) {
 }
 
 fn store_failure(seed: u64) {
-    let fault = 25 + seed;
+    let fault = FIRST_FAULT + seed % FAULTS;
     let world: Shared = Rc::default();
     world.borrow_mut().fault = Some(fault);
     let first = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
