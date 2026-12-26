@@ -1,0 +1,27 @@
+[node]
+id = 1
+name = "mx1.example.net"
+
+[store]
+path = "/var/lib/bunzzle/store"
+
+[keys]
+socket = "/run/bunzzle-keys/keys.sock"
+server = "bunzzle-keys"
+
+[tls]
+chain = "/etc/bunzzle/tls.pem"
+key = "/etc/bunzzle/tls.key"
+roots = "/etc/ssl/certs/ca-certificates.crt"
+
+[dns]
+servers = ["127.0.0.1"]
+
+[[listen]]
+address = "0.0.0.0:587"
+
+[api]
+plain = ["127.0.0.1:8080"]
+
+[admin]
+socket = "/run/bunzzle/admin.sock"

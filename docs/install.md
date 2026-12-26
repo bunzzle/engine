@@ -1,0 +1,140 @@
+# Install Bunzzle Engine
+
+These steps install the engine on one Debian or Ubuntu server and send a first signed email.
+
+You need:
+
+- Linux with systemd and `io_uring`
+- outbound port 25, and reverse DNS for the sending address that matches the server's name
+- a TLS certificate for the server's name
+- a DNS resolver on the server or its network
+- a domain to send from
+
+## 1. Build
+
+Install [Rust](https://rustup.rs) and a C compiler, then build the engine from this repository.
+
+```sh
+sudo apt install gcc libc6-dev ca-certificates
+cargo build --release --locked -p bunzzle
+sudo install -m 0755 target/release/bunzzle /usr/local/bin/bunzzle
+```
+
+## 2. Users and directories
+
+The engine and its key server run as two different users, so neither can read the other's files.
+
+```sh
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin bunzzle
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin bunzzle-keys
+sudo install -d -m 0755 /etc/bunzzle
+sudo install -d -m 0700 -o bunzzle -g bunzzle /var/lib/bunzzle
+sudo install -d -m 0700 -o bunzzle-keys -g bunzzle-keys /var/lib/bunzzle-keys
+```
+
+## 3. Configure
+
+```sh
+sudo install -m 0644 install/bunzzle.toml /etc/bunzzle/bunzzle.toml
+sudo install -m 0644 install/bunzzle.service install/bunzzle-keys.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+Edit `/etc/bunzzle/bunzzle.toml`:
+
+- `name` in `[node]`: the full host name of the server.
+- `servers` in `[dns]`: the address of your DNS resolver.
+
+Install the certificate and its private key. Replace `fullchain.pem` and `privkey.pem` with your files.
+
+```sh
+sudo install -m 0644 fullchain.pem /etc/bunzzle/tls.pem
+sudo install -m 0400 -o bunzzle -g bunzzle privkey.pem /etc/bunzzle/tls.key
+```
+
+## 4. Create the keys and the data file
+
+```sh
+sudo prlimit --memlock=unlimited sudo -u bunzzle-keys bunzzle keys init /var/lib/bunzzle-keys
+sudo -u bunzzle bunzzle store create /etc/bunzzle/bunzzle.toml 20GiB
+```
+
+The data file takes its full size at once, and the size cannot change later. If the size is too small for the number of CPU cores, the command names the smallest size that works.
+
+Stored mail cannot be opened without `/var/lib/bunzzle-keys`. Keep that directory out of snapshots and versioned backups: an old copy of the keys can open mail that was deleted.
+
+## 5. Start
+
+```sh
+sudo systemctl enable --now bunzzle-keys bunzzle
+sudo bunzzle admin /etc/bunzzle/bunzzle.toml status
+```
+
+If a service does not start, `journalctl -u bunzzle -u bunzzle-keys` shows why.
+
+## 6. Add a sender
+
+Set the addresses that send mail, then create a tenant and its access key. Replace `203.0.113.10` with an address of the server.
+
+```sh
+sudo bunzzle admin /etc/bunzzle/bunzzle.toml pool set 1 203.0.113.10=1
+sudo bunzzle admin /etc/bunzzle/bunzzle.toml tenant create 1 1
+sudo bunzzle admin /etc/bunzzle/bunzzle.toml key create 1 smtp,api
+```
+
+The last command prints the key's secret once. Store it safely.
+
+Add your domain:
+
+```sh
+sudo bunzzle admin /etc/bunzzle/bunzzle.toml domain add 1 example.org
+```
+
+The command prints two DNS records with the public signing keys. Publish both, then verify the domain:
+
+```sh
+sudo bunzzle admin /etc/bunzzle/bunzzle.toml domain verify 1 example.org
+```
+
+## 7. Send
+
+Replace `SECRET` with the key's secret, and use your own addresses.
+
+With JSON:
+
+```sh
+curl http://127.0.0.1:8080/v1/messages \
+  -H 'Authorization: Bearer SECRET' \
+  -H 'Content-Type: application/json' \
+  -d '{"from":"ann@example.org","to":"bob@example.com","subject":"Hello","text":"First message"}'
+```
+
+With SMTP, use port 587 with STARTTLS. The password is the secret, and the user name can be any text.
+
+The JSON reply holds the message id. Follow the delivery with it:
+
+```sh
+curl http://127.0.0.1:8080/v1/messages/ID -H 'Authorization: Bearer SECRET'
+```
+
+## Renew the certificate
+
+Install the new files as in step 3, then load them without a restart:
+
+```sh
+sudo systemctl reload bunzzle
+```
+
+## Permissions
+
+| Service | User | Allowed |
+|---|---|---|
+| `bunzzle` | `bunzzle` | Bind ports below 1024, write to `/var/lib/bunzzle` and `/run/bunzzle` |
+| `bunzzle-keys` | `bunzzle-keys` | Lock memory, write to `/var/lib/bunzzle-keys` and `/run/bunzzle-keys`, no network |
+
+To keep the data file in another directory, allow it for the service with `sudo systemctl edit bunzzle`:
+
+```ini
+[Service]
+ReadWritePaths=/srv/bunzzle
+```
