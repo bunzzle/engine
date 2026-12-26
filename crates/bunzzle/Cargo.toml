@@ -13,5 +13,15 @@ node = { path = "../node" }
 rt = { path = "../rt" }
 sys = { path = "../sys" }
 
+[dev-dependencies]
+aws-lc-rs = "=1.19.0"
+crypto = { path = "../crypto" }
+dkim = { path = "../dkim" }
+
+[[test]]
+name = "install"
+harness = false
+test = false
+
 [lints]
 workspace = true
