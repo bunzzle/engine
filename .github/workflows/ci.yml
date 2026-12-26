@@ -51,4 +51,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      - run: cargo clippy -p bunzzle --test install --locked
+      - run: cargo test -p bunzzle --test install --locked
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
       - run: cargo doc --workspace --no-deps --locked

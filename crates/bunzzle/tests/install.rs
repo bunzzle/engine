@@ -1,0 +1,560 @@
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::unix::fs::{PermissionsExt, chown};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::{sleep, spawn};
+use std::time::{Duration, Instant};
+
+use aws_lc_rs::digest::{Digest, SHA256};
+use aws_lc_rs::signature::{ED25519, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+use crypto::DkimAlg;
+use dkim::{BodyHash, base64};
+
+const ENGINE: u32 = 2001;
+const KEYS: u32 = 2002;
+const LOW_PORTS: &str = "-all,+net_bind_service";
+const NEAR: &str = "11.0.1.1";
+const FAR: &str = "11.0.1.2";
+const WAIT: Duration = Duration::from_secs(60);
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [mode, dir] if mode == "remote" => remote(Path::new(dir)),
+        _ => install(),
+    }
+}
+
+fn install() {
+    let place = Place::new();
+    place.network();
+    place.files();
+    let bunzzle = |user, args: &[&str]| place.run(user, args);
+    bunzzle(KEYS, &["keys", "init", &place.path("keys")]);
+    bunzzle(ENGINE, &["check", &place.path("engine.toml")]);
+    let created = bunzzle(
+        ENGINE,
+        &["store", "create", &place.path("engine.toml"), "2049MiB"],
+    );
+    assert!(created.contains("created"), "{created}");
+
+    let mut running = Running(Vec::new());
+    running.0.push(place.remote());
+    let engine = ENGINE.to_string();
+    let socket = place.path("run/keys.sock");
+    running.0.push(place.start(
+        KEYS,
+        &["keys", "run", &place.path("keys"), &socket, &engine],
+    ));
+    running.up("the key server", || Path::new(&socket).exists());
+    running
+        .0
+        .push(place.start(ENGINE, &["serve", &place.path("engine.toml")]));
+    running.up("the engine", || place.admin(&["status"]).is_ok());
+
+    let admin = |args: &[&str]| place.admin(args).expect("admin command");
+    admin(&["pool", "set", "1", &format!("{NEAR}=1")]);
+    admin(&["tenant", "create", "5", "1"]);
+    let made = admin(&["key", "create", "5", "smtp,api"]);
+    let token = made
+        .split_whitespace()
+        .max_by_key(|word| word.len())
+        .expect("token")
+        .to_owned();
+    let added = admin(&["domain", "add", "5", "example.org"]);
+    let records: Vec<(String, String)> = added.lines().skip(1).map(record).collect();
+    assert_eq!(records.len(), 2, "{added}");
+    assert!(
+        place
+            .admin(&["domain", "verify", "5", "example.org"])
+            .is_err()
+    );
+    place.publish(&records);
+    let verified = admin(&["domain", "verify", "5", "example.org"]);
+    assert_eq!(verified, "domain 1 example.org verified\n");
+
+    place.send(&token);
+    let mail = || {
+        let files = fs::read_dir(place.dir.join("mail")).expect("mail");
+        let mut mail: Vec<Vec<u8>> = files
+            .map(|file| file.expect("file").path())
+            .filter(|path| path.extension().is_some_and(|e| e == "eml"))
+            .map(|path| fs::read(path).expect("message"))
+            .collect();
+        mail.sort();
+        mail
+    };
+    until("three messages", || mail().len() >= 3);
+    let mail = mail();
+    assert_eq!(mail.len(), 3);
+    for subject in ["by json", "by raw", "by smtp"] {
+        let line = format!("\r\nSubject: {subject}\r\n");
+        let found = mail
+            .iter()
+            .find(|message| String::from_utf8_lossy(message).contains(&line))
+            .unwrap_or_else(|| panic!("no message sent {subject}"));
+        assert_eq!(signatures(found, &records), 2, "{subject}");
+        println!("{subject}: delivered with 2 valid DKIM signatures");
+    }
+    running.finish();
+}
+
+fn record(line: &str) -> (String, String) {
+    let (name, text) = line.split_once(". IN TXT ").expect("record");
+    let text = text.split('"').skip(1).step_by(2).collect();
+    (name.to_owned(), text)
+}
+
+fn signatures(message: &[u8], records: &[(String, String)]) -> usize {
+    let split = message
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("header end");
+    let (header, body) = (&message[..split + 2], &message[split + 4..]);
+    let mut hash = BodyHash::new();
+    hash.update(body);
+    let hash = hash.finish();
+    let fields = dkim::parse(header).expect("header");
+    let mut valid = 0;
+    for at in 0..fields.len() {
+        if !fields[at].is("dkim-signature") {
+            continue;
+        }
+        let check = dkim::check(&fields, at, &hash).expect("signature");
+        let name = format!("{}._domainkey.{}", check.selector, check.domain);
+        let (_, text) = records
+            .iter()
+            .find(|(owner, _)| *owner == name)
+            .unwrap_or_else(|| panic!("no record at {name}"));
+        let (_, key) = text.split_once("p=").expect("public key");
+        let key = base64::decode(key.as_bytes()).expect("base64");
+        let signed = match check.alg {
+            DkimAlg::Ed25519Sha256 => {
+                UnparsedPublicKey::new(&ED25519, key).verify(&check.digest, &check.signature)
+            }
+            DkimAlg::RsaSha256 => {
+                let digest = Digest::import_less_safe(&check.digest, &SHA256).expect("digest");
+                UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, key)
+                    .verify_digest(&digest, &check.signature)
+            }
+        };
+        signed.unwrap_or_else(|_| panic!("the signature by {name} does not match"));
+        valid += 1;
+    }
+    valid
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
+        sleep(Duration::from_millis(100));
+    }
+}
+
+fn tool(name: &str, args: &[&str]) -> String {
+    let output = Command::new(name).args(args).output().expect(name);
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{name} {args:?}: {text}");
+    String::from_utf8(output.stdout).expect("text")
+}
+
+fn inside(name: &str, user: u32, program: &str) -> Command {
+    let user = user.to_string();
+    let mut command = Command::new("ip");
+    command.args(["netns", "exec", name, "setpriv", "--clear-groups"]);
+    command.args(["--reuid", &user, "--regid", &user]);
+    if user == ENGINE.to_string() {
+        command.args(["--inh-caps", LOW_PORTS, "--ambient-caps", LOW_PORTS]);
+    }
+    command.arg(program);
+    command
+}
+
+struct Running(Vec<Child>);
+
+impl Running {
+    fn up(&mut self, what: &str, done: impl Fn() -> bool) {
+        let child = self.0.last_mut().expect("child");
+        let start = Instant::now();
+        while !done() {
+            let status = child.try_wait().expect("status");
+            assert!(status.is_none(), "{what} stopped: {status:?}");
+            assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
+            sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn finish(mut self) {
+        while let Some(mut child) = self.0.pop() {
+            tool("kill", &["-TERM", &child.id().to_string()]);
+            let status = child.wait().expect("exit");
+            if !self.0.is_empty() {
+                println!("stopped: {status}");
+            }
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct Place {
+    dir: PathBuf,
+    near: String,
+    far: String,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for log in ["keys", "serve", "remote"] {
+                let text = fs::read_to_string(self.dir.join(log).with_extension("log"));
+                eprintln!("--- {log}\n{}", text.unwrap_or_default());
+            }
+        }
+        for name in [&self.near, &self.far] {
+            let _ = Command::new("ip").args(["netns", "del", name]).status();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Place {
+    fn new() -> Self {
+        assert_eq!(tool("id", &["-u"]).trim(), "0", "run this test as root");
+        let id = std::process::id();
+        let dir = PathBuf::from(format!("/var/tmp/bunzzle-install-{id}"));
+        fs::create_dir(&dir).expect("directory");
+        Self {
+            dir,
+            near: format!("bz-near-{id}"),
+            far: format!("bz-far-{id}"),
+        }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.join(name).to_str().expect("path").to_owned()
+    }
+
+    fn network(&self) {
+        for name in [&self.near, &self.far] {
+            tool("ip", &["netns", "add", name]);
+            tool("ip", &["-n", name, "link", "set", "lo", "up"]);
+        }
+        tool(
+            "ip",
+            &[
+                "-n", &self.near, "link", "add", "link0", "type", "veth", "peer", "name", "link0",
+                "netns", &self.far,
+            ],
+        );
+        for (name, address) in [(&self.near, NEAR), (&self.far, FAR)] {
+            let address = format!("{address}/24");
+            tool(
+                "ip",
+                &["-n", name, "address", "add", &address, "dev", "link0"],
+            );
+            tool("ip", &["-n", name, "link", "set", "link0", "up"]);
+        }
+    }
+
+    fn files(&self) {
+        let own = |name: &str, user, mode| {
+            let path = self.dir.join(name);
+            chown(&path, Some(user), Some(user)).expect("owner");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        own("", 0, 0o755);
+        fs::copy(env!("CARGO_BIN_EXE_bunzzle"), self.dir.join("bunzzle")).expect("binary");
+        own("bunzzle", 0, 0o755);
+        for (name, user, mode) in [
+            ("keys", KEYS, 0o700),
+            ("run", KEYS, 0o755),
+            ("data", ENGINE, 0o700),
+            ("mail", 0, 0o700),
+        ] {
+            fs::create_dir(self.dir.join(name)).expect("directory");
+            own(name, user, mode);
+        }
+        fs::write(
+            self.dir.join("tls.pem"),
+            include_bytes!("../../node/tests/data/a.pem"),
+        )
+        .expect("chain");
+        fs::write(
+            self.dir.join("tls.key"),
+            include_bytes!("../../node/tests/data/a.key"),
+        )
+        .expect("key");
+        own("tls.key", ENGINE, 0o600);
+        self.publish(&[]);
+        let dir = self.dir.display();
+        let config = format!(
+            "[node]\nid = 1\nname = \"mx1.example.net\"\ncores = 1\n\
+             [store]\npath = \"{dir}/data/store\"\n\
+             [keys]\nsocket = \"{dir}/run/keys.sock\"\nserver = {KEYS}\n\
+             [tls]\nchain = \"{dir}/tls.pem\"\nkey = \"{dir}/tls.key\"\n\
+             [dns]\nservers = [\"{FAR}\"]\n\
+             [[listen]]\naddress = \"127.0.0.1:587\"\n\
+             [admin]\nsocket = \"{dir}/data/admin.sock\"\n\
+             [api]\nplain = [\"127.0.0.1:8080\"]\n"
+        );
+        fs::write(self.dir.join("engine.toml"), config).expect("config");
+    }
+
+    fn publish(&self, records: &[(String, String)]) {
+        let mut zone = format!("example.com MX mail.example.com\nmail.example.com A {FAR}\n");
+        for (name, text) in records {
+            writeln!(zone, "{name} TXT {text}").expect("zone");
+        }
+        let next = self.dir.join("zone.next");
+        fs::write(&next, zone).expect("zone");
+        fs::rename(next, self.dir.join("zone")).expect("zone");
+    }
+
+    fn bunzzle(&self, user: u32, args: &[&str]) -> Command {
+        let mut command = inside(&self.near, user, &self.path("bunzzle"));
+        command.args(args);
+        command
+    }
+
+    fn run(&self, user: u32, args: &[&str]) -> String {
+        let output = self.bunzzle(user, args).output().expect("bunzzle");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {text}");
+        String::from_utf8(output.stdout).expect("text")
+    }
+
+    fn admin(&self, args: &[&str]) -> Result<String, String> {
+        let config = self.path("engine.toml");
+        let all = [&["admin", config.as_str()], args].concat();
+        let output = self.bunzzle(ENGINE, &all).output().expect("bunzzle");
+        if output.status.success() {
+            Ok(String::from_utf8(output.stdout).expect("text"))
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    }
+
+    fn logged(&self, mut command: Command, name: &str) -> Child {
+        let log = fs::File::create(self.dir.join(name).with_extension("log")).expect("log");
+        command
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().expect("log"))
+            .stderr(log)
+            .spawn()
+            .expect("start")
+    }
+
+    fn start(&self, user: u32, args: &[&str]) -> Child {
+        self.logged(self.bunzzle(user, args), args[0])
+    }
+
+    fn remote(&self) -> Child {
+        let test = std::env::current_exe().expect("test program");
+        let mut command = inside(&self.far, 0, test.to_str().expect("path"));
+        command.args(["remote", &self.path("")]);
+        self.logged(command, "remote")
+    }
+
+    fn curl(&self, args: &[&str]) {
+        let mut command = inside(&self.near, ENGINE, "curl");
+        command.args([
+            "--silent",
+            "--show-error",
+            "--fail-with-body",
+            "--max-time",
+            "30",
+        ]);
+        let output = command.args(args).output().expect("curl");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "curl: {text} {error}");
+    }
+
+    fn send(&self, token: &str) {
+        let bearer = format!("Authorization: Bearer {token}");
+        let json = r#"{"from":"ann@example.org","to":"bob@example.com","subject":"by json","text":"Hello"}"#;
+        self.curl(&[
+            "--header",
+            &bearer,
+            "--header",
+            "Content-Type: application/json",
+            "--data-binary",
+            json,
+            "http://127.0.0.1:8080/v1/messages",
+        ]);
+        let mail = |subject| {
+            format!(
+                "From: ann@example.org\r\nTo: bob@example.com\r\nSubject: {subject}\r\n\r\nHello\r\n"
+            )
+        };
+        self.curl(&[
+            "--header",
+            &bearer,
+            "--header",
+            "Content-Type: message/rfc822",
+            "--header",
+            "Envelope-From: ann@example.org",
+            "--header",
+            "Envelope-To: bob@example.com",
+            "--data-binary",
+            &mail("by raw"),
+            "http://127.0.0.1:8080/v1/messages/raw",
+        ]);
+        let file = self.path("mail.txt");
+        fs::write(&file, mail("by smtp")).expect("mail");
+        self.curl(&[
+            "--ssl-reqd",
+            "--insecure",
+            "--user",
+            &format!("5:{token}"),
+            "--mail-from",
+            "ann@example.org",
+            "--mail-rcpt",
+            "bob@example.com",
+            "--upload-file",
+            &file,
+            "smtp://127.0.0.1:587",
+        ]);
+    }
+}
+
+fn remote(dir: &Path) {
+    let zone = dir.join("zone");
+    let dns = UdpSocket::bind((FAR, 53)).expect("bind DNS");
+    drop(spawn(move || {
+        let mut query = [0; 4096];
+        while let Ok((size, from)) = dns.recv_from(&mut query) {
+            let zone = fs::read_to_string(&zone).expect("zone");
+            if let Some(reply) = answer(&query[..size], &zone) {
+                let _ = dns.send_to(&reply, from);
+            }
+        }
+    }));
+    let listener = TcpListener::bind((FAR, 25)).expect("bind SMTP");
+    for (n, stream) in listener.incoming().enumerate() {
+        let mail = dir.join("mail");
+        let stream = stream.expect("stream");
+        drop(spawn(move || receive(stream, &mail, n)));
+    }
+}
+
+fn answer(query: &[u8], zone: &str) -> Option<Vec<u8>> {
+    let mut at = 12;
+    let mut labels = Vec::new();
+    while *query.get(at)? != 0 {
+        let size = usize::from(query[at]);
+        labels.push(String::from_utf8_lossy(query.get(at + 1..at + 1 + size)?).to_lowercase());
+        at += 1 + size;
+    }
+    let name = labels.join(".");
+    let kind = match query.get(at + 1..at + 3)? {
+        [0, 1] => "A",
+        [0, 15] => "MX",
+        [0, 16] => "TXT",
+        _ => "",
+    };
+    let mut known = false;
+    let mut found = Vec::new();
+    for line in zone.lines() {
+        let mut parts = line.splitn(3, ' ');
+        if parts.next()? != name {
+            continue;
+        }
+        known = true;
+        if parts.next()? != kind {
+            continue;
+        }
+        let value = parts.next()?;
+        found.push(match kind {
+            "A" => value.split('.').filter_map(|n| n.parse().ok()).collect(),
+            "MX" => [
+                &[0, 10][..],
+                &pieces(value.split('.').map(str::as_bytes)),
+                &[0],
+            ]
+            .concat(),
+            _ => pieces(value.as_bytes().chunks(255)),
+        });
+    }
+    let rcode = if known { 0 } else { 3 };
+    let count = u8::try_from(found.len()).ok()?;
+    let mut reply = query[..2].to_vec();
+    reply.extend([0x85, 0x80 | rcode, 0, 1, 0, count, 0, 0, 0, 0]);
+    reply.extend(query.get(12..at + 5)?);
+    for data in found {
+        reply.extend([0xc0, 12]);
+        reply.extend(&query[at + 1..at + 5]);
+        reply.extend([0, 0, 0, 60]);
+        reply.extend(u16::try_from(data.len()).ok()?.to_be_bytes());
+        reply.extend(data);
+    }
+    Some(reply)
+}
+
+fn pieces<'a>(parts: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+        out.push(u8::try_from(part.len()).expect("short"));
+        out.extend(part);
+    }
+    out
+}
+
+fn receive(stream: TcpStream, dir: &Path, connection: usize) {
+    let mut output = stream.try_clone().expect("stream");
+    let mut input = BufReader::new(stream);
+    let mut say = |line: &str| output.write_all(format!("{line}\r\n").as_bytes()).is_ok();
+    say("220 mail.example.com ESMTP");
+    let mut count = 0;
+    let mut line = String::new();
+    while input.read_line(&mut line).is_ok_and(|size| size > 0) {
+        let word = line
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_uppercase();
+        let reply = match word.as_str() {
+            "EHLO" => "250-mail.example.com\r\n250 8BITMIME",
+            "DATA" => {
+                say("354 go on");
+                let message = data(&mut input);
+                let file = dir.join(format!("{connection}-{count}"));
+                count += 1;
+                fs::write(&file, message).expect("message");
+                fs::rename(&file, file.with_extension("eml")).expect("message");
+                "250 2.0.0 stored"
+            }
+            "QUIT" => "221 2.0.0 bye",
+            _ => "250 2.0.0 ok",
+        };
+        if !say(reply) || word == "QUIT" {
+            return;
+        }
+        line.clear();
+    }
+}
+
+fn data(input: &mut impl BufRead) -> Vec<u8> {
+    let mut message = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        let size = input.read_until(b'\n', &mut line).expect("message line");
+        assert!(size > 0, "the message was cut");
+        if line == b".\r\n" {
+            return message;
+        }
+        message.extend(line.strip_prefix(b".").unwrap_or(&line));
+    }
+}

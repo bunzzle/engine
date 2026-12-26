@@ -58,6 +58,9 @@ name = "bunzzle"
 version = "0.0.0"
 dependencies = [
  "admin",
+ "aws-lc-rs",
+ "crypto",
+ "dkim",
  "keys",
  "node",
  "rt",
