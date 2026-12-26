@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::{PermissionsExt, chown};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ const LOW_PORTS: &str = "-all,+net_bind_service";
 const NEAR: &str = "11.0.1.1";
 const FAR: &str = "11.0.1.2";
 const WAIT: Duration = Duration::from_secs(60);
+const SLOW: Duration = Duration::from_secs(3);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,11 +51,7 @@ fn install() {
         &["keys", "run", &place.path("keys"), &socket, &engine],
     ));
     running.up("the key server", || Path::new(&socket).exists());
-    running
-        .0
-        .push(place.start(ENGINE, &["serve", &place.path("engine.toml")]));
-    running.up("the engine", || place.admin(&["status"]).is_ok());
-
+    running.serve(&place);
     place
         .admin(&["pool", "set", "1", &format!("{NEAR}=1")])
         .expect("pool");
@@ -63,6 +60,7 @@ fn install() {
     place.send(&token);
     delivered(&place, &["by json", "by raw", "by smtp"], &records);
     suppressions(&place, &token, &mut records);
+    stopping(&place, &token, &records, &mut running);
     running.finish();
 }
 
@@ -123,6 +121,77 @@ fn suppressions(place: &Place, token: &str, records: &mut Vec<(String, String)>)
     assert_eq!(list("5"), "");
     send("after removal").expect("accepted");
     subjects.push("after removal");
+    delivered(place, &subjects, records);
+}
+
+fn stopping(place: &Place, token: &str, records: &[(String, String)], running: &mut Running) {
+    let before = place.mail().len();
+    let mark = |name: &str| place.dir.join("mail").join(name);
+    let send = |subject| {
+        place
+            .json(token, "ann@example.org", "bob@example.com", subject)
+            .expect("accepted");
+    };
+    fs::write(mark("slow"), "").expect("slow");
+    send("while stopping");
+    until("the open delivery", || place.mail().len() > before);
+    fs::write(mark("hold"), "").expect("hold");
+    send("not yet sent");
+    until("the held delivery", || mark("held").exists());
+    let smtp = place.idle("idle-smtp", "587", "");
+    let http = place.idle(
+        "idle-http",
+        "8080",
+        "GET /healthz HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n",
+    );
+    let log = |name: &str| {
+        let log = place.dir.join(name).with_extension("log");
+        fs::read_to_string(log).unwrap_or_default()
+    };
+    until("the idle SMTP connection", || {
+        log("idle-smtp").contains("220 ")
+    });
+    until("the idle HTTP connection", || {
+        log("idle-http").contains("200 OK")
+    });
+
+    let slow = mark("slow");
+    let answering = spawn(move || {
+        sleep(SLOW);
+        fs::remove_file(slow).expect("slow");
+    });
+    let (status, waited) = running.stop();
+    answering.join().expect("answer");
+    assert!(status.success(), "{status}");
+    assert!(
+        waited > SLOW / 2 && waited < SLOW + Duration::from_secs(2),
+        "{waited:?}"
+    );
+    println!("stopped in {waited:?} with a delivery and idle connections open");
+    for mut idle in [smtp, http] {
+        assert!(idle.wait().expect("idle").success());
+    }
+    let last = log("idle-smtp");
+    assert!(
+        last.ends_with("421 4.3.2 Service shutting down\r\n"),
+        "{last}"
+    );
+    assert_eq!(place.mail().len(), before + 1);
+
+    fs::remove_file(mark("hold")).expect("hold");
+    running.serve(place);
+    send("after the stop");
+    until("the waiting mail", || place.mail().len() >= before + 3);
+    let subjects = [
+        "by json",
+        "by raw",
+        "by smtp",
+        "by another tenant",
+        "after removal",
+        "while stopping",
+        "not yet sent",
+        "after the stop",
+    ];
     delivered(place, &subjects, records);
 }
 
@@ -212,10 +281,22 @@ impl Running {
         }
     }
 
+    fn serve(&mut self, place: &Place) {
+        let config = place.path("engine.toml");
+        self.0.push(place.start(ENGINE, &["serve", &config]));
+        self.up("the engine", || place.admin(&["status"]).is_ok());
+    }
+
+    fn stop(&mut self) -> (ExitStatus, Duration) {
+        let mut child = self.0.pop().expect("child");
+        let start = Instant::now();
+        tool("kill", &["-TERM", &child.id().to_string()]);
+        (child.wait().expect("exit"), start.elapsed())
+    }
+
     fn finish(mut self) {
-        while let Some(mut child) = self.0.pop() {
-            tool("kill", &["-TERM", &child.id().to_string()]);
-            let status = child.wait().expect("exit");
+        while !self.0.is_empty() {
+            let (status, _) = self.stop();
             if !self.0.is_empty() {
                 println!("stopped: {status}");
             }
@@ -421,6 +502,15 @@ impl Place {
         self.logged(command, "remote")
     }
 
+    fn idle(&self, name: &str, port: &str, first: &str) -> Child {
+        let script = format!(
+            "exec 3<>/dev/tcp/127.0.0.1/{port}; printf '{first}' >&3; exec timeout 60 cat <&3"
+        );
+        let mut command = inside(&self.near, ENGINE, "bash");
+        command.args(["-c", &script]);
+        self.logged(command, name)
+    }
+
     fn curl(&self, args: &[&str]) -> Result<(), String> {
         let mut command = inside(&self.near, ENGINE, "curl");
         command.args([
@@ -581,6 +671,10 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
     let mut output = stream.try_clone().expect("stream");
     let mut input = BufReader::new(stream);
     let mut say = |line: &str| output.write_all(format!("{line}\r\n").as_bytes()).is_ok();
+    while dir.join("hold").exists() {
+        fs::write(dir.join("held"), "").expect("held");
+        sleep(Duration::from_millis(100));
+    }
     say("220 mail.example.com ESMTP");
     let gone = |line: &str| {
         fs::read_to_string(dir.join("gone")).is_ok_and(|address| line.contains(&address))
@@ -602,6 +696,9 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
                 count += 1;
                 fs::write(&file, message).expect("message");
                 fs::rename(&file, file.with_extension("eml")).expect("message");
+                while dir.join("slow").exists() {
+                    sleep(Duration::from_millis(100));
+                }
                 "250 2.0.0 stored"
             }
             "RCPT" if gone(&line) => "550 5.1.1 no such user",

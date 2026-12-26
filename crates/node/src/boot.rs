@@ -38,6 +38,7 @@ enum Order {
     Started(Result<(), String>),
     Go,
     Stop,
+    Drained,
 }
 
 pub struct Plan {
@@ -131,6 +132,7 @@ struct Orders {
     failed: RefCell<Option<(u16, String)>>,
     go: Cell<bool>,
     stop: Cell<bool>,
+    drained: Cell<u16>,
     changed: Notify,
 }
 
@@ -143,6 +145,7 @@ impl Orders {
             }
             Order::Go => self.go.set(true),
             Order::Stop => self.stop.set(true),
+            Order::Drained => self.drained.set(self.drained.get() + 1),
         }
         self.changed.notify();
     }
@@ -160,6 +163,13 @@ impl Orders {
             Some((core, message)) => Err(Error::Core(core, message)),
             None => Ok(()),
         }
+    }
+
+    async fn all_drained(&self, peers: &Peers<Order>, cores: u16) {
+        for core in 0..cores {
+            peers.send(core, Order::Drained);
+        }
+        self.until(|o| o.drained.get() == cores).await;
     }
 }
 
@@ -268,9 +278,11 @@ pub async fn run<T: Transport + 'static>(
     closing.extend(apis.into_iter().map(|api| spawn(api.close())));
     closing.extend(scrapes.into_iter().map(|scrape| spawn(scrape.close())));
     closing.extend(admin.into_iter().map(|admin| spawn(admin.close())));
+    delivered(&up.node, plan.config.session.drain).await;
     for closed in closing {
         closed.await;
     }
+    orders.all_drained(&peers, cores).await;
     halt(
         &up.node,
         up.running,
@@ -306,6 +318,18 @@ async fn failed(changes: &Changes) {
     while !changes.store_failed() {
         sleep(FAILURE_CHECK).await;
     }
+}
+
+async fn delivered<T: Transport + 'static>(node: &Node<T>, limit: Duration) {
+    let mut drained = pin!(timeout(limit, node.sched().drain()));
+    let mut failed = pin!(failed(node.spool().changes()));
+    poll_fn(|cx| {
+        if failed.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        drained.as_mut().poll(cx).map(drop)
+    })
+    .await;
 }
 
 async fn requested_or_failed(watched: &Watch, changes: &Changes) -> Result<(), Error> {

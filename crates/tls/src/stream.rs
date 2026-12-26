@@ -106,6 +106,12 @@ impl Stream {
         self.io.shutdown().await
     }
 
+    pub fn end_reads(&mut self) {
+        self.eof = true;
+        self.rx = Buf::new(CHUNK);
+        self.start = 0;
+    }
+
     fn check(&self) -> io::Result<()> {
         if self.rx.capacity() == 0 || self.tx.capacity() == 0 {
             return Err(io::ErrorKind::BrokenPipe.into());

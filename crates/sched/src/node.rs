@@ -4,7 +4,7 @@ use std::future::poll_fn;
 use std::ops::Range;
 use std::pin::pin;
 use std::rc::{Rc, Weak};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 
 use control::{Table, Tenancy, queue_shard};
 use rt::{JoinHandle, Notify, Peers, sleep_until, spawn};
@@ -182,6 +182,11 @@ pub fn queue_core(queue: QueueId, shards: u32, cores: u16) -> u16 {
     queue_shard(queue, shards) % cores
 }
 
+struct Started {
+    at: u64,
+    waker: Option<Waker>,
+}
+
 struct Inner<T> {
     config: Config,
     index: u16,
@@ -201,7 +206,9 @@ struct Inner<T> {
     expiring: RefCell<BTreeSet<MessageId>>,
     expired: Cell<u64>,
     closed: Cell<bool>,
-    attempts: RefCell<BTreeMap<u64, u64>>,
+    draining: Rc<Cell<bool>>,
+    settled: Notify,
+    attempts: RefCell<BTreeMap<u64, Started>>,
     next_attempt: Cell<u64>,
     report_errors: Cell<ReportErrors>,
     unsaved: Unsaved,
@@ -290,6 +297,8 @@ impl<T: Transport + 'static> Sched<T> {
             expiring: RefCell::new(BTreeSet::new()),
             expired: Cell::new(0),
             closed: Cell::new(false),
+            draining: Rc::default(),
+            settled: Notify::default(),
             attempts: RefCell::new(BTreeMap::new()),
             next_attempt: Cell::new(0),
             report_errors: Cell::new(ReportErrors::default()),
@@ -354,7 +363,8 @@ impl<T: Transport + 'static> Sched<T> {
 
     fn pause(&self, owner: u16) -> Pause {
         let changes = self.inner.spool.changes().clone();
-        Pause::new(changes, self.inner.unsaved.clone(), owner)
+        let draining = Rc::clone(&self.inner.draining);
+        Pause::new(changes, self.inner.unsaved.clone(), owner, draining)
     }
 
     pub fn active(&self) -> u32 {
@@ -372,7 +382,7 @@ impl<T: Transport + 'static> Sched<T> {
             .attempts
             .borrow()
             .values()
-            .filter(|started| now > **started + bound)
+            .filter(|started| now > started.at + bound)
             .count()
     }
 
@@ -604,6 +614,18 @@ impl<T: Transport + 'static> Sched<T> {
         self.inner.upkeep.notify();
         if let Some(peers) = self.inner.peers.get() {
             peers.close();
+        }
+    }
+
+    pub async fn drain(&self) {
+        self.inner.draining.set(true);
+        for started in self.inner.attempts.borrow_mut().values_mut() {
+            if let Some(waker) = started.waker.take() {
+                waker.wake();
+            }
+        }
+        while self.active() > 0 || self.inner.bouncing.get() > 0 {
+            self.inner.settled.wait().await;
         }
     }
 
@@ -840,11 +862,7 @@ impl<T: Transport + 'static> Sched<T> {
             }
         }
         self.relane(route, relane, now);
-        self.inner
-            .lanes
-            .borrow_mut()
-            .done(route.queue, refused, now);
-        self.inner.notify.notify();
+        self.done(route, refused, now);
         let Some(stored) = stored.filter(|_| !claimed.is_empty()) else {
             return;
         };
@@ -854,20 +872,49 @@ impl<T: Transport + 'static> Sched<T> {
         ));
     }
 
+    fn done(&self, route: Route, count: u32, now: u64) {
+        self.inner.lanes.borrow_mut().done(route.queue, count, now);
+        self.inner.notify.notify();
+        self.inner.settled.notify();
+    }
+
+    async fn sent(&self, attempt: Attempt, pause: &Pause) -> Option<Vec<Answered>> {
+        let id = self.inner.next_attempt.get();
+        self.inner.next_attempt.set(id + 1);
+        let at = self.inner.clock.now();
+        let started = Started { at, waker: None };
+        self.inner.attempts.borrow_mut().insert(id, started);
+        let mut sending = pin!(self.inner.transport.send(attempt));
+        let answers = poll_fn(|cx| {
+            if let Poll::Ready(answers) = sending.as_mut().poll(cx) {
+                return Poll::Ready(Some(answers));
+            }
+            if pause.abandoned() {
+                return Poll::Ready(None);
+            }
+            if let Some(started) = self.inner.attempts.borrow_mut().get_mut(&id) {
+                started.waker = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+        self.inner.attempts.borrow_mut().remove(&id);
+        answers
+    }
+
     async fn attempt(&self, route: Route, mut claimed: Vec<Claimed>, stored: Stored) {
-        let Some(attempt) = self.prepare(route, &claimed, stored).await else {
+        let pause = self.pause(self.owner(route.message));
+        let Some(attempt) = self.prepare(route, &claimed, stored, &pause).await else {
             return;
         };
-        if self.pause(self.owner(route.message)).stopped() {
+        if pause.stopped() {
             self.put_back(route, &claimed, UNSAVED);
             return;
         }
-        let id = self.inner.next_attempt.get();
-        self.inner.next_attempt.set(id + 1);
-        let started = self.inner.clock.now();
-        self.inner.attempts.borrow_mut().insert(id, started);
-        let answers = self.inner.transport.send(attempt).await;
-        self.inner.attempts.borrow_mut().remove(&id);
+        let Some(answers) = self.sent(attempt, &pause).await else {
+            self.put_back(route, &claimed, UNSAVED);
+            return;
+        };
         let now = self.inner.clock.now();
         let mut by_recipient: BTreeMap<u32, Answered> =
             answers.into_iter().map(|a| (a.recipient, a)).collect();
@@ -984,7 +1031,13 @@ impl<T: Transport + 'static> Sched<T> {
         (!open.is_empty()).then_some(open)
     }
 
-    async fn prepare(&self, route: Route, claimed: &[Claimed], stored: Stored) -> Option<Attempt> {
+    async fn prepare(
+        &self,
+        route: Route,
+        claimed: &[Claimed],
+        stored: Stored,
+        pause: &Pause,
+    ) -> Option<Attempt> {
         let Some(destination) = self.destination(route) else {
             self.unroute(route, claimed);
             return None;
@@ -1015,7 +1068,7 @@ impl<T: Transport + 'static> Sched<T> {
                 opened,
                 self.inner.signing.get().cloned(),
                 claimed.iter().map(|c| c.recipient).collect(),
-                self.pause(self.owner(route.message)),
+                pause.clone(),
             ),
         })
     }
@@ -1099,6 +1152,7 @@ impl<T: Transport + 'static> Sched<T> {
             }
             let bouncing = &sched.inner.bouncing;
             bouncing.set(bouncing.get() - 1);
+            sched.inner.settled.notify();
         }));
     }
 
@@ -1248,8 +1302,7 @@ impl<T: Transport + 'static> Sched<T> {
         };
         self.relane(route, relane, now);
         let count = u32::try_from(reports.len()).expect("batch fits");
-        self.inner.lanes.borrow_mut().done(route.queue, count, now);
-        self.inner.notify.notify();
+        self.done(route, count, now);
     }
 
     async fn unopened(
@@ -1490,7 +1543,7 @@ impl<T: Transport + 'static> Sched<T> {
         let inner = &self.inner;
         while !inner.closed.get() {
             let now = inner.clock.now();
-            loop {
+            while !inner.draining.get() {
                 let take = inner.lanes.borrow_mut().next(now);
                 let Some(take) = take else { break };
                 self.dispatch(&take);

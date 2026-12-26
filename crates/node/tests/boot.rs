@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intake::Conn;
@@ -13,6 +13,7 @@ use node::{Config, Error, Plan, naming, parse, run};
 use rt::sim::{Config as SimConfig, Machine, SimDriver, Stalls, check};
 use rt::{Buf, JoinHandle, Signal, TcpStream, UnixListener, sleep, spawn, timeout};
 use sched::{Answer, Answered, Attempt, Bounced, OwnStats, Transport};
+use spool::MessageId;
 use store::{Committer, DataFile, Options, SLOT_SIZE, Setup, boot};
 use tls::rustls::client::Resumption;
 use tls::rustls::pki_types::pem::PemObject;
@@ -79,6 +80,48 @@ fn recipient(tenant: u32, n: u32) -> String {
     match n {
         0 => SHARED.to_owned(),
         n => format!("t{tenant}n{n}@example.com"),
+    }
+}
+
+type Sent = Arc<Mutex<Vec<(MessageId, u32)>>>;
+
+struct Slow {
+    begun: Arc<AtomicUsize>,
+    sent: Sent,
+    held: Duration,
+}
+
+impl Transport for Slow {
+    async fn send(&self, attempt: Attempt) -> Vec<Answered> {
+        let Ok(prepared) = attempt.outgoing.prepare().await else {
+            return Vec::new();
+        };
+        if attempt.destination.domain.starts_with("held") {
+            sleep(self.held).await;
+        }
+        let begun = prepared.begin();
+        if begun {
+            self.begun.fetch_add(1, Ordering::Relaxed);
+            sleep(Duration::from_secs(1)).await;
+        }
+        let answered = attempt.recipients.iter().map(|claimed| {
+            if begun {
+                let sent = (attempt.message, claimed.recipient);
+                self.sent.lock().expect("sent").push(sent);
+            }
+            Answered {
+                recipient: claimed.recipient,
+                answer: if begun {
+                    Answer::Delivered
+                } else {
+                    Answer::Later(1_000)
+                },
+                reply: Vec::new(),
+                event: None,
+                bounced: None,
+            }
+        });
+        answered.collect()
     }
 }
 
@@ -313,18 +356,19 @@ fn a_node_boots_serves_and_drains_on_sigterm() {
         assert!(health().await.starts_with("HTTP/1.1 200 OK\r\n"));
         let open = TcpStream::connect(smtp()).await.expect("connect");
         assert!(banner(&open).await.starts_with("220 "));
+        let web = TcpStream::connect(API.parse().expect("address"))
+            .await
+            .expect("connect");
         let asked = rt::now();
         signals.raise(Signal::Terminate);
-        loop {
-            let (read, _) = open.read(Buf::new(512)).await;
-            if read.expect("read") == 0 {
-                break;
-            }
-        }
-        assert!(rt::now().saturating_duration_since(asked) >= Duration::from_secs(2));
+        assert_eq!(banner(&open).await, "421 4.3.2 Service shutting down\r\n");
+        assert_eq!(banner(&open).await, "");
+        assert_eq!(banner(&web).await, "");
         for core in cores {
             core.await.expect("stopped");
         }
+        let waited = rt::now().saturating_duration_since(asked);
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
         drop(committer.await);
         assert!(TcpStream::connect(smtp()).await.is_err());
         assert!(
@@ -1689,4 +1733,78 @@ fn a_failed_dns_lookup_is_not_a_missing_record() {
         assert!(reply.text.starts_with("DNS lookup of bz"), "{}", reply.text);
     });
     stopped(&driver, node);
+}
+
+#[test]
+fn a_stop_sends_every_message_once_across_a_restart() {
+    const MESSAGES: usize = 12;
+    let driver = created(41);
+    let extra = format!("[admin]\nsocket = \"{ADMIN}\"\n");
+    let sent = Sent::default();
+    let up = |held| {
+        let (begun, sent) = (Arc::default(), Arc::clone(&sent));
+        let count = Arc::clone(&begun);
+        let transport = move || Slow {
+            begun: Arc::clone(&count),
+            sent: Arc::clone(&sent),
+            held,
+        };
+        let node = booted_with(&driver, config_with(7, &extra), CORES, transport);
+        (node, begun)
+    };
+    let (node, begun) = up(Duration::from_secs(100));
+    let (signals, finished) = (Rc::clone(&driver), Arc::clone(&sent));
+    let Booted {
+        machine,
+        cores,
+        committer,
+    } = node;
+    machine.block_on(0, async move {
+        drop(serving().await);
+        let zone = dns_up().await;
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        assert_eq!(ask(admin::Request::PoolSet(pool)).await.0, admin::Code::Ok);
+        let secret = sender(&zone, 5, "example.org").await;
+        for n in 0..MESSAGES {
+            let to = [format!("a@now{n}.example"), format!("a@held{n}.example")];
+            let reply = post(&secret, "ann@example.org", &to).await;
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        }
+        while begun.load(Ordering::Relaxed) < MESSAGES {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert!(finished.lock().expect("sent").len() < MESSAGES);
+        let asked = rt::now();
+        signals.raise(Signal::Terminate);
+        for core in cores {
+            core.await.expect("stopped");
+        }
+        let waited = rt::now().saturating_duration_since(asked);
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        drop(committer.await);
+    });
+    drop(machine);
+    assert_eq!(sent.lock().expect("sent").len(), MESSAGES);
+
+    let (node, _) = up(Duration::ZERO);
+    let resumed = Arc::clone(&sent);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        for _ in 0..600 {
+            if resumed.lock().expect("sent").len() >= 2 * MESSAGES {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        sleep(Duration::from_secs(120)).await;
+    });
+    stopped(&driver, node);
+    let mut sent = sent.lock().expect("sent").clone();
+    assert_eq!(sent.len(), 2 * MESSAGES);
+    sent.sort_unstable();
+    sent.dedup();
+    assert_eq!(sent.len(), 2 * MESSAGES);
 }

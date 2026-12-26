@@ -1115,32 +1115,48 @@ fn idle_sessions_close_without_a_reply() {
 }
 
 #[test]
-fn close_drains_then_closes_open_sessions() {
+fn close_ends_idle_sessions_at_once() {
     check(0..2, |seed| {
         let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
         let cluster = started(&driver, 1).expect("start");
         let nodes = cluster.nodes.clone();
         cluster.run(async move {
-            prepare(&nodes).await;
-            let mut config = SessionConfig::new("mx1.example.net".into());
-            config.drain = Duration::from_secs(5);
-            let listening = listen_with(&nodes[0], seed, config, guard(Limits::default())).await;
+            let tokens = prepare(&nodes).await;
+            let listening = listen_on(&nodes[0], seed).await;
+            let (reports, _) = listen_mx(&nodes[0], seed, MX, LOADS).await;
             let tls = client_config(simulated(seed + 100));
-            let mut quick = Smtp::connect(SUBMIT, &tls).await;
-            let mut idle = Smtp::connect(SUBMIT, &tls).await;
-            let leaving = spawn(async move {
-                sleep(Duration::from_secs(2)).await;
-                assert!(quick.command("QUIT").await.starts_with("221 "));
-            });
+            let mut idle = Vec::new();
+            for port in [SUBMIT, IMPLICIT, MX] {
+                idle.push(Smtp::connect(port, &tls).await);
+            }
+            for port in [SUBMIT, IMPLICIT] {
+                let mut smtp = Smtp::connect(port, &tls).await;
+                assert!(smtp.login(&tokens.first).await.starts_with("235 "));
+                let replies = smtp
+                    .transaction("bounce@example.org", &["a@example.com"])
+                    .await;
+                assert!(replies.iter().all(|r| r.starts_with("250 ")), "{replies:?}");
+                assert!(smtp.command("RSET").await.starts_with("250 "));
+                idle.push(smtp);
+            }
+            let silent = TcpStream::connect(SocketAddr::from((HOST, IMPLICIT)))
+                .await
+                .expect("connect");
+            sleep(Duration::from_secs(1)).await;
             let started = rt::now();
             listening.close().await;
+            reports.close().await;
             let waited = rt::now().saturating_duration_since(started);
-            assert!(
-                waited >= Duration::from_secs(5) && waited <= Duration::from_secs(6),
-                "{waited:?}"
-            );
-            leaving.await;
-            assert_eq!(idle.reply().await, "");
+            assert!(waited < Duration::from_secs(1), "{waited:?}");
+            for mut smtp in idle {
+                assert_eq!(smtp.reply().await, "421 4.3.2 Service shutting down");
+                assert_eq!(smtp.reply().await, "");
+            }
+            let mut seen = Vec::new();
+            assert!(matches!(
+                Conn::plain(silent).read(&mut seen).await,
+                Ok(0) | Err(_)
+            ));
         });
         cluster.stop();
     });
@@ -1175,11 +1191,21 @@ fn close_accepts_a_message_finished_within_the_drain_and_drops_an_unfinished_one
             let finished = spawn(async move {
                 sleep(Duration::from_secs(2)).await;
                 finishing.send(&tail).await;
-                finishing.reply().await
+                let reply = finishing.reply().await;
+                (reply, finishing.reply().await, rt::now())
             });
+            let started = rt::now();
             listening.close().await;
-            let reply = finished.await;
+            let waited = rt::now().saturating_duration_since(started);
+            assert!(
+                waited >= Duration::from_secs(5) && waited <= Duration::from_secs(6),
+                "{waited:?}"
+            );
+            let (reply, leaving, left) = finished.await;
             assert!(reply.starts_with("250 2.0.0 "), "{reply}");
+            assert_eq!(leaving, "421 4.3.2 Service shutting down");
+            let left = left.saturating_duration_since(started);
+            assert!(left < Duration::from_secs(3), "{left:?}");
             assert_eq!(stalled.reply().await, "");
             let accepted = opaque_id(&nodes[0], &reply);
             assert_eq!(stored(&nodes), BTreeSet::from([accepted]));

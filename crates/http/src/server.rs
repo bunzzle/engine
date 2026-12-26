@@ -144,9 +144,13 @@ impl Server {
         }
     }
 
+    pub fn waiting(&self) -> bool {
+        matches!(self.mode, Mode::Head) && self.start == self.input.len()
+    }
+
     pub fn phase(&self) -> Phase {
         match self.mode {
-            Mode::Head if self.requests > 0 && self.start == self.input.len() => Phase::Idle,
+            Mode::Head if self.requests > 0 && self.waiting() => Phase::Idle,
             Mode::Head => Phase::Head,
             Mode::Body(_) => Phase::Body,
             Mode::Request(_) | Mode::Ended | Mode::Fault => Phase::Handler,

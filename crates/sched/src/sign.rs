@@ -88,8 +88,8 @@ impl Prepared {
         self.keys.forgotten(self.tenant, self.opener.generation())
     }
 
-    pub fn stopped(&self) -> bool {
-        self.pause.stopped()
+    pub fn begin(&self) -> bool {
+        self.pause.begin()
     }
 }
 

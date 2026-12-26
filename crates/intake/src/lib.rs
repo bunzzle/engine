@@ -16,7 +16,7 @@ pub use assemble::{Signer, Stamp, assemble, node_name};
 pub use conn::Conn;
 pub use guard::{Admitted, Ask, Guard, GuardStats, Refused, Reserved, Slot};
 pub use header::{Checked, Fault, HEADER_CAP, HeaderBuffer, check};
-pub use listen::{Listener, listen};
+pub use listen::{Listener, Stopping, listen};
 pub use mailbox::from_domain;
 pub use mx::{HOLD, KEEP, LOADS, ReportStats, Reports};
 pub use owner::{Limits, Opened, Owner, OwnerStats, Prefix};

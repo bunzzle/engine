@@ -61,6 +61,12 @@ impl Conn {
         }
     }
 
+    pub fn end_reads(&mut self) {
+        if let Self::Tls(stream) = self {
+            stream.end_reads();
+        }
+    }
+
     pub async fn shutdown(&mut self) {
         let _ = match self {
             Self::Plain { io, .. } => io.shutdown().await,

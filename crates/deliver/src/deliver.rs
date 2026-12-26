@@ -68,7 +68,7 @@ pub struct Message<'a> {
     pub header: &'a [u8],
     pub body: &'a mut Body,
     pub size: u64,
-    pub stopped: &'a dyn Fn() -> bool,
+    pub begin: &'a dyn Fn() -> bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -727,13 +727,13 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         key: &Key,
         rule: Option<&Site>,
         link: Link,
-        stopped: &dyn Fn() -> bool,
+        begin: &dyn Fn() -> bool,
     ) -> Result<Link, Tried> {
         let Ok(token) = self.warm_token(end, key.egress).await else {
             self.pool.park(key.clone(), link).await;
             return Err(Tried::Warming);
         };
-        if !self.held(end, key, rule).await && !stopped() {
+        if !self.held(end, key, rule).await && begin() {
             return Ok(link);
         }
         if let (Some(leases), Some(taken)) = (&self.leases, token) {
@@ -796,7 +796,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
                 return Tried::Done(all(message.recipients, Answer::Failed, text));
             }
         };
-        let mut link = match self.allowed(end, key, rule, link, message.stopped).await {
+        let mut link = match self.allowed(end, key, rule, link, message.begin).await {
             Ok(link) => link,
             Err(tried) => return tried,
         };
@@ -1406,7 +1406,7 @@ impl<D: Dns, L: Local> Transport for Deliver<D, L> {
             header,
             body: &mut body,
             size,
-            stopped: &|| prepared.stopped(),
+            begin: &|| prepared.begin(),
         };
         let outcomes = self.deliver(&destination, message).await;
         let forgotten = prepared.forgotten();

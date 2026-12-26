@@ -480,6 +480,28 @@ fn a_cancelled_read_breaks_the_stream() {
     });
 }
 
+#[test]
+fn a_stream_still_writes_after_a_cancelled_read_ends_reads() {
+    run(9, quiet(), async {
+        let provider = simulated(9);
+        let certs = Arc::new(Certs::new(A, &pem(KEY_A)).expect("certs"));
+        serve(Acceptor::new(Arc::clone(&provider), certs).expect("acceptor")).await;
+        let mut stream = connect(&client_config(provider, false))
+            .await
+            .expect("handshake");
+        let mut buf = [0u8; 64];
+        let waited = rt::timeout(Duration::from_millis(10), stream.read(&mut buf)).await;
+        assert!(waited.is_err());
+        stream.end_reads();
+        assert_eq!(
+            stream.read(&mut buf).await.err().map(|e| e.kind()),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
+        stream.write_all(b"x").await.expect("write");
+        stream.shutdown().await.expect("shutdown");
+    });
+}
+
 async fn dribble(seed: u64, config: Arc<ClientConfig>) -> Stream {
     let io = TcpStream::connect(addr()).await.expect("connect");
     let name = ServerName::try_from("mail.test").expect("name");

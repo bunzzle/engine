@@ -20,12 +20,34 @@ use crate::session::{Config, End, serve};
 const ENDS: usize = 7;
 const CONNECTIONS: Reply = Reply::new(421, "4.7.0", "Too many connections");
 const BUSY: Reply = Reply::new(421, "4.3.2", "System busy");
+const LEAVING: Reply = Reply::new(421, "4.3.2", "Service shutting down");
+const LEAVE: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Default)]
+pub struct Stopping(Rc<Cell<bool>>);
+
+impl Stopping {
+    pub fn get(&self) -> bool {
+        self.0.get()
+    }
+
+    pub async fn unless<F: Future>(&self, idle: bool, work: F) -> Option<F::Output> {
+        let mut work = pin!(work);
+        poll_fn(|cx| match work.as_mut().poll(cx) {
+            Poll::Ready(output) => Poll::Ready(Some(output)),
+            Poll::Pending if idle && self.get() => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        })
+        .await
+    }
+}
 
 #[derive(Default)]
 struct Shared {
     stop: Notify,
     idle: Notify,
     drain: Duration,
+    stopping: Stopping,
     closing: Cell<bool>,
     waiting: RefCell<BTreeMap<usize, Waker>>,
     sessions: Cell<usize>,
@@ -55,13 +77,21 @@ impl Listener {
         self.shared.stop.notify();
         self.task.await;
         let shared = self.shared;
+        shared.stopping.0.set(true);
+        shared.wake();
         if timeout(shared.drain, idle(&shared)).await.is_err() {
             shared.closing.set(true);
-            let waiting = std::mem::take(&mut *shared.waiting.borrow_mut());
-            for waker in waiting.into_values() {
-                waker.wake();
-            }
+            shared.wake();
             idle(&shared).await;
+        }
+    }
+}
+
+impl Shared {
+    fn wake(&self) {
+        let waiting = std::mem::take(&mut *self.waiting.borrow_mut());
+        for waker in waiting.into_values() {
+            waker.wake();
         }
     }
 }
@@ -82,7 +112,7 @@ pub fn listen<T: Transport + 'static>(
     reports: Option<Rc<Reports>>,
 ) -> Listener {
     let (drain, gate) = (config.drain, guard.clone());
-    Listener::start(socket, gate, drain, move |io, ip, count| {
+    Listener::start(socket, gate, drain, move |io, ip, count, stopping| {
         let (node, acceptor, config, guard, reports) = (
             node.clone(),
             Rc::clone(&acceptor),
@@ -95,6 +125,7 @@ pub fn listen<T: Transport + 'static>(
                 ip,
                 implicit,
                 count,
+                stopping,
             };
             session(
                 &node,
@@ -113,7 +144,7 @@ pub fn listen<T: Transport + 'static>(
 impl Listener {
     pub fn start<F, W>(socket: TcpListener, guard: Guard, drain: Duration, handler: F) -> Self
     where
-        F: Fn(TcpStream, IpAddr, usize) -> W + 'static,
+        F: Fn(TcpStream, IpAddr, usize, Stopping) -> W + 'static,
         W: Future<Output = End> + 'static,
     {
         let shared = Rc::new(Shared {
@@ -136,7 +167,7 @@ impl Listener {
                 };
                 count = count.wrapping_add(1);
                 state.sessions.set(state.sessions.get() + 1);
-                let work = handler(io, peer.ip(), count);
+                let work = handler(io, peer.ip(), count, state.stopping.clone());
                 let state = Rc::clone(&state);
                 spawn(async move {
                     let end = until_closed(&state, count, work)
@@ -171,11 +202,11 @@ async fn accept_or_stop(
     .await
 }
 
-#[derive(Clone, Copy)]
 struct Peer {
     ip: IpAddr,
     implicit: bool,
     count: usize,
+    stopping: Stopping,
 }
 
 async fn session<T: Transport + 'static>(
@@ -188,6 +219,7 @@ async fn session<T: Transport + 'static>(
         ip,
         implicit,
         count,
+        stopping,
     }: Peer,
     reports: Option<&Reports>,
 ) -> End {
@@ -209,17 +241,30 @@ async fn session<T: Transport + 'static>(
         }
     };
     let conn = if implicit {
-        match timeout(config.handshake, acceptor.accept(io)).await {
-            Ok(Ok(stream)) => Conn::tls(stream),
-            _ => return End::Tls,
+        let accepted = timeout(config.handshake, acceptor.accept(io));
+        match stopping.unless(true, accepted).await {
+            Some(Ok(Ok(stream))) => Conn::tls(stream),
+            Some(_) => return End::Tls,
+            None => return End::Closed,
         }
     } else {
         Conn::plain(io)
     };
-    match reports {
-        Some(reports) => mx::serve(node, acceptor, conn, config, guard, net, reports).await,
-        None => serve(node, acceptor, conn, config, guard, (ip, net), count).await,
+    if let Some(reports) = reports {
+        let peer = (net, stopping);
+        mx::serve(node, acceptor, conn, config, guard, peer, reports).await
+    } else {
+        let peer = (ip, net, stopping);
+        serve(node, acceptor, conn, config, guard, peer, count).await
     }
+}
+
+pub(crate) async fn leave(conn: &mut Conn) -> End {
+    let mut line = Vec::new();
+    LEAVING.write(&mut line);
+    conn.end_reads();
+    let _ = timeout(LEAVE, conn.write_all(&line)).await;
+    End::Closed
 }
 
 async fn until_closed(shared: &Shared, id: usize, work: impl Future<Output = End>) -> Option<End> {
