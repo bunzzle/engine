@@ -5,6 +5,7 @@ use crate::json::{self, Value};
 use crate::mime::{self, Attachment, Mailbox, Message};
 use crate::problem::Problem;
 
+const NAME: usize = 64;
 const FIELDS: [&str; 12] = [
     "from",
     "to",
@@ -76,9 +77,20 @@ pub fn envelope(headers: &Headers, recipients: usize) -> Result<Raw, Problem> {
     })
 }
 
-pub fn parse(body: &[u8], recipients: usize, message: u64) -> Result<Send, Problem> {
-    let value = json::parse(body, json::Limits::default())
-        .map_err(|_| Problem::bad_request("body is not valid JSON"))?;
+pub fn values(recipients: usize) -> usize {
+    recipients.saturating_mul(4).saturating_add(1024)
+}
+
+pub fn parse(body: Vec<u8>, recipients: usize, message: u64) -> Result<Send, Problem> {
+    let limits = json::Limits {
+        values: values(recipients),
+        ..json::Limits::default()
+    };
+    let value = json::parse(&body, limits).map_err(|e| match e {
+        json::Error::Values => Problem::bad_request("body has too many values"),
+        _ => Problem::bad_request("body is not valid JSON"),
+    })?;
+    drop(body);
     let fields = value
         .as_object()
         .ok_or_else(|| Problem::bad_request("body must be an object"))?;
@@ -141,6 +153,9 @@ pub fn parse(body: &[u8], recipients: usize, message: u64) -> Result<Send, Probl
 
 fn known(fields: &[(String, Value)], allowed: &[&str], within: &str) -> Result<(), Problem> {
     match fields.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+        Some((key, _)) if key.len() > NAME => Err(Problem::bad_request(format!(
+            "unknown field with a name longer than {NAME} bytes"
+        ))),
         Some((key, _)) => Err(Problem::bad_request(format!(
             "unknown field `{within}{key}`"
         ))),
@@ -238,18 +253,17 @@ fn attachments(value: Option<&Value>, limit: u64) -> Result<Vec<Attachment>, Pro
             .as_object()
             .ok_or_else(|| Problem::bad_request("`attachments` items must be objects"))?;
         known(fields, &ATTACHMENT, "attachments.")?;
-        let text = |key: &str| -> Result<String, Problem> {
+        let text = |key: &str| {
             item.get(key)
                 .and_then(Value::as_str)
-                .map(str::to_owned)
                 .ok_or_else(|| Problem::bad_request(format!("`attachments.{key}` is required")))
         };
-        let filename = text("filename")?;
-        let content_type = text("content_type")?;
+        let filename = text("filename")?.to_owned();
+        let content_type = text("content_type")?.to_owned();
         let data = text("data")?;
         let content_id = match item.get("content_id") {
             None => None,
-            Some(_) => Some(text("content_id")?),
+            Some(_) => Some(text("content_id")?.to_owned()),
         };
         total += data.len() as u64 / 4 * 3;
         if total > limit {

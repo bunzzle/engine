@@ -1,7 +1,9 @@
 use control::Grant;
 use crypto::{Ids, Sha256};
-use http::{Request, Response, Status};
-use intake::{Envelope, Failure, Fault, Origin, Required, Submission, data_hold, message_limit};
+use http::{Framing, Request, Response, Status};
+use intake::{
+    Envelope, Failure, Fault, Origin, Required, Reserved, Submission, data_hold, message_limit,
+};
 use sched::{Begun, Draft, Node, Refusal, Ticket, Transport, domain_of};
 use smtp::{Decoder, Fault as LineFault};
 
@@ -13,6 +15,8 @@ use crate::server::{Context, Route, Stop};
 
 const SLACK: u64 = 64 * 1024;
 const KEY: usize = 255;
+const PER_BYTE: usize = 40;
+const PER_VALUE: usize = 320;
 
 pub(crate) enum Answer {
     Accepted(String),
@@ -99,27 +103,62 @@ impl<T: Transport + 'static, S: Source> Handler<'_, T, S> {
             .config
             .max_body
             .unwrap_or(limit / 3 * 4 + SLACK);
-        let spool = node.spool();
-        let hold = max + 2 * limit + 2 * chunk(node);
-        let hold = usize::try_from(hold).unwrap_or(usize::MAX);
-        let Some(_hold) = self.context.guard.reserve(hold) else {
-            return Err(Problem::unavailable().close().into());
+        let declared = match request.body {
+            Framing::Length(n) => n,
+            Framing::None | Framing::Chunked => 0,
         };
+        if declared > max {
+            return Err(Problem::framing(Status::TOO_LARGE).into());
+        }
+        let declared = usize::try_from(declared).unwrap_or(usize::MAX);
+        let recipients = node.spool().limits().recipients as usize;
+        let base = data_hold(node);
+        let need = |body: usize| {
+            let values = body
+                .saturating_mul(PER_BYTE)
+                .min(send::values(recipients).saturating_mul(PER_VALUE));
+            base.saturating_add(values)
+                .saturating_add(body.saturating_mul(2))
+        };
+        let mut hold = self.hold(need(declared)).map_err(Problem::close)?;
         self.source.start(request, max)?;
-        let mut body = Vec::new();
+        let mut body = Vec::with_capacity(declared);
         while let Some(bytes) = self.source.next().await? {
+            let size = body.len() + bytes.len();
+            if size > declared {
+                self.resize(&mut hold, need(size)).map_err(Problem::close)?;
+            }
             body.extend_from_slice(&bytes);
         }
-        let recipients = spool.limits().recipients as usize;
-        let send = send::parse(&body, recipients, limit)?;
         let hash = crypto::sha256(&body);
-        drop(body);
+        let kept = need(body.len()) - body.len();
+        let send = send::parse(body, recipients, limit)?;
         let fields: [&[u8]; 3] = [b"POST /v1/messages", b"application/json", &hash];
         let ticket = match self.begin(request, &fields).await? {
             Begin::Replay(id) => return Ok(Answer::Replayed(id)),
             Begin::Fresh(ticket) => ticket,
         };
-        self.submit(send, limit, ticket).await.map(Answer::Accepted)
+        self.submit(send, limit, ticket, (hold, kept))
+            .await
+            .map(Answer::Accepted)
+    }
+
+    fn hold(&self, bytes: usize) -> Result<Reserved, Problem> {
+        let guard = &self.context.guard;
+        if bytes > guard.limits().budget {
+            return Err(Problem::too_large());
+        }
+        guard.reserve(bytes).ok_or_else(Problem::unavailable)
+    }
+
+    fn resize(&self, hold: &mut Reserved, bytes: usize) -> Result<(), Problem> {
+        if bytes > self.context.guard.limits().budget {
+            return Err(Problem::too_large());
+        }
+        if !hold.resize(bytes) {
+            return Err(Problem::unavailable());
+        }
+        Ok(())
     }
 
     async fn submit(
@@ -127,6 +166,7 @@ impl<T: Transport + 'static, S: Source> Handler<'_, T, S> {
         send: send::Send,
         limit: u64,
         ticket: Option<Ticket>,
+        (mut hold, kept): (Reserved, usize),
     ) -> Result<String, Stop> {
         let node = &self.context.node;
         let mut draft = self.draft(&send.sender, &send.recipients).await?;
@@ -135,14 +175,18 @@ impl<T: Transport + 'static, S: Source> Handler<'_, T, S> {
             submission.once(ticket);
         }
         let boundary = format!("=_{}", submission.id());
-        let built = mime::build(&send.message, &boundary).map_err(mime_fault)?;
-        if built.len() as u64 > limit {
+        let size = mime::size(&send.message, &boundary).map_err(mime_fault)?;
+        if size as u64 > limit {
             return Err(Problem::too_large().into());
         }
-        submission
-            .push(node, self.grant, &built)
-            .await
-            .map_err(failure)?;
+        self.resize(&mut hold, kept.saturating_add(size))?;
+        let built = mime::build(&send.message, &boundary, size).map_err(mime_fault)?;
+        for piece in built.chunks(smtp::CHUNK) {
+            submission
+                .push(node, self.grant, piece)
+                .await
+                .map_err(failure)?;
+        }
         drop(built);
         let envelope = (send.sender, send.recipients, send.require_tls);
         self.seal(submission, draft, envelope).await
