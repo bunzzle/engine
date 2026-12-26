@@ -1,5 +1,6 @@
 mod admin;
 mod keys;
+mod store;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -37,6 +38,22 @@ fn main() -> ExitCode {
                 Err(error) => {
                     eprintln!("bunzzle admin: {error}");
                     ExitCode::from(2)
+                }
+            }
+        }
+        Some((mode, rest)) if mode == "store" => {
+            let Some((config, size)) = store::parse(rest) else {
+                eprintln!("{}", store::USAGE);
+                return ExitCode::from(2);
+            };
+            match store::run(config, size) {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("bunzzle store: {error}");
+                    ExitCode::FAILURE
                 }
             }
         }

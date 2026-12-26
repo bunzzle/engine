@@ -1,5 +1,6 @@
 mod boot;
 mod check;
+mod create;
 mod error;
 mod native;
 mod ops;
@@ -11,6 +12,7 @@ mod socket;
 
 pub use boot::{Plan, naming, run};
 pub use check::{check, key_file, load};
+pub use create::{Created, create};
 pub use error::Error;
 pub use native::{deliver, serve};
 pub use report::submit as submit_report;
