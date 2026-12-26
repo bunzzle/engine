@@ -541,6 +541,16 @@ fn deliver_warmup_rules_are_checked() {
 }
 
 #[test]
+fn the_sample_config_is_accepted() {
+    let sample = include_str!("../../../install/bunzzle.toml");
+    let user = "server = \"bunzzle-keys\"";
+    assert!(sample.contains(user));
+    let config = parse(&sample.replace(user, "server = 998")).expect("sample");
+    assert_eq!(config.keys.server, 998);
+    assert!(config.admin.is_some() && config.api.is_some());
+}
+
+#[test]
 fn the_key_server_user_is_a_name_or_a_number() {
     let server = |value: &str| MINIMAL.replace("[keys]", &format!("[keys]\nserver = {value}"));
     assert_eq!(parse(&server("\"root\"")).expect("name").keys.server, 0);

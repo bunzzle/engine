@@ -1,0 +1,51 @@
+[Unit]
+Description=Bunzzle Engine
+Documentation=https://github.com/bunzzle/engine
+Wants=network-online.target bunzzle-keys.service
+After=network-online.target bunzzle-keys.service
+
+[Service]
+Type=notify
+User=bunzzle
+Group=bunzzle
+ExecStart=/usr/local/bin/bunzzle serve /etc/bunzzle/bunzzle.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=infinity
+StateDirectory=bunzzle
+StateDirectoryMode=0700
+RuntimeDirectory=bunzzle
+RuntimeDirectoryMode=0755
+UMask=0077
+LimitNOFILE=524288
+
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
