@@ -55,7 +55,10 @@ impl fmt::Display for Error {
             Self::Bad => write!(f, "malformed keys request"),
             Self::Closed => write!(f, "keys connection closed"),
             Self::Timeout => write!(f, "keys call timed out"),
-            Self::Peer => write!(f, "keys socket belongs to another user"),
+            Self::Peer => write!(
+                f,
+                "keys socket does not belong to the user named by `server` in [keys]"
+            ),
             Self::Changed => write!(f, "keys serve another vault than before"),
             Self::Conflict => write!(f, "dkim key id holds another key"),
             Self::Crypto(error) => write!(f, "{error}"),

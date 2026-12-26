@@ -541,6 +541,19 @@ fn deliver_warmup_rules_are_checked() {
 }
 
 #[test]
+fn the_key_server_user_is_a_name_or_a_number() {
+    let server = |value: &str| MINIMAL.replace("[keys]", &format!("[keys]\nserver = {value}"));
+    assert_eq!(parse(&server("\"root\"")).expect("name").keys.server, 0);
+    assert_eq!(parse(&server("998")).expect("number").keys.server, 998);
+    assert_eq!(
+        error(&server("\"no-such-user\"")),
+        "line 10, column 1: `server` cannot be used: user `no-such-user` is not in /etc/passwd"
+    );
+    assert!(error(&server("-1")).starts_with("line 10, column 1: `server` must be"));
+    assert!(error(&server("true")).starts_with("line 10, column 1: `server` must be"));
+}
+
+#[test]
 fn mistakes_are_refused_with_their_place() {
     assert_eq!(
         error(&MINIMAL.replace("id = 7", "id = 7\nport = 25")),

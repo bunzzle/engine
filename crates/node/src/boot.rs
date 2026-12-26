@@ -389,7 +389,10 @@ async fn lead(
         peers.send(core, order.clone());
     }
     match led {
-        Ok(watching) => (Some(watching), None),
+        Ok(watching) => {
+            crate::notify_ready();
+            (Some(watching), None)
+        }
         Err(e) => (None, Some(e)),
     }
 }
