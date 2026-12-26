@@ -1549,6 +1549,7 @@ impl<T: Transport + 'static> Sched<T> {
                 self.dispatch(&take);
             }
             let deadline = inner.lanes.borrow().deadline();
+            let deadline = deadline.filter(|_| !inner.draining.get());
             self.wait(&inner.notify, deadline).await;
         }
     }

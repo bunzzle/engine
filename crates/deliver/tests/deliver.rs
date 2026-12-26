@@ -717,6 +717,33 @@ fn a_drain_finishes_an_open_transaction_and_saves_its_result() {
 }
 
 #[test]
+fn a_retry_due_during_a_drain_does_not_hold_it() {
+    run(async {
+        let zone = zone();
+        zone.set("other.example", Type::Mx, mx(&[(10, "mx1.other.example")]));
+        zone.set("mx1.other.example", Type::A, a(&[MX3]));
+        let mut script = Script::new(&["PIPELINING"]);
+        script.done_wait = Duration::from_secs(100);
+        let seen = serve(MX1, script);
+        let refusing = Script::new(&["PIPELINING"]);
+        *refusing.mail.borrow_mut() = "451 4.3.0 later";
+        let refused = serve(MX3, refusing);
+        let (node, running, _, _observed, _) = delivering(Rc::default(), zone).await;
+        let sender = prepare_sender(&node).await;
+        enqueue_to(&node, &sender, &["a@other.example"]).await;
+        enqueue_to(&node, &sender, &["a@example.com"]).await;
+        sleep(Duration::from_secs(2)).await;
+        assert!(mailed(&refused) && mailed(&seen));
+        let waited = drained(&node).await;
+        assert!(waited > Duration::from_secs(90), "{waited:?}");
+        assert_eq!(refused.borrow().connections, 1);
+        assert_eq!(node.spool().messages().len(), 1);
+        node.close();
+        drop(running.stop().await);
+    });
+}
+
+#[test]
 fn a_drain_drops_a_delivery_that_sent_nothing_and_keeps_its_mail() {
     run(async {
         let mut script = Script::new(&["PIPELINING"]);
