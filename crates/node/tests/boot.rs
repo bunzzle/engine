@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::rc::Rc;
@@ -17,6 +19,8 @@ use tls::rustls::pki_types::pem::PemObject;
 use tls::rustls::pki_types::{CertificateDer, ServerName};
 use tls::rustls::{ClientConfig, ClientConnection, RootCertStore};
 use tls::{Certs, Clock as TlsClock, Stream, simulated};
+
+use crate::packets;
 
 const PATH: &str = "/data/store";
 const KEYS: &str = "/keys";
@@ -1284,4 +1288,178 @@ fn the_admin_simulation_runs_every_command_and_stops() {
         let refused = rt::UnixStream::connect(Path::new(ADMIN)).await;
         assert!(refused.is_err());
     });
+}
+
+type Zone = Rc<RefCell<BTreeMap<Vec<u8>, Vec<Vec<u8>>>>>;
+
+async fn dns_up() -> Zone {
+    let zone = Zone::default();
+    let records = Rc::clone(&zone);
+    let socket = rt::UdpSocket::bind("127.0.0.1:53".parse().expect("address"))
+        .await
+        .expect("bind DNS");
+    drop(spawn(async move {
+        loop {
+            let (got, query) = socket.recv_from(Buf::new(512)).await;
+            let Ok((_, from)) = got else {
+                return;
+            };
+            let end = packets::question_end(&query);
+            let owner = query[12..end - 4].to_vec();
+            let answers: Vec<packets::Rr> = records
+                .borrow()
+                .get(&owner)
+                .into_iter()
+                .flatten()
+                .map(|text| packets::Rr {
+                    owner: owner.clone(),
+                    kind: dns::Type::Txt.code(),
+                    ttl: 300,
+                    data: text
+                        .chunks(200)
+                        .flat_map(|part| {
+                            let len = u8::try_from(part.len()).expect("short");
+                            std::iter::once(len).chain(part.iter().copied())
+                        })
+                        .collect(),
+                })
+                .collect();
+            let packet = packets::reply(&query, 0, &answers, &[]);
+            let _ = socket.send_to(Buf::from_slice(&packet), from).await;
+        }
+    }));
+    zone
+}
+
+fn record_of(line: &str) -> (Vec<u8>, Vec<u8>) {
+    let (name, text) = line.split_once(" IN TXT ").expect("record");
+    let text: Vec<u8> = text
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .inspect(|part| assert!(part.len() <= 255))
+        .flat_map(str::bytes)
+        .collect();
+    (packets::wire(name), text)
+}
+
+#[test]
+fn admin_adds_and_verifies_domains_of_one_tenant() {
+    use admin::Code::{NotFound, Ok, Refused};
+    use admin::Request::{DomainAdd, DomainList, DomainVerify, PoolSet, TenantSuspend};
+    let driver = created(41);
+    let extra = format!("[admin]\nsocket = \"{ADMIN}\"\n");
+    let node = booted(&driver, config_with(7, &extra), CORES);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let zone = dns_up().await;
+        let add = |tenant, name: &str| DomainAdd {
+            tenant,
+            name: name.into(),
+        };
+        let verify = |tenant| DomainVerify {
+            tenant,
+            name: "Example.com".into(),
+        };
+        assert_eq!(ask(add(5, "example.com")).await.0, NotFound);
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        assert_eq!(ask(PoolSet(pool)).await.0, Ok);
+        assert_eq!(ask(tenant(5, &[1])).await.0, Ok);
+        assert_eq!(ask(tenant(6, &[1])).await.0, Ok);
+        let long = format!("{}com", "abcdefghi.".repeat(24));
+        for bad in ["com", "co.uk", "a..com", "münchen.de", "-a.com", &long] {
+            assert_eq!(ask(add(5, bad)).await.0, Refused, "{bad}");
+        }
+
+        let (code, added) = ask(add(5, "Example.COM")).await;
+        assert_eq!(code, Ok);
+        let lines: Vec<&str> = added.lines().collect();
+        assert_eq!(lines[0], "domain 1 example.com unverified");
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].contains("v=DKIM1; k=rsa; p="));
+        assert!(lines[2].contains("v=DKIM1; k=ed25519; p="));
+        assert_eq!(ask(add(5, "example.com")).await, (Ok, added.clone()));
+
+        assert_eq!(ask(verify(6)).await.0, NotFound);
+        let empty = ask(DomainList { tenant: 6, from: 0 }).await;
+        assert_eq!(empty, (Ok, String::new()));
+
+        let (code, text) = ask(verify(5)).await;
+        assert_eq!(code, Refused);
+        assert!(text.contains(lines[1]) && text.contains(lines[2]), "{text}");
+        let (rsa, rsa_text) = record_of(lines[1]);
+        zone.borrow_mut().insert(rsa, vec![rsa_text.clone()]);
+        let (code, text) = ask(verify(5)).await;
+        assert_eq!(code, Refused);
+        assert!(
+            !text.contains(lines[1]) && text.contains(lines[2]),
+            "{text}"
+        );
+        let (ed25519, ed25519_text) = record_of(lines[2]);
+        zone.borrow_mut().insert(ed25519.clone(), vec![rsa_text]);
+        assert_eq!(ask(verify(5)).await.0, Refused);
+
+        let (code, other) = ask(add(6, "example.com")).await;
+        assert_eq!(code, Ok);
+        zone.borrow_mut().insert(
+            ed25519.clone(),
+            vec![b"other".to_vec(), ed25519_text.clone()],
+        );
+        let (code, text) = ask(verify(6)).await;
+        assert_eq!(code, Refused);
+        assert!(other.lines().skip(1).all(|line| text.contains(line)));
+
+        let (code, text) = ask(verify(5)).await;
+        assert_eq!(code, Refused);
+        assert!(
+            !text.contains(lines[1]) && text.contains(lines[2]),
+            "{text}"
+        );
+        zone.borrow_mut().insert(ed25519, vec![ed25519_text]);
+        let verified = "domain 1 example.com verified\n".to_owned();
+        assert_eq!(ask(verify(5)).await, (Ok, verified.clone()));
+        assert_eq!(ask(DomainList { tenant: 5, from: 0 }).await, (Ok, verified));
+        assert_eq!(
+            ask(DomainList { tenant: 6, from: 0 }).await,
+            (Ok, "domain 2 example.com unverified\n".into())
+        );
+        assert_eq!(ask(TenantSuspend(5)).await.0, Ok);
+        assert_eq!(ask(add(5, "example.org")).await.0, Refused);
+        assert_eq!(ask(verify(5)).await.0, Refused);
+    });
+    stopped(&driver, node);
+}
+
+#[test]
+fn a_failed_dns_lookup_is_not_a_missing_record() {
+    use admin::Code::{Failed, Ok};
+    use admin::Request::{DomainAdd, DomainVerify, PoolSet};
+    let driver = created(42);
+    let extra = format!("[admin]\nsocket = \"{ADMIN}\"\n");
+    let node = booted(&driver, config_with(7, &extra), CORES);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        assert_eq!(ask(PoolSet(pool)).await.0, Ok);
+        assert_eq!(ask(tenant(5, &[1])).await.0, Ok);
+        let name = "example.com".to_owned();
+        let add = DomainAdd {
+            tenant: 5,
+            name: name.clone(),
+        };
+        assert_eq!(ask(add).await.0, Ok);
+        let verify = DomainVerify { tenant: 5, name };
+        let reply = admin::call(Path::new(ADMIN), UID, &verify, WAIT * 12)
+            .await
+            .expect("reply");
+        assert_eq!(reply.code, Failed);
+        assert!(reply.text.starts_with("DNS lookup of bz"), "{}", reply.text);
+    });
+    stopped(&driver, node);
 }

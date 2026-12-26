@@ -153,9 +153,42 @@ fn every_request_round_trips() {
             egress: "2001:db8::1".parse().expect("ip"),
             site: "example.com".to_owned(),
         },
+        Request::DomainAdd {
+            tenant: 5,
+            name: "a".repeat(255),
+        },
+        Request::DomainVerify {
+            tenant: 5,
+            name: "example.com".to_owned(),
+        },
+        Request::DomainList { tenant: 5, from: 9 },
     ];
     for request in requests {
         assert_eq!(Request::decode(&body(&request.encode())), Ok(request));
+    }
+}
+
+#[test]
+fn domain_operations_keep_their_numbers() {
+    let name = || "example.com".to_owned();
+    for (request, number) in [
+        (
+            Request::DomainAdd {
+                tenant: 5,
+                name: name(),
+            },
+            17,
+        ),
+        (
+            Request::DomainVerify {
+                tenant: 5,
+                name: name(),
+            },
+            18,
+        ),
+        (Request::DomainList { tenant: 5, from: 0 }, 19),
+    ] {
+        assert_eq!(body(&request.encode())[..2], [VERSION, number]);
     }
 }
 
@@ -220,6 +253,15 @@ fn short_long_or_odd_fields_are_refused() {
             egress: "2001:db8::1".parse().expect("ip"),
             site: "example.com".to_owned(),
         },
+        Request::DomainAdd {
+            tenant: 5,
+            name: "example.com".to_owned(),
+        },
+        Request::DomainVerify {
+            tenant: 5,
+            name: "example.com".to_owned(),
+        },
+        Request::DomainList { tenant: 5, from: 9 },
     ] {
         let short = body(&request.encode());
         for cut in 2..short.len() {
