@@ -967,6 +967,11 @@ fn json_messages_reserve_memory_for_their_own_size() {
         assert_eq!((reply.status, reply.code().as_str()), (413, "too_large"));
         http.post(&token, &text_body("x")).await.id();
 
+        let unknown = format!(r#"{{"{}":1}}"#, "k".repeat(500_000));
+        let reply = http.post(&token, &unknown).await;
+        assert_eq!((reply.status, reply.code().as_str()), (400, "bad_request"));
+        assert!(reply.body.len() < 1024);
+
         let huge = text_body_of(1_300_000);
         for request in [post(&token, &huge), chunked(&token, &huge)] {
             let mut http = Http::plain().await;
@@ -2944,4 +2949,28 @@ async fn check_hook_status(
     );
     assert_eq!(paused.get("last_status").and_then(Value::as_u64), Some(503));
     assert_eq!(paused.get("lost").and_then(Value::as_u64), Some(7));
+}
+
+#[test]
+fn a_message_that_grows_reserves_its_built_size() {
+    let cluster = started(5, 1);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        let token = prepare(&nodes).await.first;
+        let mut peaks = Vec::new();
+        for text in ["x", "="] {
+            let guard = guard_with(Limits::default());
+            let forwards = Mesh::new(2);
+            let ends = forwards.take(0).expect("ends");
+            let config = ApiConfig::new("mx1.example.net".into());
+            let ports = serve_guarded(&nodes[0], 5, config, ends, &guard).await;
+            let mut http = Http::plain().await;
+            let body = text_body(&text.repeat(300_000));
+            http.post(&token, &body).await.id();
+            peaks.push(guard.stats().peak);
+            ports.close().await;
+        }
+        assert!(peaks[1] > peaks[0] + 250_000, "{peaks:?}");
+    });
+    cluster.stop();
 }

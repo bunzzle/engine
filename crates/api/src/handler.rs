@@ -181,10 +181,12 @@ impl<T: Transport + 'static, S: Source> Handler<'_, T, S> {
         }
         self.resize(&mut hold, kept.saturating_add(size))?;
         let built = mime::build(&send.message, &boundary, size).map_err(mime_fault)?;
-        submission
-            .push(node, self.grant, &built)
-            .await
-            .map_err(failure)?;
+        for piece in built.chunks(smtp::CHUNK) {
+            submission
+                .push(node, self.grant, piece)
+                .await
+                .map_err(failure)?;
+        }
         drop(built);
         let envelope = (send.sender, send.recipients, send.require_tls);
         self.seal(submission, draft, envelope).await

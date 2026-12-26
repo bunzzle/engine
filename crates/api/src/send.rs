@@ -5,6 +5,7 @@ use crate::json::{self, Value};
 use crate::mime::{self, Attachment, Mailbox, Message};
 use crate::problem::Problem;
 
+const NAME: usize = 64;
 const FIELDS: [&str; 12] = [
     "from",
     "to",
@@ -152,6 +153,9 @@ pub fn parse(body: Vec<u8>, recipients: usize, message: u64) -> Result<Send, Pro
 
 fn known(fields: &[(String, Value)], allowed: &[&str], within: &str) -> Result<(), Problem> {
     match fields.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+        Some((key, _)) if key.len() > NAME => Err(Problem::bad_request(format!(
+            "unknown field with a name longer than {NAME} bytes"
+        ))),
         Some((key, _)) => Err(Problem::bad_request(format!(
             "unknown field `{within}{key}`"
         ))),

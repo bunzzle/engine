@@ -409,42 +409,49 @@ fn addresses(out: &mut impl Out, name: &str, list: &[Mailbox]) -> Result<(), Fau
         return Ok(());
     }
     out.put(format!("{name}:").as_bytes());
-    let mut width = name.len() + 1;
+    let start = name.len() + 1;
+    let mut width = start;
     for (i, mailbox) in list.iter().enumerate() {
         if !address_ok(&mailbox.address) {
             return Err(Fault::Address);
         }
-        let mut pieces = Vec::new();
-        if let Some(display) = mailbox.name.as_deref().filter(|n| !n.is_empty()) {
+        let display = mailbox.name.as_deref().filter(|n| !n.is_empty());
+        if let Some(display) = display {
             if !header_value_ok(display) {
                 return Err(Fault::Header);
             }
             if display.is_ascii() && !display.contains("=?") && display.len() <= 60 {
                 let escaped = display.replace('\\', "\\\\").replace('"', "\\\"");
-                pieces.push(format!("\"{escaped}\""));
+                folded(out, &mut width, start, &format!("\"{escaped}\""));
             } else {
-                pieces.extend(encoded_words(display));
+                for word in encoded_words(display) {
+                    folded(out, &mut width, start, &word);
+                }
             }
         }
         let end = i + 1 == list.len();
-        let address = if pieces.is_empty() {
+        let mut address = if display.is_none() {
             mailbox.address.clone()
         } else {
             format!("<{}>", mailbox.address)
         };
-        pieces.push(if end { address } else { format!("{address},") });
-        for piece in pieces {
-            if width + 1 + piece.len() > FOLD && width > name.len() + 1 {
-                out.put(b"\r\n");
-                width = 0;
-            }
-            out.put(b" ");
-            out.put(piece.as_bytes());
-            width += 1 + piece.len();
+        if !end {
+            address.push(',');
         }
+        folded(out, &mut width, start, &address);
     }
     out.put(b"\r\n");
     Ok(())
+}
+
+fn folded(out: &mut impl Out, width: &mut usize, start: usize, piece: &str) {
+    if *width + 1 + piece.len() > FOLD && *width > start {
+        out.put(b"\r\n");
+        *width = 0;
+    }
+    out.put(b" ");
+    out.put(piece.as_bytes());
+    *width += 1 + piece.len();
 }
 
 fn filename(out: &mut impl Out, name: &str) {
