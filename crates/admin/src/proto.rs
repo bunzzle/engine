@@ -24,6 +24,9 @@ const SITE_RESUME: u8 = 16;
 const DOMAIN_ADD: u8 = 17;
 const DOMAIN_VERIFY: u8 = 18;
 const DOMAIN_LIST: u8 = 19;
+const SUPPRESSION_LIST: u8 = 20;
+const SUPPRESSION_SHOW: u8 = 21;
+const SUPPRESSION_REMOVE: u8 = 22;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -120,6 +123,18 @@ pub enum Request {
         tenant: u32,
         from: u32,
     },
+    SuppressionList {
+        tenant: u32,
+        after: Option<String>,
+    },
+    SuppressionShow {
+        tenant: u32,
+        address: String,
+    },
+    SuppressionRemove {
+        tenant: u32,
+        address: String,
+    },
 }
 
 impl Request {
@@ -127,18 +142,7 @@ impl Request {
         let mut body = vec![VERSION];
         match self {
             Self::Status => body.push(STATUS),
-            Self::TenantCreate(spec) => {
-                body.push(TENANT_CREATE);
-                body.extend_from_slice(&spec.id.to_be_bytes());
-                body.extend_from_slice(&spec.rate.to_be_bytes());
-                body.extend_from_slice(&spec.burst.to_be_bytes());
-                body.extend_from_slice(&spec.connections.to_be_bytes());
-                body.extend_from_slice(&spec.queued.to_be_bytes());
-                body.push(u8::try_from(spec.pools.len()).expect("at most 255 pools"));
-                for pool in &spec.pools {
-                    body.extend_from_slice(&pool.to_be_bytes());
-                }
-            }
+            Self::TenantCreate(spec) => encode_tenant(&mut body, spec),
             Self::TenantList(from) => {
                 body.push(TENANT_LIST);
                 body.extend_from_slice(&from.to_be_bytes());
@@ -205,12 +209,29 @@ impl Request {
             }
             Self::SitePause { egress, site } => encode_site(&mut body, SITE_PAUSE, egress, site),
             Self::SiteResume { egress, site } => encode_site(&mut body, SITE_RESUME, egress, site),
-            Self::DomainAdd { tenant, name } => encode_domain(&mut body, DOMAIN_ADD, *tenant, name),
+            Self::DomainAdd { tenant, name } => encode_named(&mut body, DOMAIN_ADD, *tenant, name),
             Self::DomainVerify { tenant, name } => {
-                encode_domain(&mut body, DOMAIN_VERIFY, *tenant, name);
+                encode_named(&mut body, DOMAIN_VERIFY, *tenant, name);
             }
             Self::DomainList { tenant, from } => {
                 encode_pair(&mut body, DOMAIN_LIST, *tenant, *from);
+            }
+            Self::SuppressionList { tenant, after } => {
+                body.push(SUPPRESSION_LIST);
+                body.extend_from_slice(&tenant.to_be_bytes());
+                match after {
+                    None => body.push(0),
+                    Some(address) => {
+                        body.push(1);
+                        push_name(&mut body, address);
+                    }
+                }
+            }
+            Self::SuppressionShow { tenant, address } => {
+                encode_named(&mut body, SUPPRESSION_SHOW, *tenant, address);
+            }
+            Self::SuppressionRemove { tenant, address } => {
+                encode_named(&mut body, SUPPRESSION_REMOVE, *tenant, address);
             }
         }
         framed(&body)
@@ -228,14 +249,7 @@ impl Request {
             TENANT_LIST => Self::TenantList(fields.u32()?),
             TENANT_SUSPEND => Self::TenantSuspend(fields.u32()?),
             TENANT_RESUME => Self::TenantResume(fields.u32()?),
-            POOL_SET => {
-                let id = fields.u32()?;
-                let count = fields.u8()?;
-                let addresses = (0..count)
-                    .map(|_| Ok((fields.ip()?, fields.u16()?)))
-                    .collect::<Result<_, _>>()?;
-                Self::PoolSet(PoolSpec { id, addresses })
-            }
+            POOL_SET => Self::PoolSet(fields.pool()?),
             POOL_LIST => Self::PoolList(fields.u32()?),
             QUEUE_LIST => Self::QueueList {
                 tenant: fields.u32()?,
@@ -300,6 +314,22 @@ impl Request {
                 tenant: fields.u32()?,
                 from: fields.u32()?,
             },
+            SUPPRESSION_LIST => Self::SuppressionList {
+                tenant: fields.u32()?,
+                after: match fields.u8()? {
+                    0 => None,
+                    1 => Some(fields.name()?),
+                    _ => return Err(Error::Body),
+                },
+            },
+            SUPPRESSION_SHOW => Self::SuppressionShow {
+                tenant: fields.u32()?,
+                address: fields.name()?,
+            },
+            SUPPRESSION_REMOVE => Self::SuppressionRemove {
+                tenant: fields.u32()?,
+                address: fields.name()?,
+            },
             _ => return Err(Error::Command),
         };
         if !fields.0.is_empty() {
@@ -360,6 +390,15 @@ impl Fields<'_> {
         })
     }
 
+    fn pool(&mut self) -> Result<PoolSpec, Error> {
+        let id = self.u32()?;
+        let count = self.u8()?;
+        let addresses = (0..count)
+            .map(|_| Ok((self.ip()?, self.u16()?)))
+            .collect::<Result<_, _>>()?;
+        Ok(PoolSpec { id, addresses })
+    }
+
     fn name(&mut self) -> Result<String, Error> {
         let len = usize::from(self.u8()?);
         if len == 0 || self.0.len() < len {
@@ -390,13 +429,26 @@ fn push_name(body: &mut Vec<u8>, name: &str) {
     body.extend_from_slice(name.as_bytes());
 }
 
+fn encode_tenant(body: &mut Vec<u8>, spec: &TenantSpec) {
+    body.push(TENANT_CREATE);
+    body.extend_from_slice(&spec.id.to_be_bytes());
+    body.extend_from_slice(&spec.rate.to_be_bytes());
+    body.extend_from_slice(&spec.burst.to_be_bytes());
+    body.extend_from_slice(&spec.connections.to_be_bytes());
+    body.extend_from_slice(&spec.queued.to_be_bytes());
+    body.push(u8::try_from(spec.pools.len()).expect("at most 255 pools"));
+    for pool in &spec.pools {
+        body.extend_from_slice(&pool.to_be_bytes());
+    }
+}
+
 fn encode_pair(body: &mut Vec<u8>, command: u8, first: u32, second: u32) {
     body.push(command);
     body.extend_from_slice(&first.to_be_bytes());
     body.extend_from_slice(&second.to_be_bytes());
 }
 
-fn encode_domain(body: &mut Vec<u8>, command: u8, tenant: u32, name: &str) {
+fn encode_named(body: &mut Vec<u8>, command: u8, tenant: u32, name: &str) {
     body.push(command);
     body.extend_from_slice(&tenant.to_be_bytes());
     push_name(body, name);

@@ -10,11 +10,12 @@ use control::{
 use crypto::Secret;
 use dns::Resolver;
 use rt::UnixListener;
-use sched::{Node, QueueDone, QueueRefusal, Transport};
+use sched::{Node, QueueDone, QueueRefusal, Reason, Refusal, Suppression, Transport};
 
 use crate::domains::{self, Unverified};
 
 const LIST_BYTES: usize = 60 * 1024;
+const SUPPRESSIONS: usize = 100;
 
 enum Stop {
     Reply(Reply),
@@ -110,6 +111,17 @@ impl<T: Transport + 'static> Handler for Ops<T> {
                 reply
             }
             Request::DomainList { tenant, from } => self.domains(tenant, from),
+            Request::SuppressionList { tenant, after } => {
+                either(self.suppressions(tenant, after.as_deref()).await)
+            }
+            Request::SuppressionShow { tenant, address } => {
+                either(self.suppression_show(tenant, &address).await)
+            }
+            Request::SuppressionRemove { tenant, address } => {
+                let reply = either(self.suppression_remove(tenant, &address).await);
+                eprintln!("admin suppression remove {tenant}: {:?}", reply.code);
+                reply
+            }
         }
     }
 }
@@ -245,7 +257,7 @@ impl<T: Transport + 'static> Ops<T> {
         Reply::new(Code::Ok, listed(lines, None))
     }
 
-    fn active(&self, tenant: u32) -> Result<(), Reply> {
+    fn active(&self, tenant: u32) -> Result<u32, Reply> {
         let table = self.node.table();
         match table.tenant(tenant).filter(|t| !t.state.deleted()) {
             None => Err(tenant_not_found(tenant)),
@@ -253,8 +265,60 @@ impl<T: Transport + 'static> Ops<T> {
                 Code::Refused,
                 format!("tenant {tenant} is not active"),
             )),
-            Some(_) => Ok(()),
+            Some(current) => Ok(current.generation),
         }
+    }
+
+    async fn suppressions(&self, tenant: u32, after: Option<&str>) -> Result<Reply, Reply> {
+        let generation = self.active(tenant)?;
+        let lists = self.node.suppressions();
+        let after = match after {
+            Some(address) => Some(
+                lists
+                    .hash(tenant, generation, address)
+                    .await
+                    .map_err(unanswered)?,
+            ),
+            None => None,
+        };
+        let page = lists
+            .list(tenant, after, SUPPRESSIONS)
+            .await
+            .map_err(unanswered)?;
+        let mut text = String::new();
+        for listed in &page.listed {
+            text.push_str(&suppression_line(&listed.address, &listed.suppression));
+        }
+        if let Some(last) = page.listed.last().filter(|_| page.next.is_some()) {
+            let _ = writeln!(text, "more after {}", last.address);
+        }
+        Ok(Reply::new(Code::Ok, text))
+    }
+
+    async fn suppression_show(&self, tenant: u32, address: &str) -> Result<Reply, Reply> {
+        self.active(tenant)?;
+        let address = sched::normalize(address).ok_or_else(|| unanswered(Refusal::Address))?;
+        let found = self.node.suppressions().get(tenant, &address).await;
+        let suppression = found
+            .map_err(unanswered)?
+            .ok_or_else(|| not_suppressed(tenant, &address))?;
+        Ok(Reply::new(
+            Code::Ok,
+            suppression_line(&address, &suppression),
+        ))
+    }
+
+    async fn suppression_remove(&self, tenant: u32, address: &str) -> Result<Reply, Reply> {
+        self.active(tenant)?;
+        let address = sched::normalize(address).ok_or_else(|| unanswered(Refusal::Address))?;
+        let removed = self.node.suppressions().remove(tenant, &address).await;
+        if !removed.map_err(unanswered)? {
+            return Err(not_suppressed(tenant, &address));
+        }
+        Ok(Reply::new(
+            Code::Ok,
+            format!("suppression {address} removed\n"),
+        ))
     }
 
     async fn domain_add(&self, tenant: u32, name: &str) -> Reply {
@@ -517,6 +581,43 @@ fn domain_line(domain: &Domain) -> String {
         Verification::Verified => "verified",
     };
     format!("domain {} {} {state}\n", domain.id, domain.name)
+}
+
+fn suppression_line(address: &str, suppression: &Suppression) -> String {
+    let reason = match suppression.reason {
+        Reason::Bounce => "bounce",
+        Reason::Complaint => "complaint",
+        Reason::Unsubscribe => "unsubscribe",
+        Reason::Manual => "manual",
+    };
+    let created = http::rfc3339(suppression.created);
+    let until = suppression
+        .until
+        .map(|until| format!(" until {}", http::rfc3339(until)))
+        .unwrap_or_default();
+    format!("suppression {address} reason {reason} created {created}{until}\n")
+}
+
+fn not_suppressed(tenant: u32, address: &str) -> Reply {
+    Reply::new(
+        Code::NotFound,
+        format!("address {address:?} of tenant {tenant} is not suppressed"),
+    )
+}
+
+fn unanswered(refusal: Refusal) -> Reply {
+    let code = match refusal {
+        Refusal::Busy => Code::Busy,
+        refusal if refusal.temporary() => Code::Failed,
+        _ => Code::Refused,
+    };
+    Reply::new(code, refusal.to_string())
+}
+
+fn either(reply: Result<Reply, Reply>) -> Reply {
+    match reply {
+        Ok(reply) | Err(reply) => reply,
+    }
 }
 
 fn scope_list(scopes: Scopes) -> String {

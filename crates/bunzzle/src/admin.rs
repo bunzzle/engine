@@ -26,7 +26,10 @@ pub const USAGE: &str = "usage: bunzzle admin <config> status
        bunzzle admin <config> site resume <egress> <site>
        bunzzle admin <config> domain add <tenant> <domain>
        bunzzle admin <config> domain verify <tenant> <domain>
-       bunzzle admin <config> domain list <tenant> [from <id>]";
+       bunzzle admin <config> domain list <tenant> [from <id>]
+       bunzzle admin <config> suppression list <tenant> [after <address>]
+       bunzzle admin <config> suppression show <tenant> <address>
+       bunzzle admin <config> suppression remove <tenant> <address>";
 
 const MAX_ITEMS: usize = 255;
 
@@ -101,6 +104,22 @@ pub fn parse(args: &[String]) -> Option<(&str, Request)> {
         ["domain", "list", tenant, "from", from] => Request::DomainList {
             tenant: tenant.parse().ok()?,
             from: from.parse().ok()?,
+        },
+        ["suppression", "list", tenant] => Request::SuppressionList {
+            tenant: tenant.parse().ok()?,
+            after: None,
+        },
+        ["suppression", "list", tenant, "after", address] => Request::SuppressionList {
+            tenant: tenant.parse().ok()?,
+            after: Some(short(address)?),
+        },
+        ["suppression", "show", tenant, address] => Request::SuppressionShow {
+            tenant: tenant.parse().ok()?,
+            address: short(address)?,
+        },
+        ["suppression", "remove", tenant, address] => Request::SuppressionRemove {
+            tenant: tenant.parse().ok()?,
+            address: short(address)?,
         },
         ["tenant", "suspend", id] => Request::TenantSuspend(id.parse().ok()?),
         ["tenant", "resume", id] => Request::TenantResume(id.parse().ok()?),
@@ -438,6 +457,36 @@ mod tests {
     }
 
     #[test]
+    fn parses_suppression_commands() {
+        let address = "bob@example.com".to_owned();
+        assert_eq!(
+            parsed(&["suppression", "list", "5"]),
+            Some(Request::SuppressionList {
+                tenant: 5,
+                after: None
+            })
+        );
+        assert_eq!(
+            parsed(&["suppression", "list", "5", "after", "bob@example.com"]),
+            Some(Request::SuppressionList {
+                tenant: 5,
+                after: Some(address.clone()),
+            })
+        );
+        assert_eq!(
+            parsed(&["suppression", "show", "5", "bob@example.com"]),
+            Some(Request::SuppressionShow {
+                tenant: 5,
+                address: address.clone(),
+            })
+        );
+        assert_eq!(
+            parsed(&["suppression", "remove", "5", "bob@example.com"]),
+            Some(Request::SuppressionRemove { tenant: 5, address })
+        );
+    }
+
+    #[test]
     fn refuses_bad_commands() {
         let long = "a".repeat(256);
         for bad in [
@@ -446,6 +495,15 @@ mod tests {
             &["domain", "add", "5", &long],
             &["domain", "verify", "x", "example.com"],
             &["domain", "list"],
+            &["suppression", "list"],
+            &["suppression", "list", "5", "after"],
+            &["suppression", "list", "5", "from", "bob@example.com"],
+            &["suppression", "show", "5"],
+            &["suppression", "show", "x", "bob@example.com"],
+            &["suppression", "remove", "5"],
+            &["suppression", "remove", "5", ""],
+            &["suppression", "remove", "5", &long],
+            &["suppression", "remove", "5", "bob@example.com", "x"],
             &[][..],
             &["status", "x"],
             &["other"],
