@@ -14,8 +14,7 @@ use sched::{
 };
 use store::{DataFile, Options, SLOT_SIZE, Setup, boot};
 
-#[path = "../../dns/tests/common/mod.rs"]
-mod packets;
+use crate::packets;
 
 const DNS_AT: SocketAddr = SocketAddr::new(
     std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 53)),

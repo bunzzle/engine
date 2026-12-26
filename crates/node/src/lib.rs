@@ -1,6 +1,7 @@
 mod boot;
 mod check;
 mod create;
+pub mod domains;
 mod error;
 mod native;
 mod ops;

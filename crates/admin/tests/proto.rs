@@ -153,6 +153,15 @@ fn every_request_round_trips() {
             egress: "2001:db8::1".parse().expect("ip"),
             site: "example.com".to_owned(),
         },
+        Request::DomainAdd {
+            tenant: 5,
+            name: "a".repeat(255),
+        },
+        Request::DomainVerify {
+            tenant: 5,
+            name: "example.com".to_owned(),
+        },
+        Request::DomainList { tenant: 5, from: 9 },
     ];
     for request in requests {
         assert_eq!(Request::decode(&body(&request.encode())), Ok(request));

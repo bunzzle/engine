@@ -21,6 +21,9 @@ const KEY_LIST: u8 = 13;
 const SITE_LIST: u8 = 14;
 const SITE_PAUSE: u8 = 15;
 const SITE_RESUME: u8 = 16;
+const DOMAIN_ADD: u8 = 17;
+const DOMAIN_VERIFY: u8 = 18;
+const DOMAIN_LIST: u8 = 19;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -105,6 +108,18 @@ pub enum Request {
         egress: IpAddr,
         site: String,
     },
+    DomainAdd {
+        tenant: u32,
+        name: String,
+    },
+    DomainVerify {
+        tenant: u32,
+        name: String,
+    },
+    DomainList {
+        tenant: u32,
+        from: u32,
+    },
 }
 
 impl Request {
@@ -149,15 +164,9 @@ impl Request {
                 body.push(POOL_LIST);
                 body.extend_from_slice(&from.to_be_bytes());
             }
-            Self::QueueList { tenant, from } => {
-                body.push(QUEUE_LIST);
-                body.extend_from_slice(&tenant.to_be_bytes());
-                body.extend_from_slice(&from.to_be_bytes());
-            }
+            Self::QueueList { tenant, from } => encode_pair(&mut body, QUEUE_LIST, *tenant, *from),
             Self::QueueRetry { tenant, queue } => {
-                body.push(QUEUE_RETRY);
-                body.extend_from_slice(&tenant.to_be_bytes());
-                body.extend_from_slice(&queue.to_be_bytes());
+                encode_pair(&mut body, QUEUE_RETRY, *tenant, *queue);
             }
             Self::QueueRebind {
                 tenant,
@@ -181,29 +190,28 @@ impl Request {
                 body.push(u8::from(*smtp) | u8::from(*api) << 1 | u8::from(*hooks) << 2);
                 body.extend_from_slice(&pool.to_be_bytes());
             }
-            Self::KeyRevoke { tenant, id } => {
-                body.push(KEY_REVOKE);
-                body.extend_from_slice(&tenant.to_be_bytes());
-                body.extend_from_slice(&id.to_be_bytes());
-            }
-            Self::KeyList { tenant, from } => {
-                body.push(KEY_LIST);
-                body.extend_from_slice(&tenant.to_be_bytes());
-                body.extend_from_slice(&from.to_be_bytes());
-            }
+            Self::KeyRevoke { tenant, id } => encode_pair(&mut body, KEY_REVOKE, *tenant, *id),
+            Self::KeyList { tenant, from } => encode_pair(&mut body, KEY_LIST, *tenant, *from),
             Self::SiteList { from } => {
                 body.push(SITE_LIST);
                 match from {
                     None => body.push(0),
                     Some((site, ip)) => {
                         body.push(1);
-                        push_site(&mut body, site);
+                        push_name(&mut body, site);
                         push_ip(&mut body, ip);
                     }
                 }
             }
             Self::SitePause { egress, site } => encode_site(&mut body, SITE_PAUSE, egress, site),
             Self::SiteResume { egress, site } => encode_site(&mut body, SITE_RESUME, egress, site),
+            Self::DomainAdd { tenant, name } => encode_domain(&mut body, DOMAIN_ADD, *tenant, name),
+            Self::DomainVerify { tenant, name } => {
+                encode_domain(&mut body, DOMAIN_VERIFY, *tenant, name);
+            }
+            Self::DomainList { tenant, from } => {
+                encode_pair(&mut body, DOMAIN_LIST, *tenant, *from);
+            }
         }
         framed(&body)
     }
@@ -216,23 +224,7 @@ impl Request {
         let mut fields = Fields(rest);
         let request = match op {
             STATUS => Self::Status,
-            TENANT_CREATE => {
-                let id = fields.u32()?;
-                let rate = fields.u32()?;
-                let burst = fields.u32()?;
-                let connections = fields.u32()?;
-                let queued = fields.u64()?;
-                let count = fields.u8()?;
-                let pools = (0..count).map(|_| fields.u32()).collect::<Result<_, _>>()?;
-                Self::TenantCreate(TenantSpec {
-                    id,
-                    pools,
-                    rate,
-                    burst,
-                    connections,
-                    queued,
-                })
-            }
+            TENANT_CREATE => Self::TenantCreate(fields.tenant()?),
             TENANT_LIST => Self::TenantList(fields.u32()?),
             TENANT_SUSPEND => Self::TenantSuspend(fields.u32()?),
             TENANT_RESUME => Self::TenantResume(fields.u32()?),
@@ -283,18 +275,30 @@ impl Request {
             SITE_LIST => {
                 let from = match fields.u8()? {
                     0 => None,
-                    1 => Some((fields.site()?, fields.ip()?)),
+                    1 => Some((fields.name()?, fields.ip()?)),
                     _ => return Err(Error::Body),
                 };
                 Self::SiteList { from }
             }
             SITE_PAUSE => Self::SitePause {
                 egress: fields.ip()?,
-                site: fields.site()?,
+                site: fields.name()?,
             },
             SITE_RESUME => Self::SiteResume {
                 egress: fields.ip()?,
-                site: fields.site()?,
+                site: fields.name()?,
+            },
+            DOMAIN_ADD => Self::DomainAdd {
+                tenant: fields.u32()?,
+                name: fields.name()?,
+            },
+            DOMAIN_VERIFY => Self::DomainVerify {
+                tenant: fields.u32()?,
+                name: fields.name()?,
+            },
+            DOMAIN_LIST => Self::DomainList {
+                tenant: fields.u32()?,
+                from: fields.u32()?,
             },
             _ => return Err(Error::Command),
         };
@@ -338,15 +342,33 @@ impl Fields<'_> {
         }
     }
 
-    fn site(&mut self) -> Result<String, Error> {
+    fn tenant(&mut self) -> Result<TenantSpec, Error> {
+        let id = self.u32()?;
+        let rate = self.u32()?;
+        let burst = self.u32()?;
+        let connections = self.u32()?;
+        let queued = self.u64()?;
+        let count = self.u8()?;
+        let pools = (0..count).map(|_| self.u32()).collect::<Result<_, _>>()?;
+        Ok(TenantSpec {
+            id,
+            pools,
+            rate,
+            burst,
+            connections,
+            queued,
+        })
+    }
+
+    fn name(&mut self) -> Result<String, Error> {
         let len = usize::from(self.u8()?);
         if len == 0 || self.0.len() < len {
             return Err(Error::Body);
         }
         let (bytes, rest) = self.0.split_at(len);
-        let site = std::str::from_utf8(bytes).map_err(|_| Error::Body)?;
+        let name = std::str::from_utf8(bytes).map_err(|_| Error::Body)?;
         self.0 = rest;
-        Ok(site.to_owned())
+        Ok(name.to_owned())
     }
 }
 
@@ -363,15 +385,27 @@ fn push_ip(body: &mut Vec<u8>, ip: &IpAddr) {
     }
 }
 
-fn push_site(body: &mut Vec<u8>, site: &str) {
-    body.push(u8::try_from(site.len()).expect("site fits in a byte"));
-    body.extend_from_slice(site.as_bytes());
+fn push_name(body: &mut Vec<u8>, name: &str) {
+    body.push(u8::try_from(name.len()).expect("name length fits in a byte"));
+    body.extend_from_slice(name.as_bytes());
+}
+
+fn encode_pair(body: &mut Vec<u8>, command: u8, first: u32, second: u32) {
+    body.push(command);
+    body.extend_from_slice(&first.to_be_bytes());
+    body.extend_from_slice(&second.to_be_bytes());
+}
+
+fn encode_domain(body: &mut Vec<u8>, command: u8, tenant: u32, name: &str) {
+    body.push(command);
+    body.extend_from_slice(&tenant.to_be_bytes());
+    push_name(body, name);
 }
 
 fn encode_site(body: &mut Vec<u8>, command: u8, egress: &IpAddr, site: &str) {
     body.push(command);
     push_ip(body, egress);
-    push_site(body, site);
+    push_name(body, site);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

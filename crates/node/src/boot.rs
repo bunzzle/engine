@@ -243,7 +243,7 @@ pub async fn run<T: Transport + 'static>(
     });
     let metrics = plan.board.as_ref().zip(plan.config.metrics.as_ref());
     let scrapes = scrape::listeners(metrics, up.scrapes);
-    let admin = ops::serve(up.admin, &up.node, cores, plan.engine);
+    let admin = ops::serve(up.admin, &up.node, cores, plan.engine, &plan.config.dns);
     let sources = scrape::Sources {
         node: &up.node,
         smtp: &listeners.submission,

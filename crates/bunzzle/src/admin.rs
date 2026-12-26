@@ -23,7 +23,10 @@ pub const USAGE: &str = "usage: bunzzle admin <config> status
        bunzzle admin <config> key list <tenant> [from <id>]
        bunzzle admin <config> site list [from <site> <ip>]
        bunzzle admin <config> site pause <egress> <site>
-       bunzzle admin <config> site resume <egress> <site>";
+       bunzzle admin <config> site resume <egress> <site>
+       bunzzle admin <config> domain add <tenant> <domain>
+       bunzzle admin <config> domain verify <tenant> <domain>
+       bunzzle admin <config> domain list <tenant> [from <id>]";
 
 const MAX_ITEMS: usize = 255;
 
@@ -73,15 +76,31 @@ pub fn parse(args: &[String]) -> Option<(&str, Request)> {
         },
         ["site", "list"] => Request::SiteList { from: None },
         ["site", "list", "from", site, ip] => Request::SiteList {
-            from: Some((site_name(site)?, ip.parse().ok()?)),
+            from: Some((short(site)?, ip.parse().ok()?)),
         },
         ["site", "pause", egress, site] => Request::SitePause {
             egress: egress.parse().ok()?,
-            site: site_name(site)?,
+            site: short(site)?,
         },
         ["site", "resume", egress, site] => Request::SiteResume {
             egress: egress.parse().ok()?,
-            site: site_name(site)?,
+            site: short(site)?,
+        },
+        ["domain", "add", tenant, name] => Request::DomainAdd {
+            tenant: tenant.parse().ok()?,
+            name: short(name)?,
+        },
+        ["domain", "verify", tenant, name] => Request::DomainVerify {
+            tenant: tenant.parse().ok()?,
+            name: short(name)?,
+        },
+        ["domain", "list", tenant] => Request::DomainList {
+            tenant: tenant.parse().ok()?,
+            from: 0,
+        },
+        ["domain", "list", tenant, "from", from] => Request::DomainList {
+            tenant: tenant.parse().ok()?,
+            from: from.parse().ok()?,
         },
         ["tenant", "suspend", id] => Request::TenantSuspend(id.parse().ok()?),
         ["tenant", "resume", id] => Request::TenantResume(id.parse().ok()?),
@@ -154,7 +173,7 @@ fn list<T>(text: &str, item: impl Fn(&str) -> Option<T>) -> Option<Vec<T>> {
     (items.len() <= MAX_ITEMS).then_some(items)
 }
 
-fn site_name(name: &str) -> Option<String> {
+fn short(name: &str) -> Option<String> {
     (!name.is_empty() && u8::try_from(name.len()).is_ok()).then(|| name.to_owned())
 }
 
@@ -395,8 +414,38 @@ mod tests {
     }
 
     #[test]
+    fn parses_domain_commands() {
+        let name = "example.com".to_owned();
+        assert_eq!(
+            parsed(&["domain", "add", "5", "example.com"]),
+            Some(Request::DomainAdd {
+                tenant: 5,
+                name: name.clone(),
+            })
+        );
+        assert_eq!(
+            parsed(&["domain", "verify", "5", "example.com"]),
+            Some(Request::DomainVerify { tenant: 5, name })
+        );
+        assert_eq!(
+            parsed(&["domain", "list", "5"]),
+            Some(Request::DomainList { tenant: 5, from: 0 })
+        );
+        assert_eq!(
+            parsed(&["domain", "list", "5", "from", "9"]),
+            Some(Request::DomainList { tenant: 5, from: 9 })
+        );
+    }
+
+    #[test]
     fn refuses_bad_commands() {
+        let long = "a".repeat(256);
         for bad in [
+            &["domain", "add", "5"][..],
+            &["domain", "add", "5", ""],
+            &["domain", "add", "5", &long],
+            &["domain", "verify", "x", "example.com"],
+            &["domain", "list"],
             &[][..],
             &["status", "x"],
             &["other"],

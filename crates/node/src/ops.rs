@@ -1,11 +1,18 @@
+use std::cell::Cell;
 use std::fmt::Write;
 use std::net::IpAddr;
 use std::rc::Rc;
 
 use admin::{Admin, Code, Handler, PoolSpec, Reply, Request, TenantSpec};
-use control::{Limits, Object, Pool, Scopes, SiteHealth, State, Table, Tenant};
+use control::{
+    Domain, Limits, Object, Pool, Scopes, SiteHealth, State, Table, Tenant, Verification,
+};
+use crypto::Secret;
+use dns::Resolver;
 use rt::UnixListener;
 use sched::{Node, QueueDone, QueueRefusal, Transport};
+
+use crate::domains::{self, Unverified};
 
 const LIST_BYTES: usize = 60 * 1024;
 
@@ -23,6 +30,16 @@ impl From<sched::Error> for Stop {
 struct Ops<T: Transport + 'static> {
     node: Node<T>,
     cores: u16,
+    dns: dns::Settings,
+    adding: Cell<bool>,
+}
+
+struct Adding<'a>(&'a Cell<bool>);
+
+impl Drop for Adding<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 impl<T: Transport + 'static> Handler for Ops<T> {
@@ -82,6 +99,17 @@ impl<T: Transport + 'static> Handler for Ops<T> {
             Request::SiteList { from } => self.sites(from).await,
             Request::SitePause { egress, site } => self.site_switch(&site, egress, true),
             Request::SiteResume { egress, site } => self.site_switch(&site, egress, false),
+            Request::DomainAdd { tenant, name } => {
+                let reply = self.domain_add(tenant, &name).await;
+                logged_line(&format!("domain add {tenant} {name:?}"), &reply);
+                reply
+            }
+            Request::DomainVerify { tenant, name } => {
+                let reply = self.domain_verify(tenant, &name).await;
+                logged_line(&format!("domain verify {tenant} {name:?}"), &reply);
+                reply
+            }
+            Request::DomainList { tenant, from } => self.domains(tenant, from),
         }
     }
 }
@@ -201,6 +229,78 @@ impl<T: Transport + 'static> Ops<T> {
             ),
             Err(sched::Error::Control(control::Error::Refused)) => key_not_found(tenant, id),
             Err(error) => key_failed(error),
+        }
+    }
+
+    fn domains(&self, tenant: u32, from: u32) -> Reply {
+        let table = self.node.table();
+        let Some(current) = table.tenant(tenant).filter(|t| !t.state.deleted()) else {
+            return tenant_not_found(tenant);
+        };
+        let generation = current.generation;
+        let lines = table
+            .domains(tenant)
+            .filter(move |d| d.id >= from && d.generation == generation)
+            .map(|d| (d.id, domain_line(d)));
+        Reply::new(Code::Ok, listed(lines, None))
+    }
+
+    fn active(&self, tenant: u32) -> Result<(), Reply> {
+        let table = self.node.table();
+        match table.tenant(tenant).filter(|t| !t.state.deleted()) {
+            None => Err(tenant_not_found(tenant)),
+            Some(current) if current.state != State::Active => Err(Reply::new(
+                Code::Refused,
+                format!("tenant {tenant} is not active"),
+            )),
+            Some(_) => Ok(()),
+        }
+    }
+
+    async fn domain_add(&self, tenant: u32, name: &str) -> Reply {
+        if let Err(reply) = self.active(tenant) {
+            return reply;
+        }
+        if self.adding.replace(true) {
+            return Reply::new(Code::Busy, "another domain is being added");
+        }
+        let _adding = Adding(&self.adding);
+        let domain = match domains::add(&self.node, tenant, name).await {
+            Ok(domain) => domain,
+            Err(error) => return key_failed(error),
+        };
+        let mut text = domain_line(&domain);
+        for dkim in domains::keys(&self.node.table(), &domain) {
+            text.push_str(&domains::record(dkim));
+        }
+        Reply::new(Code::Ok, text)
+    }
+
+    async fn domain_verify(&self, tenant: u32, name: &str) -> Reply {
+        if let Err(reply) = self.active(tenant) {
+            return reply;
+        }
+        let found = domains::find(&self.node.table(), tenant, name).cloned();
+        let Some(domain) = found else {
+            return Reply::new(
+                Code::NotFound,
+                format!("domain {name:?} of tenant {tenant} not found"),
+            );
+        };
+        let Ok(seed) = Secret::<32>::random() else {
+            return Reply::new(Code::Failed, "no random bytes");
+        };
+        let resolver = Resolver::new(self.dns.clone(), &seed);
+        match domains::verify(&self.node, &resolver, domain).await {
+            Ok(domain) => Reply::new(Code::Ok, domain_line(&domain)),
+            Err(Unverified::Missing(records)) => Reply::new(
+                Code::Refused,
+                format!("not found in DNS, publish:\n{}", records.concat()),
+            ),
+            Err(Unverified::Dns(name)) => {
+                Reply::new(Code::Failed, format!("DNS lookup of {name} failed"))
+            }
+            Err(Unverified::Error(error)) => key_failed(error),
         }
     }
 
@@ -404,6 +504,14 @@ impl<T: Transport + 'static> Ops<T> {
     }
 }
 
+fn domain_line(domain: &Domain) -> String {
+    let state = match domain.state {
+        Verification::Unverified => "unverified",
+        Verification::Verified => "verified",
+    };
+    format!("domain {} {} {state}\n", domain.id, domain.name)
+}
+
 fn scope_list(scopes: Scopes) -> String {
     let mut names = Vec::new();
     if scopes.smtp {
@@ -424,6 +532,11 @@ fn logged(command: &str, reply: &Reply) {
         reply.code,
         reply.text.trim_end()
     );
+}
+
+fn logged_line(command: &str, reply: &Reply) {
+    let line = reply.text.lines().next().unwrap_or_default();
+    eprintln!("admin {command}: {:?} {line}", reply.code);
 }
 
 fn tenant_not_found(tenant: u32) -> Reply {
@@ -524,11 +637,14 @@ pub(crate) fn serve<T: Transport + 'static>(
     node: &Node<T>,
     cores: u16,
     engine: u32,
+    dns: &dns::Settings,
 ) -> Option<Admin> {
     let listener = listener?;
     let ops = Ops {
         node: node.clone(),
         cores,
+        dns: dns.clone(),
+        adding: Cell::new(false),
     };
     Some(admin::serve(listener, vec![engine, 0], Rc::new(ops)))
 }
