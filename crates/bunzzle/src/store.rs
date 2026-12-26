@@ -12,10 +12,11 @@ pub fn parse(args: &[String]) -> Option<(&Path, &str)> {
 pub fn run(config: &Path, size: &str) -> Result<String, String> {
     let created = node::create(config, size)?;
     Ok(format!(
-        "{}: created, {} MiB, {} shards",
+        "{}: created, {} MiB, {} shards, for `cores = {}`",
         created.path.display(),
         created.bytes >> 20,
-        created.shards
+        created.shards,
+        created.cores
     ))
 }
 

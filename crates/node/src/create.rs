@@ -12,12 +12,14 @@ const MIB: u64 = 1 << 20;
 const REGION: u64 = 64 * MIB;
 const JOURNAL: u64 = 64 * MIB;
 const SHARDS: u32 = 256;
+const OPEN_PER_CORE: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Created {
     pub path: PathBuf,
     pub bytes: u64,
     pub shards: u32,
+    pub cores: u16,
 }
 
 pub fn create(config: &Path, size: &str) -> Result<Created, String> {
@@ -31,13 +33,13 @@ pub fn create(config: &Path, size: &str) -> Result<Created, String> {
         flush: config.store.flush,
     };
     let options = layout(&setup, size)?;
-    sys::process::private_umask();
     let path = config.store.path;
     let bytes = write(&path, options)?;
     Ok(Created {
         path,
         bytes,
         shards: options.shards,
+        cores: setup.cores,
     })
 }
 
@@ -50,7 +52,8 @@ fn layout(setup: &Setup, size: u64) -> Result<Options, String> {
     let fixed = ZONE_SIZE + 2 * JOURNAL;
     let least = setup
         .kept()
-        .and_then(|kept| u64::from(kept).checked_mul(2 * REGION))
+        .and_then(|kept| kept.checked_add(OPEN_PER_CORE * u32::from(cores)))
+        .and_then(|held| u64::from(held).checked_mul(2 * REGION))
         .and_then(|regions| regions.checked_add(fixed))
         .ok_or("`reserve` and `flush` are too large")?;
     if size < least {
@@ -72,10 +75,16 @@ fn layout(setup: &Setup, size: u64) -> Result<Options, String> {
 fn write(path: &Path, options: Options) -> Result<u64, String> {
     let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     match fs::symlink_metadata(path) {
-        Ok(_) => return Err(fail(&"already exists and was not changed")),
+        Ok(_) => {
+            return Err(fail(
+                &"already exists and was not changed; an interrupted create leaves an incomplete \
+                  file, so check it before you remove it",
+            ));
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(fail(&e)),
     }
+    sys::process::private_umask();
     let driver = Native::new().map_err(|e| format!("cannot start the runtime: {e}"))?;
     let target = path.to_path_buf();
     let created = Runtime::new(Rc::new(driver)).block_on(async move {
@@ -84,11 +93,13 @@ fn write(path: &Path, options: Options) -> Result<u64, String> {
             .map(|data| data.superblock().file_size())
     });
     created.map_err(|e| {
-        let taken = matches!(&e, store::Error::Io(e) if e.kind() == io::ErrorKind::AlreadyExists);
-        if !taken {
-            let _ = fs::remove_file(path);
-        }
-        fail(&e)
+        let left = fs::symlink_metadata(path).is_ok();
+        let hint = if left {
+            "; the file there may be incomplete, so check it and remove it before you try again"
+        } else {
+            ""
+        };
+        format!("{}{hint}", fail(&e))
     })
 }
 
@@ -100,7 +111,7 @@ mod tests {
 
     use store::{Options, SLOT_SIZE, Setup, ZONE_SIZE};
 
-    use super::{JOURNAL, MIB, REGION, SHARDS, layout, write};
+    use super::{JOURNAL, MIB, OPEN_PER_CORE, REGION, SHARDS, layout, write};
 
     const SMALL: Options = Options {
         journal_size: SLOT_SIZE,
@@ -128,9 +139,9 @@ mod tests {
     #[test]
     fn the_layout_fits_the_size() {
         for cores in [1, 2, 8, 64, 256] {
-            let options = layout(&setup(cores), 100 << 30).expect("layout");
+            let options = layout(&setup(cores), 1 << 40).expect("layout");
             let end = ZONE_SIZE + 2 * JOURNAL + u64::from(options.region_count) * REGION;
-            assert!(end <= 100 << 30 && end + REGION > 100 << 30);
+            assert!(end <= 1 << 40 && end + REGION > 1 << 40);
             assert_eq!(options.shards, SHARDS);
         }
     }
@@ -146,20 +157,24 @@ mod tests {
                 .and_then(|number| number.parse().ok())
                 .expect("a size");
             let options = layout(&setup(cores), least * MIB).expect("layout");
-            assert!(options.region_count >= 2 * setup(cores).kept().expect("kept"));
+            let kept = setup(cores).kept().expect("kept");
+            let open = OPEN_PER_CORE * u32::from(cores);
+            assert!(options.region_count - kept - open >= kept + open);
             assert!(layout(&setup(cores), (least - 1) * MIB).is_err());
         }
     }
 
     #[test]
     fn a_layout_that_cannot_start_is_refused() {
-        assert!(layout(&setup(257), u64::MAX).is_err());
+        let size = 100 << 40;
+        assert!(layout(&setup(256), size).is_ok());
+        assert!(layout(&setup(257), size).is_err());
         assert!(layout(&setup(1), u64::MAX).is_err());
         let flush = Setup {
             flush: u32::MAX,
             ..setup(1)
         };
-        assert!(layout(&flush, u64::MAX).is_err());
+        assert!(layout(&flush, size).is_err());
     }
 
     #[test]
@@ -178,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_create_leaves_no_file() {
+    fn a_failed_create_names_the_file_it_left() {
         let dir = scratch("failed");
         let path = dir.join("store");
         let huge = Options {
@@ -186,12 +201,15 @@ mod tests {
             region_count: u32::MAX,
             ..SMALL
         };
-        assert!(write(&path, huge).is_err());
-        assert!(fs::symlink_metadata(&path).is_err());
+        let error = write(&path, huge).expect_err("too large for the disk");
+        assert!(error.contains("may be incomplete"), "{error}");
+        fs::remove_file(&path).expect("left behind");
+        let error = write(&dir.join("missing/store"), SMALL).expect_err("no directory");
+        assert!(!error.contains("incomplete"), "{error}");
         let bytes = write(&path, SMALL).expect("create");
         let meta = fs::metadata(&path).expect("meta");
         assert_eq!(meta.len(), bytes);
-        assert_eq!(meta.permissions().mode() & 0o111, 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         fs::remove_dir_all(&dir).expect("clean");
     }
 }
