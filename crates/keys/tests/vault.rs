@@ -907,11 +907,22 @@ async fn script(log: Rc<RefCell<Vec<Ack>>>) {
 }
 
 fn session(seed: u64, halt_after: Option<u64>) -> (Rc<SimDriver>, Vec<Ack>) {
+    faulted_session(seed, halt_after, None)
+}
+
+fn faulted_session(
+    seed: u64,
+    halt_after: Option<u64>,
+    failing_sync: Option<u64>,
+) -> (Rc<SimDriver>, Vec<Ack>) {
     let mut config = quiet();
     config.faults.crash_keep = MILLION / 2;
     config.faults.torn_write = MILLION / 4;
     config.halt_after = halt_after;
     let driver = Rc::new(SimDriver::with_disk(seed, config, fresh(seed)));
+    if let Some(sync) = failing_sync {
+        driver.fail_sync(sync);
+    }
     let log = Rc::new(RefCell::new(Vec::new()));
     let out = log.clone();
     run(&driver, async move {
@@ -1049,5 +1060,129 @@ fn an_open_vault_refuses_a_second_open() {
         assert_eq!(refused, Error::Io(std::io::ErrorKind::ResourceBusy));
         drop(first);
         Vault::open(Path::new(DIR)).await.expect("open after close");
+    });
+}
+
+#[derive(Debug, PartialEq)]
+struct Served {
+    day: u32,
+    naming: [u8; 16],
+    system: [u8; 32],
+    tenants: Vec<(u32, [u8; 32])>,
+}
+
+impl Served {
+    fn new(vault: &Vault) -> Self {
+        Self {
+            day: vault.day(),
+            naming: *vault.naming().expose(),
+            system: *vault.system().0.expose(),
+            tenants: vault
+                .listed()
+                .iter()
+                .map(|listed| {
+                    let keys = vault.keys(listed.tenant, 1).expect("keys");
+                    (listed.tenant, *keys.data.expose())
+                })
+                .collect(),
+        }
+    }
+
+    fn holds(&self, acks: &[Ack]) -> bool {
+        let tenant = |tenant: u32| self.tenants.iter().any(|t| t.0 == tenant);
+        acks.iter().all(|ack| match ack {
+            Ack::Created(id, data) => {
+                self.tenants.contains(&(*id, *data))
+                    || acks
+                        .iter()
+                        .any(|a| matches!(a, Ack::Deleting(t) if t == id))
+            }
+            Ack::Deleted(id) => !tenant(*id),
+            Ack::Day(day) => self.day >= *day,
+            Ack::Deleting(_) | Ack::Oldest(_, _) => true,
+        })
+    }
+}
+
+fn serve(seed: u64, disk: Disk) -> (Rc<SimDriver>, Served) {
+    let driver = Rc::new(SimDriver::with_disk(seed, quiet(), disk));
+    let served = run(&driver, async {
+        Served::new(&Vault::open(Path::new(DIR)).await.expect("open"))
+    });
+    (driver, served)
+}
+
+#[test]
+fn keys_served_after_a_restart_survive_a_power_loss() {
+    check(0..10, |seed| {
+        let (full, _) = session(seed, None);
+        let kills = (1..=full.disk_ops()).map(|halt| (Some(halt), None));
+        let failures = (1..=full.syncs()).map(|sync| (None, Some(sync)));
+        for (halt, sync) in kills.chain(failures) {
+            let case = format!("seed {seed} halt {halt:?} failed sync {sync:?}");
+            let (driver, acks) = faulted_session(seed, halt, sync);
+            let (restart, served) = serve(seed, driver.disk());
+            assert!(served.holds(&acks), "{case}: acknowledged change lost");
+            let disk = restart.crash();
+            for state in states(&disk) {
+                for ack in &acks {
+                    if let Ack::Deleting(tenant) = ack
+                        && served.tenants.iter().all(|t| t.0 != *tenant)
+                    {
+                        assert!(
+                            !state.tenants.contains_key(tenant),
+                            "{case}: deleted tenant {tenant} readable on disk"
+                        );
+                    }
+                }
+            }
+            assert_eq!(serve(seed, disk).1, served, "{case}");
+        }
+    });
+}
+
+#[test]
+fn a_vault_opened_after_a_broken_init_survives_a_power_loss() {
+    let init = |seed, halt_after, failing_sync| {
+        let mut config = quiet();
+        config.halt_after = halt_after;
+        let driver = Rc::new(SimDriver::new(seed, config));
+        if let Some(sync) = failing_sync {
+            driver.fail_sync(sync);
+        }
+        run(&driver, async {
+            spawn(async {
+                let _ = Vault::init(Path::new(DIR), 100).await;
+            });
+            sleep(Duration::from_secs(10)).await;
+        });
+        driver
+    };
+    check(0..20, |seed| {
+        let full = init(seed, None, None);
+        let kills = (1..=full.disk_ops()).map(|halt| (Some(halt), None));
+        let failures = (1..=full.syncs()).map(|sync| (None, Some(sync)));
+        for (halt, sync) in kills.chain(failures) {
+            let case = format!("seed {seed} halt {halt:?} failed sync {sync:?}");
+            let disk = init(seed, halt, sync).disk();
+            let restart = Rc::new(SimDriver::with_disk(seed, quiet(), disk));
+            let served = run(&restart, async {
+                let vault = match Vault::open(Path::new(DIR)).await {
+                    Ok(vault) => vault,
+                    Err(_) => Vault::init(Path::new(DIR), 100).await?,
+                };
+                Ok::<_, Error>(Served::new(&vault))
+            });
+            match served {
+                Ok(served) => assert_eq!(serve(seed, restart.crash()).1, served, "{case}"),
+                Err(error) => {
+                    assert_eq!(error, Error::Exists, "{case}");
+                    assert!(
+                        !restart.disk().exists(&Path::new(DIR).join("master.0")),
+                        "{case}: keys exist but do not open"
+                    );
+                }
+            }
+        }
     });
 }

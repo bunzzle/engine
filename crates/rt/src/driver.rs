@@ -22,6 +22,7 @@ pub struct OpenOptions {
     pub create_new: bool,
     pub truncate: bool,
     pub lock: bool,
+    pub direct: bool,
     pub mode: Option<u32>,
 }
 

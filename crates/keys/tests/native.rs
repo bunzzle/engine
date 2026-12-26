@@ -102,3 +102,28 @@ fn the_signing_threads_answer_every_sign_across_a_delete() {
     });
     fs::remove_dir_all(&dir).expect("clean");
 }
+
+#[test]
+fn a_vault_opens_again_from_real_files() {
+    for (name, driver) in [
+        ("auto", Native::new().expect("driver")),
+        ("plain", Native::plain().expect("driver")),
+    ] {
+        let dir = scratch(&format!("reopen-{name}"));
+        let path = dir.clone();
+        Runtime::new(Rc::new(driver)).block_on(async move {
+            let mut vault = Vault::init(&path, DAY).await.expect("init");
+            for tenant in 1..=100 {
+                vault.create(tenant, 1, 30).expect("create");
+            }
+            vault.flush().await.expect("flush");
+            vault.new_day(None, false).await.expect("new day");
+            let before = *vault.keys(100, 1).expect("keys").data.expose();
+            drop(vault);
+            let vault = Vault::open(&path).await.expect("open");
+            assert_eq!(vault.day(), DAY + 1);
+            assert_eq!(*vault.keys(100, 1).expect("keys").data.expose(), before);
+        });
+        fs::remove_dir_all(&dir).expect("clean");
+    }
+}

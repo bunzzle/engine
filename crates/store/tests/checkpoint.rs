@@ -111,6 +111,7 @@ const OPTIONS_RW: OpenOptions = OpenOptions {
     create_new: false,
     truncate: false,
     lock: false,
+    direct: false,
     mode: None,
 };
 
