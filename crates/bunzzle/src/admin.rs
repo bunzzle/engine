@@ -27,9 +27,9 @@ pub const USAGE: &str = "usage: bunzzle admin <config> status
        bunzzle admin <config> domain add <tenant> <domain>
        bunzzle admin <config> domain verify <tenant> <domain>
        bunzzle admin <config> domain list <tenant> [from <id>]
-       bunzzle admin <config> suppression list <tenant> [after <address>]
-       bunzzle admin <config> suppression show <tenant> <address>
-       bunzzle admin <config> suppression remove <tenant> <address>";
+       bunzzle admin <config> suppression list <tenant> [after '<address>']
+       bunzzle admin <config> suppression show <tenant> '<address>'
+       bunzzle admin <config> suppression remove <tenant> '<address>'";
 
 const MAX_ITEMS: usize = 255;
 

@@ -7328,6 +7328,32 @@ fn listing(case: u64, cores: u16) {
 }
 
 #[test]
+fn a_removal_that_finds_nothing_keeps_a_complaint_made_at_the_same_time() {
+    let driver = Rc::new(SimDriver::with_disk(7, Config::default(), created(7)));
+    let cluster = started(&driver, 2);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        ready(&nodes).await;
+        let mut empty = 0;
+        for n in 0..40 {
+            let address = format!("both{n}@example.org");
+            let lists = nodes[0].suppressions().clone();
+            let to = address.clone();
+            let complaint = spawn(async move { lists.complain(1, 1, &to).await });
+            sleep(Duration::from_micros(n * 10)).await;
+            let lists = nodes[1].suppressions();
+            let removed = lists.remove(1, &address).await.expect("remove");
+            complaint.await.expect("complaint");
+            let left = lists.get(1, &address).await.expect("get");
+            assert_eq!(left.is_none(), removed, "{address}");
+            empty += u32::from(!removed);
+        }
+        assert!((1..40).contains(&empty), "{empty}");
+    });
+    cluster.stop();
+}
+
+#[test]
 fn acknowledged_suppressions_survive_a_crash() {
     let driver = Rc::new(SimDriver::with_disk(4, Config::default(), created(4)));
     let cluster = started(&driver, 2);

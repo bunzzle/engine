@@ -90,8 +90,11 @@ fn suppressions(place: &Place, token: &str, records: &mut Vec<(String, String)>)
     send("to nobody").expect("accepted");
     until("the suppression", || !list("5").is_empty());
     let line = list("5");
-    let start = format!("suppression {to} reason bounce created ");
-    assert!(line.starts_with(&start), "{line}");
+    let end = format!("Z address {to}\n");
+    assert!(
+        line.starts_with("suppression reason bounce created ") && line.ends_with(&end),
+        "{line}"
+    );
     assert_eq!(line.lines().count(), 1, "{line}");
     assert_eq!(
         place.admin(&["suppression", "show", "5", to]),

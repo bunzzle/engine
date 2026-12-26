@@ -182,7 +182,7 @@ fn booted_with<T: Transport + 'static>(
         .block_on(0, async move { naming(&probe).await })
         .expect("naming");
     let setup = Setup {
-        cores: CORES,
+        cores: config.cores,
         credits: 4,
         reserve: 4,
         flush: 1,
@@ -1499,9 +1499,12 @@ async fn suppressed(tenant: u32) -> Vec<String> {
                 after = Some(last.to_owned());
                 continue;
             }
-            let rest = line.strip_prefix("suppression ").expect("suppression");
-            let (address, rest) = rest.split_once(' ').expect("address");
-            assert!(rest.starts_with("reason bounce created "), "{line}");
+            assert!(
+                line.starts_with("suppression reason bounce created "),
+                "{line}"
+            );
+            let (_, address) = line.split_once(" address ").expect("address");
+            assert!(!addresses.iter().any(|a| a == address), "{address} twice");
             addresses.push(address.to_owned());
         }
         if after.is_none() {
@@ -1587,7 +1590,8 @@ fn admin_lists_shows_and_removes_suppressions_of_one_tenant() {
         let (code, shown) = ask(show(5, "Shared@Example.COM")).await;
         assert_eq!(code, Ok);
         assert!(
-            shown.starts_with("suppression shared@example.com reason bounce created "),
+            shown.starts_with("suppression reason bounce created ")
+                && shown.ends_with("Z address shared@example.com\n"),
             "{shown}"
         );
         for bad in ["shared", "@example.com", "shared@", "a@b..c"] {
@@ -1615,6 +1619,43 @@ fn admin_lists_shows_and_removes_suppressions_of_one_tenant() {
             let refused = "tenant 6 is not active".to_owned();
             assert_eq!(ask(request).await, (Refused, refused));
         }
+    });
+    stopped(&driver, node);
+}
+
+#[test]
+fn a_full_last_page_of_suppressions_names_no_next_page() {
+    use admin::Code::Ok;
+    let driver = created(44);
+    let extra = format!("[admin]\nsocket = \"{ADMIN}\"\n");
+    let mut config = config_with(7, &extra);
+    config.cores = 1;
+    let node = booted_with(&driver, config, 1, || Refusing);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let zone = dns_up().await;
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        assert_eq!(ask(admin::Request::PoolSet(pool)).await.0, Ok);
+        for (id, domain, count) in [(5, "example.org", 100), (6, "example.net", 101)] {
+            let secret = sender(&zone, id, domain).await;
+            let to: Vec<String> = (0..count).map(|n| recipient(id, n)).collect();
+            let sent = post(&secret, &format!("ann@{domain}"), &to).await;
+            assert!(sent.starts_with("HTTP/1.1 200 "), "{sent}");
+            assert_eq!(settled(id, to.len()).await.len(), to.len());
+        }
+        let page = |tenant| admin::Request::SuppressionList {
+            tenant,
+            after: None,
+        };
+        let (_, full) = ask(page(5)).await;
+        assert_eq!(full.lines().count(), 100);
+        assert!(!full.contains("more after"), "{full}");
+        let (_, first) = ask(page(6)).await;
+        assert_eq!(first.lines().count(), 101);
+        assert!(first.contains("\nmore after "), "{first}");
     });
     stopped(&driver, node);
 }

@@ -281,15 +281,18 @@ impl<T: Transport + 'static> Ops<T> {
             ),
             None => None,
         };
-        let page = lists
-            .list(tenant, after, SUPPRESSIONS)
+        let mut listed = lists
+            .list(tenant, after, SUPPRESSIONS + 1)
             .await
-            .map_err(unanswered)?;
+            .map_err(unanswered)?
+            .listed;
+        let more = listed.len() > SUPPRESSIONS;
+        listed.truncate(SUPPRESSIONS);
         let mut text = String::new();
-        for listed in &page.listed {
-            text.push_str(&suppression_line(&listed.address, &listed.suppression));
+        for row in &listed {
+            text.push_str(&suppression_line(&row.address, &row.suppression));
         }
-        if let Some(last) = page.listed.last().filter(|_| page.next.is_some()) {
+        if let Some(last) = listed.last().filter(|_| more) {
             let _ = writeln!(text, "more after {}", last.address);
         }
         Ok(Reply::new(Code::Ok, text))
@@ -595,7 +598,7 @@ fn suppression_line(address: &str, suppression: &Suppression) -> String {
         .until
         .map(|until| format!(" until {}", http::rfc3339(until)))
         .unwrap_or_default();
-    format!("suppression {address} reason {reason} created {created}{until}\n")
+    format!("suppression reason {reason} created {created}{until} address {address}\n")
 }
 
 fn not_suppressed(tenant: u32, address: &str) -> Reply {

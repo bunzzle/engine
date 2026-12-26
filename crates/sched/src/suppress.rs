@@ -211,7 +211,7 @@ struct Inner {
     peers: OnceCell<Peers<Ask>>,
     waiting: RefCell<BTreeMap<u64, Sender<Answer>>>,
     tickets: Cell<u64>,
-    adding: Gate<(u32, Hash)>,
+    changing: Gate<(u32, Hash)>,
 }
 
 #[derive(Clone)]
@@ -229,7 +229,7 @@ impl Suppressions {
             peers: OnceCell::new(),
             waiting: RefCell::new(BTreeMap::new()),
             tickets: Cell::new(0),
-            adding: Gate::default(),
+            changing: Gate::default(),
         });
         let suppressions = Self { inner };
         let handler = suppressions.clone();
@@ -518,7 +518,7 @@ impl Suppressions {
                 until,
                 mode,
             } => {
-                let _guard = self.inner.adding.lock((tenant, hash)).await;
+                let _guard = self.inner.changing.lock((tenant, hash)).await;
                 Answer::Added(match mode {
                     AddMode::Keep => self.kept(tenant, generation, shard, hash, &address).await,
                     AddMode::Complaint => {
@@ -536,7 +536,10 @@ impl Suppressions {
                 generation,
                 shard,
                 hash,
-            } => Answer::Removed(self.removed(tenant, generation, shard, hash).await),
+            } => {
+                let _guard = self.inner.changing.lock((tenant, hash)).await;
+                Answer::Removed(self.removed(tenant, generation, shard, hash).await)
+            }
             Request::Get {
                 tenant,
                 generation,
@@ -754,7 +757,10 @@ impl Suppressions {
         shard: u16,
         hash: Hash,
     ) -> Result<bool, Refusal> {
-        let found = self.found(tenant, generation, shard, hash).await?.is_some();
+        let found = self.found(tenant, generation, shard, hash).await?;
+        if found.is_none() {
+            return Ok(false);
+        }
         let record = IndexRecord {
             stamp: IndexStamp::Off,
             kind: KIND_SUPPRESS,
@@ -767,7 +773,7 @@ impl Suppressions {
             .index(shard, Claim::Control, vec![record])
             .await
             .map_err(|e| refusal(&e))?;
-        Ok(found)
+        Ok(true)
     }
 
     async fn listed(
