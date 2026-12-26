@@ -162,6 +162,22 @@ fn every_request_round_trips() {
             name: "example.com".to_owned(),
         },
         Request::DomainList { tenant: 5, from: 9 },
+        Request::SuppressionList {
+            tenant: 5,
+            after: None,
+        },
+        Request::SuppressionList {
+            tenant: 5,
+            after: Some("a".repeat(255)),
+        },
+        Request::SuppressionShow {
+            tenant: 5,
+            address: "bob@example.com".to_owned(),
+        },
+        Request::SuppressionRemove {
+            tenant: 5,
+            address: "bob@example.com".to_owned(),
+        },
     ];
     for request in requests {
         assert_eq!(Request::decode(&body(&request.encode())), Ok(request));
@@ -169,8 +185,9 @@ fn every_request_round_trips() {
 }
 
 #[test]
-fn domain_operations_keep_their_numbers() {
+fn operations_keep_their_numbers() {
     let name = || "example.com".to_owned();
+    let address = || "bob@example.com".to_owned();
     for (request, number) in [
         (
             Request::DomainAdd {
@@ -187,8 +204,68 @@ fn domain_operations_keep_their_numbers() {
             18,
         ),
         (Request::DomainList { tenant: 5, from: 0 }, 19),
+        (
+            Request::SuppressionList {
+                tenant: 5,
+                after: None,
+            },
+            20,
+        ),
+        (
+            Request::SuppressionShow {
+                tenant: 5,
+                address: address(),
+            },
+            21,
+        ),
+        (
+            Request::SuppressionRemove {
+                tenant: 5,
+                address: address(),
+            },
+            22,
+        ),
     ] {
         assert_eq!(body(&request.encode())[..2], [VERSION, number]);
+    }
+}
+
+fn refused_when_cut_or_long(request: &Request) {
+    let short = body(&request.encode());
+    for cut in 2..short.len() {
+        assert_eq!(Request::decode(&short[..cut]), Err(Error::Body), "{cut}");
+    }
+    let mut long = short;
+    long.push(0);
+    assert_eq!(Request::decode(&long), Err(Error::Body));
+}
+
+#[test]
+fn short_long_or_odd_suppression_fields_are_refused() {
+    let address = || "bob@example.com".to_owned();
+    for request in [
+        Request::SuppressionList {
+            tenant: 5,
+            after: None,
+        },
+        Request::SuppressionList {
+            tenant: 5,
+            after: Some(address()),
+        },
+        Request::SuppressionShow {
+            tenant: 5,
+            address: address(),
+        },
+        Request::SuppressionRemove {
+            tenant: 5,
+            address: address(),
+        },
+    ] {
+        refused_when_cut_or_long(&request);
+    }
+    for after in [&[2][..], &[1, 0]] {
+        let list = [&[VERSION, 20, 0, 0, 0, 5], after].concat();
+        assert_eq!(Request::decode(&list), Err(Error::Body), "{after:?}");
     }
 }
 
@@ -263,13 +340,7 @@ fn short_long_or_odd_fields_are_refused() {
         },
         Request::DomainList { tenant: 5, from: 9 },
     ] {
-        let short = body(&request.encode());
-        for cut in 2..short.len() {
-            assert_eq!(Request::decode(&short[..cut]), Err(Error::Body), "{cut}");
-        }
-        let mut long = short;
-        long.push(0);
-        assert_eq!(Request::decode(&long), Err(Error::Body));
+        refused_when_cut_or_long(&request);
     }
     assert_eq!(Request::decode(&[VERSION, 14, 2]), Err(Error::Body));
     assert_eq!(Request::decode(&[VERSION, 14, 1, 0]), Err(Error::Body));

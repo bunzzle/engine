@@ -12,7 +12,7 @@ use keys::{Audit, Server, Settings, Vault};
 use node::{Config, Error, Plan, naming, parse, run};
 use rt::sim::{Config as SimConfig, Machine, SimDriver, Stalls, check};
 use rt::{Buf, JoinHandle, Signal, TcpStream, UnixListener, sleep, spawn, timeout};
-use sched::{Answered, Attempt, OwnStats, Transport};
+use sched::{Answer, Answered, Attempt, Bounced, OwnStats, Transport};
 use store::{Committer, DataFile, Options, SLOT_SIZE, Setup, boot};
 use tls::rustls::client::Resumption;
 use tls::rustls::pki_types::pem::PemObject;
@@ -26,6 +26,7 @@ const PATH: &str = "/data/store";
 const KEYS: &str = "/keys";
 const SOCKET: &str = "/run/keys.sock";
 const UID: u32 = 1000;
+const SHARED: &str = "shared@example.com";
 const CORES: u16 = 2;
 const SMTP: &str = "10.0.0.1:587";
 const API: &str = "127.0.0.1:8080";
@@ -48,6 +49,36 @@ struct Idle;
 impl Transport for Idle {
     fn send(&self, _: Attempt) -> impl Future<Output = Vec<Answered>> {
         std::future::ready(Vec::new())
+    }
+}
+
+struct Refusing;
+
+impl Transport for Refusing {
+    fn send(&self, attempt: Attempt) -> impl Future<Output = Vec<Answered>> {
+        let refused = attempt.destination.domain.as_ref() == "example.com";
+        let answered = attempt.recipients.iter().map(|claimed| Answered {
+            recipient: claimed.recipient,
+            answer: if refused {
+                Answer::Failed
+            } else {
+                Answer::Delivered
+            },
+            reply: Vec::new(),
+            event: None,
+            bounced: refused.then(|| Bounced {
+                generation: 1,
+                address: recipient(attempt.tenant, claimed.recipient).into(),
+            }),
+        });
+        std::future::ready(answered.collect())
+    }
+}
+
+fn recipient(tenant: u32, n: u32) -> String {
+    match n {
+        0 => SHARED.to_owned(),
+        n => format!("t{tenant}n{n}@example.com"),
     }
 }
 
@@ -128,6 +159,22 @@ struct Booted {
 }
 
 fn booted(driver: &Rc<SimDriver>, config: Config, cores: u16) -> Booted {
+    booted_with(driver, config, cores, || Idle)
+}
+
+fn probed(driver: &Rc<SimDriver>, config: Config, cores: u16, calls: &Arc<AtomicUsize>) -> Booted {
+    let calls = Arc::clone(calls);
+    booted_with(driver, config, cores, move || Probed {
+        calls: Arc::clone(&calls),
+    })
+}
+
+fn booted_with<T: Transport + 'static>(
+    driver: &Rc<SimDriver>,
+    config: Config,
+    cores: u16,
+    transport: impl Fn() -> T + Clone + Send + 'static,
+) -> Booted {
     let machine = Machine::new(Rc::clone(driver), usize::from(CORES) + 1, Stalls::default());
     keys_up(&machine);
     let probe = config.clone();
@@ -135,7 +182,7 @@ fn booted(driver: &Rc<SimDriver>, config: Config, cores: u16) -> Booted {
         .block_on(0, async move { naming(&probe).await })
         .expect("naming");
     let setup = Setup {
-        cores: CORES,
+        cores: config.cores,
         credits: 4,
         reserve: 4,
         flush: 1,
@@ -155,53 +202,11 @@ fn booted(driver: &Rc<SimDriver>, config: Config, cores: u16) -> Booted {
         .take(usize::from(cores))
         .map(|start| {
             let plan = Arc::clone(&plan);
+            let transport = transport.clone();
             let core = usize::from(start.index()) + 1;
             machine.spawn_on(core, async move {
                 let core = start.open().await.map_err(Error::Store)?;
-                run(core, plan, Idle).await
-            })
-        })
-        .collect();
-    Booted {
-        machine,
-        cores,
-        committer,
-    }
-}
-
-fn probed(driver: &Rc<SimDriver>, config: Config, cores: u16, calls: &Arc<AtomicUsize>) -> Booted {
-    let machine = Machine::new(Rc::clone(driver), usize::from(CORES) + 1, Stalls::default());
-    keys_up(&machine);
-    let probe = config.clone();
-    let naming = machine
-        .block_on(0, async move { naming(&probe).await })
-        .expect("naming");
-    let setup = Setup {
-        cores: CORES,
-        credits: 4,
-        reserve: 4,
-        flush: 1,
-    };
-    let store = machine.block_on(0, boot(PATH, setup)).expect("boot");
-    let certs = Arc::new(Certs::new(CHAIN, KEY).expect("certs"));
-    let plan = Arc::new(Plan::new(config, certs, simulated(5), naming, [7; 16]));
-    let mut committer = store.committer;
-    if let Some(slab) = plan.metrics().and_then(|board| board.node()) {
-        committer.observe(Arc::clone(slab));
-    }
-    let committer = machine.spawn_on(0, committer.run());
-    drop(store.client);
-    let cores = store
-        .starts
-        .into_iter()
-        .take(usize::from(cores))
-        .map(|start| {
-            let plan = Arc::clone(&plan);
-            let calls = Arc::clone(calls);
-            let core = usize::from(start.index()) + 1;
-            machine.spawn_on(core, async move {
-                let core = start.open().await.map_err(Error::Store)?;
-                run(core, plan, Probed { calls }).await
+                run(core, plan, transport()).await
             })
         })
         .collect();
@@ -238,7 +243,11 @@ async fn health() -> String {
 }
 
 async fn scrape(request: &str) -> String {
-    let stream = TcpStream::connect(METRICS.parse().expect("address"))
+    exchange(METRICS, request).await
+}
+
+async fn exchange(address: &str, request: &str) -> String {
+    let stream = TcpStream::connect(address.parse().expect("address"))
         .await
         .expect("connect");
     stream
@@ -1429,6 +1438,224 @@ fn admin_adds_and_verifies_domains_of_one_tenant() {
         assert_eq!(ask(TenantSuspend(5)).await.0, Ok);
         assert_eq!(ask(add(5, "example.org")).await.0, Refused);
         assert_eq!(ask(verify(5)).await.0, Refused);
+    });
+    stopped(&driver, node);
+}
+
+async fn sender(zone: &Zone, id: u32, domain: &str) -> String {
+    use admin::Code::Ok;
+    let tenant = admin::Request::TenantCreate(admin::TenantSpec {
+        id,
+        pools: vec![1],
+        queued: 1000,
+        ..admin::TenantSpec::default()
+    });
+    assert_eq!(ask(tenant).await.0, Ok);
+    let key = admin::Request::KeyCreate {
+        tenant: id,
+        smtp: false,
+        api: true,
+        hooks: false,
+        pool: 1,
+    };
+    let (code, key) = ask(key).await;
+    assert_eq!(code, Ok);
+    let name = domain.to_owned();
+    let (code, added) = ask(admin::Request::DomainAdd { tenant: id, name }).await;
+    assert_eq!(code, Ok);
+    for line in added.lines().skip(1) {
+        let (name, text) = record_of(line);
+        zone.borrow_mut().insert(name, vec![text]);
+    }
+    let name = domain.to_owned();
+    let verified = ask(admin::Request::DomainVerify { tenant: id, name }).await;
+    assert_eq!(verified.0, Ok, "{}", verified.1);
+    let (_, secret) = key.trim_end().split_once(" secret ").expect("secret");
+    secret.to_owned()
+}
+
+async fn post(secret: &str, from: &str, to: &[String]) -> String {
+    let to = to.join("\",\"");
+    let body = format!(r#"{{"from":"{from}","to":["{to}"],"text":"x"}}"#);
+    let request = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+         Authorization: Bearer {secret}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    exchange(API, &request).await
+}
+
+async fn suppressed(tenant: u32) -> Vec<String> {
+    let mut addresses = Vec::new();
+    let mut after = None;
+    loop {
+        let (code, page) = ask(admin::Request::SuppressionList { tenant, after }).await;
+        assert_eq!(code, admin::Code::Ok, "{page}");
+        after = None;
+        for line in page.lines() {
+            if let Some(last) = line.strip_prefix("more after ") {
+                assert_eq!(addresses.last().map(String::as_str), Some(last));
+                after = Some(last.to_owned());
+                continue;
+            }
+            assert!(
+                line.starts_with("suppression reason bounce created "),
+                "{line}"
+            );
+            let (_, address) = line.split_once(" address ").expect("address");
+            assert!(!addresses.iter().any(|a| a == address), "{address} twice");
+            addresses.push(address.to_owned());
+        }
+        if after.is_none() {
+            return addresses;
+        }
+    }
+}
+
+async fn settled(tenant: u32, count: usize) -> Vec<String> {
+    for _ in 0..600 {
+        let found = suppressed(tenant).await;
+        if found.len() >= count {
+            return found;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("tenant {tenant} never had {count} suppressions");
+}
+
+#[test]
+fn admin_lists_shows_and_removes_suppressions_of_one_tenant() {
+    use admin::Code::{NotFound, Ok, Refused};
+    use admin::Request::{
+        PoolSet, SuppressionList, SuppressionRemove, SuppressionShow, TenantSuspend,
+    };
+    const FIRST: u32 = 230;
+    const SECOND: u32 = 2;
+    let driver = created(43);
+    let extra = format!("[admin]\nsocket = \"{ADMIN}\"\n");
+    let node = booted_with(&driver, config_with(7, &extra), CORES, || Refusing);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let zone = dns_up().await;
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        assert_eq!(ask(PoolSet(pool)).await.0, Ok);
+        let list = |tenant, after: Option<&str>| SuppressionList {
+            tenant,
+            after: after.map(str::to_owned),
+        };
+        let show = |tenant, address: &str| SuppressionShow {
+            tenant,
+            address: address.to_owned(),
+        };
+        let remove = |tenant, address: &str| SuppressionRemove {
+            tenant,
+            address: address.to_owned(),
+        };
+        for request in [list(5, None), show(5, SHARED), remove(5, SHARED)] {
+            let missing = "tenant 5 not found".to_owned();
+            assert_eq!(ask(request).await, (NotFound, missing));
+        }
+        let first = sender(&zone, 5, "example.org").await;
+        let second = sender(&zone, 6, "example.net").await;
+        assert_eq!(ask(list(5, None)).await, (Ok, String::new()));
+
+        let named =
+            |tenant, count| -> Vec<String> { (0..count).map(|n| recipient(tenant, n)).collect() };
+        let sent = post(&first, "ann@example.org", &named(5, FIRST)).await;
+        assert!(sent.starts_with("HTTP/1.1 200 "), "{sent}");
+        let sent = post(&second, "ann@example.net", &named(6, SECOND)).await;
+        assert!(sent.starts_with("HTTP/1.1 200 "), "{sent}");
+        let sorted = |mut addresses: Vec<String>| {
+            addresses.sort_unstable();
+            addresses
+        };
+        let mine = sorted(settled(5, FIRST as usize).await);
+        assert_eq!(mine, sorted(named(5, FIRST)));
+        let theirs = sorted(settled(6, SECOND as usize).await);
+        assert_eq!(theirs, sorted(named(6, SECOND)));
+
+        for (tenant, address) in [(6, recipient(5, 1)), (5, recipient(6, 1))] {
+            let unknown = format!("address {address:?} of tenant {tenant} is not suppressed");
+            for request in [show(tenant, &address), remove(tenant, &address)] {
+                assert_eq!(ask(request).await, (NotFound, unknown.clone()));
+            }
+        }
+        assert_eq!(sorted(suppressed(5).await), mine);
+        assert_eq!(sorted(suppressed(6).await), theirs);
+
+        let (code, shown) = ask(show(5, "Shared@Example.COM")).await;
+        assert_eq!(code, Ok);
+        assert!(
+            shown.starts_with("suppression reason bounce created ")
+                && shown.ends_with("Z address shared@example.com\n"),
+            "{shown}"
+        );
+        for bad in ["shared", "@example.com", "shared@", "a@b..c"] {
+            for request in [list(5, Some(bad)), show(5, bad), remove(5, bad)] {
+                assert_eq!(ask(request).await.0, Refused, "{bad}");
+            }
+        }
+
+        let shared = [SHARED.to_owned()];
+        let refused = post(&first, "ann@example.org", &shared).await;
+        assert!(refused.contains("\"suppressed\""), "{refused}");
+        let removed = "suppression shared@example.com removed\n".to_owned();
+        assert_eq!(ask(remove(5, "Shared@Example.COM")).await, (Ok, removed));
+        assert_eq!(ask(show(5, SHARED)).await.0, NotFound);
+        assert_eq!(ask(remove(5, SHARED)).await.0, NotFound);
+        assert_eq!(suppressed(5).await.len(), mine.len() - 1);
+        assert_eq!(sorted(suppressed(6).await), theirs);
+        let refused = post(&second, "ann@example.net", &shared).await;
+        assert!(refused.contains("\"suppressed\""), "{refused}");
+        let sent = post(&first, "ann@example.org", &shared).await;
+        assert!(sent.starts_with("HTTP/1.1 200 "), "{sent}");
+
+        assert_eq!(ask(TenantSuspend(6)).await.0, Ok);
+        for request in [list(6, None), show(6, SHARED), remove(6, SHARED)] {
+            let refused = "tenant 6 is not active".to_owned();
+            assert_eq!(ask(request).await, (Refused, refused));
+        }
+    });
+    stopped(&driver, node);
+}
+
+#[test]
+fn a_full_last_page_of_suppressions_names_no_next_page() {
+    use admin::Code::Ok;
+    let driver = created(44);
+    let extra = format!("[admin]\nsocket = \"{ADMIN}\"\n");
+    let mut config = config_with(7, &extra);
+    config.cores = 1;
+    let node = booted_with(&driver, config, 1, || Refusing);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let zone = dns_up().await;
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        assert_eq!(ask(admin::Request::PoolSet(pool)).await.0, Ok);
+        for (id, domain, count) in [(5, "example.org", 100), (6, "example.net", 101)] {
+            let secret = sender(&zone, id, domain).await;
+            let to: Vec<String> = (0..count).map(|n| recipient(id, n)).collect();
+            let sent = post(&secret, &format!("ann@{domain}"), &to).await;
+            assert!(sent.starts_with("HTTP/1.1 200 "), "{sent}");
+            assert_eq!(settled(id, to.len()).await.len(), to.len());
+        }
+        let page = |tenant| admin::Request::SuppressionList {
+            tenant,
+            after: None,
+        };
+        let (_, full) = ask(page(5)).await;
+        assert_eq!(full.lines().count(), 100);
+        assert!(!full.contains("more after"), "{full}");
+        let (_, first) = ask(page(6)).await;
+        assert_eq!(first.lines().count(), 101);
+        assert!(first.contains("\nmore after "), "{first}");
     });
     stopped(&driver, node);
 }

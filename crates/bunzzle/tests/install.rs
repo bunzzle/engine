@@ -55,51 +55,75 @@ fn install() {
         .push(place.start(ENGINE, &["serve", &place.path("engine.toml")]));
     running.up("the engine", || place.admin(&["status"]).is_ok());
 
-    let admin = |args: &[&str]| place.admin(args).expect("admin command");
-    admin(&["pool", "set", "1", &format!("{NEAR}=1")]);
-    admin(&["tenant", "create", "5", "1"]);
-    let made = admin(&["key", "create", "5", "smtp,api"]);
-    let token = made
-        .split_whitespace()
-        .max_by_key(|word| word.len())
-        .expect("token")
-        .to_owned();
-    let added = admin(&["domain", "add", "5", "example.org"]);
-    let records: Vec<(String, String)> = added.lines().skip(1).map(record).collect();
-    assert_eq!(records.len(), 2, "{added}");
-    assert!(
-        place
-            .admin(&["domain", "verify", "5", "example.org"])
-            .is_err()
-    );
-    place.publish(&records);
-    let verified = admin(&["domain", "verify", "5", "example.org"]);
-    assert_eq!(verified, "domain 1 example.org verified\n");
-
+    place
+        .admin(&["pool", "set", "1", &format!("{NEAR}=1")])
+        .expect("pool");
+    let mut records = Vec::new();
+    let token = place.sender("5", "example.org", &mut records);
     place.send(&token);
-    let mail = || {
-        let files = fs::read_dir(place.dir.join("mail")).expect("mail");
-        let mut mail: Vec<Vec<u8>> = files
-            .map(|file| file.expect("file").path())
-            .filter(|path| path.extension().is_some_and(|e| e == "eml"))
-            .map(|path| fs::read(path).expect("message"))
-            .collect();
-        mail.sort();
-        mail
-    };
-    until("three messages", || mail().len() >= 3);
-    let mail = mail();
-    assert_eq!(mail.len(), 3);
-    for subject in ["by json", "by raw", "by smtp"] {
+    delivered(&place, &["by json", "by raw", "by smtp"], &records);
+    suppressions(&place, &token, &mut records);
+    running.finish();
+}
+
+fn delivered(place: &Place, subjects: &[&str], records: &[(String, String)]) {
+    until("the messages", || place.mail().len() >= subjects.len());
+    let mail = place.mail();
+    assert_eq!(mail.len(), subjects.len());
+    for subject in subjects {
         let line = format!("\r\nSubject: {subject}\r\n");
         let found = mail
             .iter()
             .find(|message| String::from_utf8_lossy(message).contains(&line))
             .unwrap_or_else(|| panic!("no message sent {subject}"));
-        assert_eq!(signatures(found, &records), 2, "{subject}");
+        assert_eq!(signatures(found, records), 2, "{subject}");
         println!("{subject}: delivered with 2 valid DKIM signatures");
     }
-    running.finish();
+}
+
+fn suppressions(place: &Place, token: &str, records: &mut Vec<(String, String)>) {
+    let to = "gone@example.com";
+    let list = |tenant| place.admin(&["suppression", "list", tenant]).expect("list");
+    let send = |subject| place.json(token, "ann@example.org", to, subject);
+    let gone = place.dir.join("mail/gone");
+    fs::write(&gone, to).expect("gone");
+    send("to nobody").expect("accepted");
+    until("the suppression", || !list("5").is_empty());
+    let line = list("5");
+    let end = format!("Z address {to}\n");
+    assert!(
+        line.starts_with("suppression reason bounce created ") && line.ends_with(&end),
+        "{line}"
+    );
+    assert_eq!(line.lines().count(), 1, "{line}");
+    assert_eq!(
+        place.admin(&["suppression", "show", "5", to]),
+        Ok(line.clone())
+    );
+    fs::remove_file(&gone).expect("gone");
+    let refused = send("suppressed").expect_err("suppressed");
+    assert!(refused.contains("\"suppressed\""), "{refused}");
+
+    let other = place.sender("6", "example.net", records);
+    assert_eq!(list("6"), "");
+    for verb in ["show", "remove"] {
+        let denied = place.admin(&["suppression", verb, "6", to]);
+        let denied = denied.expect_err("suppressed for another tenant only");
+        assert!(denied.contains("of tenant 6 is not suppressed"), "{denied}");
+    }
+    place
+        .json(&other, "ann@example.net", to, "by another tenant")
+        .expect("accepted");
+    let mut subjects = vec!["by json", "by raw", "by smtp", "by another tenant"];
+    delivered(place, &subjects, records);
+    assert_eq!(list("5"), line);
+
+    let removed = place.admin(&["suppression", "remove", "5", to]);
+    assert_eq!(removed, Ok(format!("suppression {to} removed\n")));
+    assert_eq!(list("5"), "");
+    send("after removal").expect("accepted");
+    subjects.push("after removal");
+    delivered(place, &subjects, records);
 }
 
 fn record(line: &str) -> (String, String) {
@@ -346,6 +370,36 @@ impl Place {
         }
     }
 
+    fn sender(&self, tenant: &str, domain: &str, records: &mut Vec<(String, String)>) -> String {
+        let admin = |args: &[&str]| self.admin(args).expect("admin command");
+        admin(&["tenant", "create", tenant, "1"]);
+        let made = admin(&["key", "create", tenant, "smtp,api"]);
+        let added = admin(&["domain", "add", tenant, domain]);
+        let new: Vec<(String, String)> = added.lines().skip(1).map(record).collect();
+        assert_eq!(new.len(), 2, "{added}");
+        assert!(self.admin(&["domain", "verify", tenant, domain]).is_err());
+        records.extend(new);
+        self.publish(records);
+        let verified = admin(&["domain", "verify", tenant, domain]);
+        assert!(
+            verified.ends_with(&format!(" {domain} verified\n")),
+            "{verified}"
+        );
+        made.split_whitespace()
+            .max_by_key(|word| word.len())
+            .expect("token")
+            .to_owned()
+    }
+
+    fn mail(&self) -> Vec<Vec<u8>> {
+        let files = fs::read_dir(self.dir.join("mail")).expect("mail");
+        files
+            .map(|file| file.expect("file").path())
+            .filter(|path| path.extension().is_some_and(|e| e == "eml"))
+            .map(|path| fs::read(path).expect("message"))
+            .collect()
+    }
+
     fn logged(&self, mut command: Command, name: &str) -> Child {
         let log = fs::File::create(self.dir.join(name).with_extension("log")).expect("log");
         command
@@ -367,7 +421,7 @@ impl Place {
         self.logged(command, "remote")
     }
 
-    fn curl(&self, args: &[&str]) {
+    fn curl(&self, args: &[&str]) -> Result<(), String> {
         let mut command = inside(&self.near, ENGINE, "curl");
         command.args([
             "--silent",
@@ -379,21 +433,30 @@ impl Place {
         let output = command.args(args).output().expect("curl");
         let text = String::from_utf8_lossy(&output.stdout);
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "curl: {text} {error}");
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!("curl: {text} {error}"))
+        }
     }
 
-    fn send(&self, token: &str) {
-        let bearer = format!("Authorization: Bearer {token}");
-        let json = r#"{"from":"ann@example.org","to":"bob@example.com","subject":"by json","text":"Hello"}"#;
+    fn json(&self, token: &str, from: &str, to: &str, subject: &str) -> Result<(), String> {
+        let body =
+            format!(r#"{{"from":"{from}","to":"{to}","subject":"{subject}","text":"Hello"}}"#);
         self.curl(&[
             "--header",
-            &bearer,
+            &format!("Authorization: Bearer {token}"),
             "--header",
             "Content-Type: application/json",
             "--data-binary",
-            json,
+            &body,
             "http://127.0.0.1:8080/v1/messages",
-        ]);
+        ])
+    }
+
+    fn send(&self, token: &str) {
+        self.json(token, "ann@example.org", "bob@example.com", "by json")
+            .expect("by json");
         let mail = |subject| {
             format!(
                 "From: ann@example.org\r\nTo: bob@example.com\r\nSubject: {subject}\r\n\r\nHello\r\n"
@@ -401,7 +464,7 @@ impl Place {
         };
         self.curl(&[
             "--header",
-            &bearer,
+            &format!("Authorization: Bearer {token}"),
             "--header",
             "Content-Type: message/rfc822",
             "--header",
@@ -411,7 +474,8 @@ impl Place {
             "--data-binary",
             &mail("by raw"),
             "http://127.0.0.1:8080/v1/messages/raw",
-        ]);
+        ])
+        .expect("by raw");
         let file = self.path("mail.txt");
         fs::write(&file, mail("by smtp")).expect("mail");
         self.curl(&[
@@ -426,7 +490,8 @@ impl Place {
             "--upload-file",
             &file,
             "smtp://127.0.0.1:587",
-        ]);
+        ])
+        .expect("by smtp");
     }
 }
 
@@ -517,6 +582,9 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
     let mut input = BufReader::new(stream);
     let mut say = |line: &str| output.write_all(format!("{line}\r\n").as_bytes()).is_ok();
     say("220 mail.example.com ESMTP");
+    let gone = |line: &str| {
+        fs::read_to_string(dir.join("gone")).is_ok_and(|address| line.contains(&address))
+    };
     let mut count = 0;
     let mut line = String::new();
     while input.read_line(&mut line).is_ok_and(|size| size > 0) {
@@ -536,6 +604,7 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
                 fs::rename(&file, file.with_extension("eml")).expect("message");
                 "250 2.0.0 stored"
             }
+            "RCPT" if gone(&line) => "550 5.1.1 no such user",
             "QUIT" => "221 2.0.0 bye",
             _ => "250 2.0.0 ok",
         };
