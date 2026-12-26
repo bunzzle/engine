@@ -293,9 +293,16 @@ impl<T: Transport + 'static> Ops<T> {
         let resolver = Resolver::new(self.dns.clone(), &seed);
         match domains::verify(&self.node, &resolver, domain).await {
             Ok(domain) => Reply::new(Code::Ok, domain_line(&domain)),
+            Err(Unverified::Keyless) => Reply::new(
+                Code::Refused,
+                format!("domain {name:?} has no complete keys, run `domain add` again"),
+            ),
             Err(Unverified::Missing(records)) => Reply::new(
                 Code::Refused,
-                format!("not found in DNS, publish:\n{}", records.concat()),
+                format!(
+                    "not verified, publish each line as the only TXT record of its name:\n{}",
+                    records.concat()
+                ),
             ),
             Err(Unverified::Dns(name)) => {
                 Reply::new(Code::Failed, format!("DNS lookup of {name} failed"))

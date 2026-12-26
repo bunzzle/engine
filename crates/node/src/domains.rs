@@ -9,6 +9,7 @@ const TEXT: usize = 255;
 
 #[derive(Debug)]
 pub enum Unverified {
+    Keyless,
     Missing(Vec<String>),
     Dns(String),
     Error(Error),
@@ -51,7 +52,9 @@ pub async fn add<T: Transport + 'static>(
     if !control::verifiable(&name) {
         return Err(control::Error::Invalid("domain").into());
     }
-    Dkim::check_name(&name, &selector(DkimAlg::RsaSha256)?)?;
+    if Dkim::check_name(&name, &selector(DkimAlg::RsaSha256)?).is_err() {
+        return Err(control::Error::Invalid("domain: too long for a DKIM record").into());
+    }
     let found = find(&node.table(), tenant, &name).cloned();
     let mut domain = match found {
         Some(domain) => domain,
@@ -111,9 +114,7 @@ pub async fn verify<T: Transport + 'static>(
     }
     let wanted: Vec<Dkim> = keys(&node.table(), &domain).cloned().collect();
     if wanted.is_empty() {
-        return Err(Unverified::Error(
-            control::Error::Invalid("dkim keys").into(),
-        ));
+        return Err(Unverified::Keyless);
     }
     let mut missing = Vec::new();
     for dkim in &wanted {
@@ -144,9 +145,14 @@ async fn published(resolver: &Resolver, dkim: &Dkim) -> Result<bool, Unverified>
         return Ok(false);
     };
     let wanted = compact(dkim.txt().as_bytes());
-    Ok(records
-        .iter()
-        .any(|record| matches!(record, Record::Txt(text) if compact(text) == wanted)))
+    let mut texts = records.iter().filter_map(|record| match record {
+        Record::Txt(text) => Some(text),
+        _ => None,
+    });
+    Ok(match (texts.next(), texts.next()) {
+        (Some(text), None) => compact(text) == wanted,
+        _ => false,
+    })
 }
 
 fn compact(text: &[u8]) -> Vec<u8> {

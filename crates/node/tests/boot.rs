@@ -1369,7 +1369,8 @@ fn admin_adds_and_verifies_domains_of_one_tenant() {
         assert_eq!(ask(PoolSet(pool)).await.0, Ok);
         assert_eq!(ask(tenant(5, &[1])).await.0, Ok);
         assert_eq!(ask(tenant(6, &[1])).await.0, Ok);
-        for bad in ["com", "co.uk", "a..com", "münchen.de", "-a.com"] {
+        let long = format!("{}com", "abcdefghi.".repeat(24));
+        for bad in ["com", "co.uk", "a..com", "münchen.de", "-a.com", &long] {
             assert_eq!(ask(add(5, bad)).await.0, Refused, "{bad}");
         }
 
@@ -1403,12 +1404,21 @@ fn admin_adds_and_verifies_domains_of_one_tenant() {
 
         let (code, other) = ask(add(6, "example.com")).await;
         assert_eq!(code, Ok);
-        zone.borrow_mut()
-            .insert(ed25519, vec![b"other".to_vec(), ed25519_text]);
+        zone.borrow_mut().insert(
+            ed25519.clone(),
+            vec![b"other".to_vec(), ed25519_text.clone()],
+        );
         let (code, text) = ask(verify(6)).await;
         assert_eq!(code, Refused);
         assert!(other.lines().skip(1).all(|line| text.contains(line)));
 
+        let (code, text) = ask(verify(5)).await;
+        assert_eq!(code, Refused);
+        assert!(
+            !text.contains(lines[1]) && text.contains(lines[2]),
+            "{text}"
+        );
+        zone.borrow_mut().insert(ed25519, vec![ed25519_text]);
         let verified = "domain 1 example.com verified\n".to_owned();
         assert_eq!(ask(verify(5)).await, (Ok, verified.clone()));
         assert_eq!(ask(DomainList { tenant: 5, from: 0 }).await, (Ok, verified));

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
@@ -5,12 +6,14 @@ use std::time::Duration;
 use control::{
     Created, Domain, KeyError, KeySource, Limits, Object, Ready, State, Tenant, Verification,
 };
-use crypto::{Secret, TenantKeys, Wrap};
+use crypto::{DkimAlg, Secret, TenantKeys, Wrap};
 use dns::{Name, Resolver, Type};
+use node::domains::{self, Unverified};
 use node::returns::{Refused, check, disable, enable};
 use rt::{Buf, JoinHandle, Runtime, UdpSocket, spawn, timeout};
 use sched::{
-    Answered, Attempt, Batched, Clock, Keys, Meshes, Node, Parts, Transport, Unsealable, Unwrapped,
+    Answered, Attempt, Batched, Clock, Keys, Made, Meshes, Node, Parts, Transport, Unsealable,
+    Unwrapped,
 };
 use store::{DataFile, Options, SLOT_SIZE, Setup, boot};
 
@@ -169,7 +172,10 @@ impl Transport for Idle {
     }
 }
 
-struct TestKeys;
+#[derive(Default)]
+struct TestKeys {
+    refused: Cell<bool>,
+}
 
 impl KeySource for TestKeys {
     fn get(&self, tenant: u32, generation: u32) -> Option<TenantKeys> {
@@ -193,6 +199,16 @@ impl Keys for TestKeys {
 
     fn batch_key(&self, _: u32, _: u32, _: u16, _: u64, _: Wrap) -> Unwrapped<'_> {
         Box::pin(async { Err(Unsealable::Unavailable) })
+    }
+
+    fn dkim_new(&self, _: u32, _: u32, _: u32, alg: DkimAlg) -> Made<'_> {
+        let refuse = alg == DkimAlg::Ed25519Sha256 && !self.refused.replace(true);
+        Box::pin(async move {
+            if refuse {
+                return Err(KeyError::Unavailable);
+            }
+            Ok((vec![7; 32], vec![1]))
+        })
     }
 }
 
@@ -241,7 +257,7 @@ async fn start() -> Node<Idle> {
         watched: Vec::new(),
     };
     let parts = Parts {
-        keys: Rc::new(TestKeys),
+        keys: Rc::new(TestKeys::default()),
         transport: Idle,
         clock: Clock::at(rt::wall_ms(), rt::now()),
     };
@@ -312,6 +328,31 @@ fn only_verified_domains_can_enable_and_disable_needs_no_dns() {
         assert_eq!(node.table().domain(1, id), Some(&enabled));
         assert_eq!(disable(&node, 1, id).await.expect("disable"), verified);
         assert_eq!(node.table().domain(1, id), Some(&verified));
+        node.close();
+    });
+}
+
+#[test]
+fn an_interrupted_domain_add_keeps_the_key_it_made() {
+    sim(async {
+        let node = start().await;
+        assert!(domains::add(&node, 1, DOMAIN).await.is_err());
+        let made: Vec<u32> = node.table().dkims(1).map(|d| d.id).collect();
+        assert_eq!(made.len(), 1);
+        let begun = domains::find(&node.table(), 1, DOMAIN).cloned();
+        let begun = begun.expect("domain");
+        assert_eq!((begun.rsa, begun.ed25519), (0, 0));
+        assert!(matches!(
+            domains::verify(&node, &resolver(), begun.clone()).await,
+            Err(Unverified::Keyless)
+        ));
+
+        let added = domains::add(&node, 1, DOMAIN).await.expect("second add");
+        assert_eq!((added.id, added.rsa), (begun.id, made[0]));
+        assert_eq!(added.state, Verification::Unverified);
+        assert_eq!(node.table().dkims(1).count(), 2);
+        assert_eq!(domains::add(&node, 1, DOMAIN).await.expect("third"), added);
+        assert_eq!(node.table().dkims(1).count(), 2);
         node.close();
     });
 }
