@@ -1,6 +1,8 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -28,6 +30,14 @@ fn options() -> OpenOptions {
         read: true,
         write: true,
         create: true,
+        ..OpenOptions::default()
+    }
+}
+
+fn direct() -> OpenOptions {
+    OpenOptions {
+        read: true,
+        direct: true,
         ..OpenOptions::default()
     }
 }
@@ -112,6 +122,72 @@ fn files_write_sync_and_read_back() {
             b"durable bytes"
         );
         fs::remove_dir_all(dir).expect("clean up");
+    }
+}
+
+#[test]
+fn a_direct_read_returns_synced_data_up_to_the_end_of_the_file() {
+    for (name, driver) in drivers() {
+        let dir = scratch(&format!("direct-{name}"));
+        let target = dir.join("data");
+        Runtime::new(Rc::new(driver)).block_on(async move {
+            let data: Vec<u8> = (0..=250).cycle().take(10_001).collect();
+            let file = File::open(&target, &options()).await.expect("open");
+            let (written, _) = file.write_all_at(Buf::from_slice(&data), 0).await;
+            written.expect("write");
+            file.sync_data().await.expect("sync");
+            let stored = File::open(&target, &direct()).await.expect("open direct");
+            let sector = stored.stat().await.expect("stat").sector_size as usize;
+            let buf = Buf::aligned(data.len().next_multiple_of(sector), sector);
+            let (read, buf) = stored.read_at(buf, 0).await;
+            assert_eq!(read.expect("read"), data.len());
+            assert_eq!(buf[..], data[..]);
+        });
+        fs::remove_dir_all(dir).expect("clean up");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_direct_file_skips_the_page_cache() {
+    let flags = |path: &Path| -> Vec<bool> {
+        fs::read_dir("/proc/self/fd")
+            .expect("open files")
+            .filter_map(Result::ok)
+            .filter(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == path))
+            .map(|fd| {
+                let info = Path::new("/proc/self/fdinfo").join(fd.file_name());
+                let info = fs::read_to_string(info).expect("file info");
+                let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
+                let flags = i32::from_str_radix(flags.expect("flags").trim(), 8);
+                flags.expect("octal") & sys::fs::DIRECT != 0
+            })
+            .collect()
+    };
+    for (name, driver) in drivers() {
+        let dir = scratch(&format!("flags-{name}"));
+        let target = fs::canonicalize(&dir).expect("path").join("data");
+        Runtime::new(Rc::new(driver)).block_on(async move {
+            let file = File::open(&target, &options()).await.expect("open");
+            assert_eq!(flags(&target), [false]);
+            drop(file);
+            let stored = File::open(&target, &direct()).await.expect("open direct");
+            assert_eq!(flags(&target), [true]);
+            drop(stored);
+        });
+        fs::remove_dir_all(dir).expect("clean up");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_filesystem_without_direct_reads_is_refused() {
+    for (_, driver) in drivers() {
+        Runtime::new(Rc::new(driver)).block_on(async {
+            let opened = File::open("/proc/self/status", &direct()).await;
+            let error = opened.err().expect("refused");
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        });
     }
 }
 

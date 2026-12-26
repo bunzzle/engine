@@ -83,6 +83,7 @@ fn options(create: Create) -> OpenOptions {
         create: create == Create::Over,
         truncate: create == Create::Over,
         lock: false,
+        direct: false,
         mode: Some(MODE),
     }
 }
@@ -103,8 +104,9 @@ async fn phase(dir: &Path) -> Result<(File, Option<u8>), Error> {
         mode: Some(MODE),
         ..OpenOptions::default()
     };
-    let file = File::open(dir.join(PHASE), &options).await?;
-    let bytes = read_all(&file).await?;
+    let path = dir.join(PHASE);
+    let file = File::open(&path, &options).await?;
+    let bytes = read_durable(&path, &file).await?;
     Ok((file, bytes.first().copied()))
 }
 
@@ -114,9 +116,19 @@ async fn set_phase(dir: &Path, file: &File, value: u8) -> Result<(), Error> {
     Ok(())
 }
 
-async fn read_all(file: &File) -> Result<Buf, Error> {
-    let len = usize::try_from(file.stat().await?.len).map_err(|_| Error::Corrupt("size"))?;
-    let (read, buf) = file.read_at(Buf::new(len), 0).await;
+async fn read_durable(path: &Path, file: &File) -> Result<Buf, Error> {
+    file.sync_data().await?;
+    let options = OpenOptions {
+        read: true,
+        direct: true,
+        ..OpenOptions::default()
+    };
+    let stored = File::open(path, &options).await?;
+    let stat = stored.stat().await?;
+    let len = usize::try_from(stat.len).map_err(|_| Error::Corrupt("size"))?;
+    let sector = stat.sector_size as usize;
+    let buf = Buf::aligned(len.next_multiple_of(sector), sector);
+    let (read, buf) = stored.read_at(buf, 0).await;
     if read? != len {
         return Err(Error::Corrupt("short read"));
     }
@@ -189,14 +201,14 @@ impl Vault {
         let mut found: [Option<Master>; 2] = [None, None];
         let mut written = [false; 2];
         for (i, file) in masters.iter().enumerate() {
-            let mut buf = read_all(file).await?;
+            let mut buf = read_durable(&dir.join(MASTERS[i]), file).await?;
             found[i] = Master::decode(&buf);
             written[i] = buf.iter().any(|&b| b != 0);
             sys::mem::wipe(&mut buf);
         }
         let mut best: Option<(u64, usize, usize, State, Vec<u8>)> = None;
         for (i, file) in slots.iter().enumerate() {
-            let bytes = read_all(file).await?;
+            let bytes = read_durable(&dir.join(SLOTS[i]), file).await?;
             let Some(header) = file::Header::decode(&bytes) else {
                 continue;
             };

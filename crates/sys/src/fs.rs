@@ -7,6 +7,8 @@ use crate::check;
 
 #[cfg(target_os = "linux")]
 pub const EXCLUSIVE_DEVICE: i32 = libc::O_EXCL;
+#[cfg(target_os = "linux")]
+pub const DIRECT: i32 = libc::O_DIRECT;
 
 #[cfg(target_vendor = "apple")]
 #[allow(unsafe_code)]

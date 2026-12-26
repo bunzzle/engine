@@ -170,10 +170,17 @@ fn open(path: &Path, options: &OpenOptions) -> io::Result<fs::File> {
         std::os::unix::fs::OpenOptionsExt::mode(&mut open, mode);
     }
     #[cfg(target_os = "linux")]
-    if options.lock && is_block_device(path) {
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, sys::fs::EXCLUSIVE_DEVICE);
-    }
-    let file = open.open(path)?;
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, flags(path, options));
+    let file = open.open(path).map_err(|e| {
+        if options.direct && e.kind() == io::ErrorKind::InvalidInput {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the filesystem refuses direct reads",
+            )
+        } else {
+            e
+        }
+    })?;
     if options.lock {
         match file.try_lock() {
             Ok(()) => {}
@@ -182,6 +189,18 @@ fn open(path: &Path, options: &OpenOptions) -> io::Result<fs::File> {
         }
     }
     Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn flags(path: &Path, options: &OpenOptions) -> i32 {
+    let mut flags = 0;
+    if options.lock && is_block_device(path) {
+        flags |= sys::fs::EXCLUSIVE_DEVICE;
+    }
+    if options.direct {
+        flags |= sys::fs::DIRECT;
+    }
+    flags
 }
 
 #[cfg(target_os = "linux")]

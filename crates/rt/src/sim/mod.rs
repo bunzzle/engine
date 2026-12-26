@@ -82,6 +82,7 @@ impl Default for Config {
 
 enum Resource {
     File(PathBuf),
+    Direct(PathBuf),
     Socket(u64),
     Signals(u32),
 }
@@ -178,7 +179,7 @@ impl State {
 
     fn file(&self, handle: Handle) -> Option<PathBuf> {
         match self.handles.get(&handle) {
-            Some(Resource::File(path)) => Some(path.clone()),
+            Some(Resource::File(path) | Resource::Direct(path)) => Some(path.clone()),
             _ => None,
         }
     }
@@ -264,11 +265,19 @@ impl State {
                 let Some(path) = self.file(handle) else {
                     return Completion::Bytes(Err(bad_handle()), buf);
                 };
+                let direct = matches!(self.handles.get(&handle), Some(Resource::Direct(_)));
+                if direct && !self.aligned(offset, &buf) {
+                    return Completion::Bytes(Err(io::ErrorKind::InvalidInput.into()), buf);
+                }
                 if self.rng.chance(self.config.faults.read_error) {
                     return Completion::Bytes(Err(io::Error::other("simulated read error")), buf);
                 }
                 buf.clear();
-                let n = self.disk.read(&path, offset, buf.spare_mut());
+                let n = if direct {
+                    self.disk.read_direct(&path, offset, buf.spare_mut())
+                } else {
+                    self.disk.read(&path, offset, buf.spare_mut())
+                };
                 buf.set_len(n);
                 if n > 0 && self.rng.chance(self.config.faults.read_corruption) {
                     let at = self.rng.index(n);
@@ -588,12 +597,30 @@ impl State {
             .fold(0, |all, mask| all | mask)
     }
 
+    fn aligned(&self, offset: u64, buf: &Buf) -> bool {
+        let sector = self.disk.sector_size();
+        let size = sector as usize;
+        offset.is_multiple_of(u64::from(sector))
+            && buf.capacity().is_multiple_of(size)
+            && buf.align().is_multiple_of(size)
+    }
+
     fn open(&mut self, path: &Path, options: &OpenOptions) -> io::Result<Handle> {
+        if options.direct && options.write {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "direct writes are not simulated",
+            ));
+        }
         self.disk.open(path, options)?;
         if options.lock && self.locks.contains_key(path) {
             return Err(crate::driver::locked());
         }
-        let handle = self.add(Resource::File(path.to_path_buf()));
+        let handle = self.add(if options.direct {
+            Resource::Direct(path.to_path_buf())
+        } else {
+            Resource::File(path.to_path_buf())
+        });
         if options.lock {
             self.locks.insert(path.to_path_buf(), handle);
         }

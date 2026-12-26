@@ -31,6 +31,14 @@ fn existing() -> OpenOptions {
     }
 }
 
+fn direct() -> OpenOptions {
+    OpenOptions {
+        read: true,
+        direct: true,
+        ..OpenOptions::default()
+    }
+}
+
 fn faults(edit: impl FnOnce(&mut Faults)) -> Config {
     let mut config = Config::default();
     edit(&mut config.faults);
@@ -103,6 +111,72 @@ fn unsynced_data_is_lost_when_the_crash_keeps_nothing() {
     run(&driver, write_file("/data", b"volatile", false));
     let disk = driver.crash();
     assert_eq!(disk.contents(Path::new("/data")), Some(&b""[..]));
+}
+
+#[test]
+fn a_direct_read_shows_what_a_failed_sync_left_on_the_disk() {
+    const SIZE: usize = 16 * 4096;
+    check(0..20, |seed| {
+        let driver = Rc::new(SimDriver::new(seed, Config::default()));
+        let faults = Rc::clone(&driver);
+        run(&driver, async move {
+            let file = File::open("/data", &create()).await.expect("open");
+            let (written, _) = file.write_all_at(Buf::from_slice(&vec![1; SIZE]), 0).await;
+            written.expect("write");
+            file.sync_data().await.expect("sync");
+            let (written, _) = file.write_all_at(Buf::from_slice(&vec![2; SIZE]), 0).await;
+            written.expect("write");
+            faults.fail_sync(faults.syncs() + 1);
+            file.sync_data().await.expect_err("this sync fails");
+            file.sync_data().await.expect("the next one does not");
+            let (read, cached) = file.read_at(Buf::new(SIZE), 0).await;
+            assert_eq!(read.expect("read"), SIZE);
+            assert!(cached.contains(&2), "the cache shows the lost write");
+            let stored = File::open("/data", &direct()).await.expect("open direct");
+            let (read, buf) = stored.read_at(Buf::aligned(SIZE, 4096), 0).await;
+            assert_eq!(read.expect("read"), SIZE);
+            assert!(buf.iter().all(|&byte| byte == 1), "the disk does not");
+        });
+    });
+}
+
+#[test]
+fn a_direct_read_of_unsynced_data_does_not_save_it() {
+    let driver = Rc::new(SimDriver::new(3, faults(|f| f.crash_keep = 0)));
+    run(&driver, async {
+        write_file("/data", b"volatile", false).await;
+        let stored = File::open("/data", &direct()).await.expect("open direct");
+        let (read, buf) = stored.read_at(Buf::aligned(4096, 4096), 0).await;
+        assert_eq!(read.expect("read"), 8);
+        assert_eq!(&buf[..], b"volatile");
+    });
+    let disk = driver.crash();
+    assert_eq!(disk.contents(Path::new("/data")), Some(&b""[..]));
+}
+
+#[test]
+fn a_direct_read_must_be_aligned_and_a_direct_write_is_refused() {
+    let driver = Rc::new(SimDriver::new(4, Config::default()));
+    run(&driver, async {
+        write_file("/data", &[7; 8192], true).await;
+        let stored = File::open("/data", &direct()).await.expect("open direct");
+        for (buf, offset) in [
+            (Buf::aligned(4096, 4096), 512),
+            (Buf::aligned(100, 4096), 0),
+            (Buf::new(4096), 0),
+        ] {
+            let (read, _) = stored.read_at(buf, offset).await;
+            let error = read.expect_err("misaligned");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        let (read, _) = stored.read_at(Buf::aligned(4096, 4096), 4096).await;
+        assert_eq!(read.expect("aligned"), 4096);
+        let writable = OpenOptions {
+            write: true,
+            ..direct()
+        };
+        assert!(File::open("/data", &writable).await.is_err());
+    });
 }
 
 #[test]

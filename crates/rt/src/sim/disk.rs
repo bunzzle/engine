@@ -128,6 +128,25 @@ impl Disk {
         n
     }
 
+    pub(super) fn read_direct(&self, path: &Path, offset: u64, out: &mut [u8]) -> usize {
+        let n = self.read(path, offset, out);
+        let Some(file) = self.files.get(path) else {
+            return n;
+        };
+        let size = usize::try_from(self.sector_size).unwrap_or(usize::MAX);
+        let first = offset / self.sector_size;
+        for (sector, part) in (first..).zip(out[..n].chunks_mut(size)) {
+            if file.dirty.contains(&sector) {
+                continue;
+            }
+            let stored = span(sector, self.sector_size, file.durable.len());
+            let kept = stored.len().min(part.len());
+            part[..kept].copy_from_slice(&file.durable[stored.start..stored.start + kept]);
+            part[kept..].fill(0);
+        }
+        n
+    }
+
     pub(super) fn write(&mut self, path: &Path, offset: u64, data: &[u8]) {
         let sector_size = self.sector_size;
         let Some(file) = self.files.get_mut(path) else {
