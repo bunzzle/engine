@@ -10,6 +10,7 @@ pub mod returns;
 mod scrape;
 mod settings;
 mod socket;
+mod user;
 
 pub use boot::{Plan, naming, run};
 pub use check::{check, key_file, load};
@@ -21,3 +22,4 @@ pub use settings::{
     Admin, Api, Config, Delivery, Keys, Listen, Metrics, Store, Tls, Tlsrpt, parse,
 };
 pub use socket::{clear_socket, socket_path};
+pub use user::user_id;

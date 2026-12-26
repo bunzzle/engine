@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use keys::{Audit, Listed, Server, Settings, Vault};
-use node::{clear_socket, socket_path};
+use node::{clear_socket, socket_path, user_id};
 use rt::{Native, Runtime, UnixListener};
 
 const DAY_MS: u64 = 86_400_000;
@@ -22,11 +22,11 @@ pub enum Command {
     Run {
         dir: PathBuf,
         socket: PathBuf,
-        engine: u32,
+        engine: String,
     },
 }
 
-pub const USAGE: &str = "usage: bunzzle keys init <dir>\n       bunzzle keys list <dir>\n       bunzzle keys run <dir> <socket> <engine uid>";
+pub const USAGE: &str = "usage: bunzzle keys init <dir>\n       bunzzle keys list <dir>\n       bunzzle keys run <dir> <socket> <engine user>";
 
 impl Command {
     pub fn parse(args: &[String]) -> Option<Self> {
@@ -36,7 +36,7 @@ impl Command {
             [run, dir, socket, engine] if run == "run" => Some(Self::Run {
                 dir: dir.into(),
                 socket: socket.into(),
-                engine: engine.parse().ok()?,
+                engine: engine.into(),
             }),
             _ => None,
         }
@@ -137,6 +137,7 @@ pub fn run(command: Command) -> Result<(), String> {
             socket,
             engine,
         } => {
+            let engine = user_id(&engine)?;
             if engine == uid {
                 return Err("keys must run as another user than the engine".into());
             }
@@ -213,13 +214,12 @@ mod tests {
         ));
         assert!(matches!(
             Command::parse(&args(&["run", "/k", "/s", "80"])),
-            Some(Command::Run { engine: 80, .. })
+            Some(Command::Run { engine, .. }) if engine == "80"
         ));
         assert!(matches!(
             Command::parse(&args(&["list", "/k"])),
             Some(Command::List { .. })
         ));
-        assert!(Command::parse(&args(&["run", "/k", "/s", "x"])).is_none());
         assert!(Command::parse(&args(&["run", "/k"])).is_none());
         assert!(Command::parse(&args(&[])).is_none());
     }

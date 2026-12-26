@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use config::{Entry, Error, Table};
 
+use crate::user_id;
+
 const MAX_COUNT: u64 = 1 << 24;
 const MAX_DEADLINE: Duration = Duration::from_secs(540);
 
@@ -287,11 +289,15 @@ fn store(mut table: Table) -> Result<Store, Error> {
 }
 
 fn keys(mut table: Table) -> Result<Keys, Error> {
-    let euid = sys::process::euid();
-    let keys = Keys {
-        socket: path(&table.require("socket")?)?,
-        server: number(&mut table, "server", 0, u32::MAX.into(), euid)?,
+    let socket = path(&table.require("socket")?)?;
+    let server = match table.take("server") {
+        None => sys::process::euid(),
+        Some(entry) => match entry.str() {
+            Ok(name) => user_id(name).map_err(|e| entry.error(format!("cannot be used: {e}")))?,
+            Err(_) => int(&entry, 0, u32::MAX.into())?,
+        },
     };
+    let keys = Keys { socket, server };
     table.finish()?;
     Ok(keys)
 }
