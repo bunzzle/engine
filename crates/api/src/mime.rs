@@ -1,6 +1,7 @@
 use dkim::base64;
 
 const LINE: usize = 76;
+const GROUP: usize = LINE / 4 * 3;
 const FOLD: usize = 78;
 const HARD: usize = 998;
 const WORD: usize = 75;
@@ -97,23 +98,52 @@ pub fn address_ok(address: &str) -> bool {
     local_ok && domain_ok
 }
 
-pub fn build(message: &Message, boundary: &str) -> Result<Vec<u8>, Fault> {
-    let mut out = Vec::new();
+trait Out {
+    fn put(&mut self, bytes: &[u8]);
+}
+
+impl Out for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+struct Count(usize);
+
+impl Out for Count {
+    fn put(&mut self, bytes: &[u8]) {
+        self.0 += bytes.len();
+    }
+}
+
+pub fn size(message: &Message, boundary: &str) -> Result<usize, Fault> {
+    let mut count = Count(0);
+    write(&mut count, message, boundary)?;
+    Ok(count.0)
+}
+
+pub fn build(message: &Message, boundary: &str, size: usize) -> Result<Vec<u8>, Fault> {
+    let mut out = Vec::with_capacity(size);
+    write(&mut out, message, boundary)?;
+    Ok(out)
+}
+
+fn write(out: &mut impl Out, message: &Message, boundary: &str) -> Result<(), Fault> {
     let from = message.from.as_ref().ok_or(Fault::Address)?;
-    addresses(&mut out, "From", std::slice::from_ref(from))?;
-    addresses(&mut out, "To", &message.to)?;
-    addresses(&mut out, "Cc", &message.cc)?;
-    addresses(&mut out, "Reply-To", &message.reply_to)?;
+    addresses(out, "From", std::slice::from_ref(from))?;
+    addresses(out, "To", &message.to)?;
+    addresses(out, "Cc", &message.cc)?;
+    addresses(out, "Reply-To", &message.reply_to)?;
     if !message.subject.is_empty() {
-        unstructured(&mut out, "Subject", &message.subject)?;
+        unstructured(out, "Subject", &message.subject)?;
     }
     for (name, value) in &message.headers {
-        custom(&mut out, name, value)?;
+        custom(out, name, value)?;
     }
-    out.extend_from_slice(b"MIME-Version: 1.0\r\n");
+    out.put(b"MIME-Version: 1.0\r\n");
     let body = body(message, boundary)?;
-    write_part(&mut out, &body, boundary, 0);
-    Ok(out)
+    write_part(out, &body, boundary, 0);
+    Ok(())
 }
 
 enum Part<'a> {
@@ -229,110 +259,103 @@ fn check_attachment(attachment: &Attachment) -> Result<(), Fault> {
     Ok(())
 }
 
-fn write_part(out: &mut Vec<u8>, part: &Part<'_>, boundary: &str, depth: usize) {
+fn write_part(out: &mut impl Out, part: &Part<'_>, boundary: &str, depth: usize) {
     match part {
         Part::Text { subtype, text } => {
-            let lines = normalize(text);
-            let plain = lines
-                .iter()
-                .all(|l| l.len() <= HARD && l.is_ascii() && !l.contains("=_"));
-            out.extend_from_slice(
-                format!("Content-Type: text/{subtype}; charset=utf-8\r\n").as_bytes(),
-            );
+            let plain = lines(text).all(|l| l.len() <= HARD && l.is_ascii() && !l.contains("=_"));
+            out.put(format!("Content-Type: text/{subtype}; charset=utf-8\r\n").as_bytes());
             if plain {
-                out.extend_from_slice(b"Content-Transfer-Encoding: 7bit\r\n\r\n");
-                for line in &lines {
-                    out.extend_from_slice(line.as_bytes());
-                    out.extend_from_slice(b"\r\n");
+                out.put(b"Content-Transfer-Encoding: 7bit\r\n\r\n");
+                for line in lines(text) {
+                    out.put(line.as_bytes());
+                    out.put(b"\r\n");
                 }
             } else {
-                out.extend_from_slice(b"Content-Transfer-Encoding: quoted-printable\r\n\r\n");
-                for line in &lines {
+                out.put(b"Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+                for line in lines(text) {
                     quoted_printable(out, line.as_bytes());
                 }
             }
         }
         Part::File(attachment) => {
-            out.extend_from_slice(
-                format!("Content-Type: {}\r\n", attachment.content_type).as_bytes(),
-            );
-            out.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n");
+            out.put(format!("Content-Type: {}\r\n", attachment.content_type).as_bytes());
+            out.put(b"Content-Transfer-Encoding: base64\r\n");
             let kind = if attachment.content_id.is_some() {
                 "inline"
             } else {
                 "attachment"
             };
-            out.extend_from_slice(format!("Content-Disposition: {kind}; ").as_bytes());
+            out.put(format!("Content-Disposition: {kind}; ").as_bytes());
             filename(out, &attachment.filename);
-            out.extend_from_slice(b"\r\n");
+            out.put(b"\r\n");
             if let Some(id) = &attachment.content_id {
                 let inner = id
                     .strip_prefix('<')
                     .and_then(|i| i.strip_suffix('>'))
                     .unwrap_or(id);
-                out.extend_from_slice(format!("Content-ID: <{inner}>\r\n").as_bytes());
+                out.put(format!("Content-ID: <{inner}>\r\n").as_bytes());
             }
-            out.extend_from_slice(b"\r\n");
-            let encoded = base64::encode(&attachment.data);
-            for line in encoded.as_bytes().chunks(LINE) {
-                out.extend_from_slice(line);
-                out.extend_from_slice(b"\r\n");
+            out.put(b"\r\n");
+            for group in attachment.data.chunks(GROUP) {
+                out.put(base64::encode(group).as_bytes());
+                out.put(b"\r\n");
             }
         }
         Part::Multi { subtype, parts } => {
             let mark = format!("{boundary}{depth}");
-            out.extend_from_slice(
+            out.put(
                 format!("Content-Type: multipart/{subtype};\r\n boundary=\"{mark}\"\r\n\r\n")
                     .as_bytes(),
             );
             for part in parts {
-                out.extend_from_slice(format!("--{mark}\r\n").as_bytes());
+                out.put(format!("--{mark}\r\n").as_bytes());
                 write_part(out, part, boundary, depth + 1);
             }
-            out.extend_from_slice(format!("--{mark}--\r\n").as_bytes());
+            out.put(format!("--{mark}--\r\n").as_bytes());
         }
     }
 }
 
-fn normalize(text: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find(['\r', '\n']) {
-        lines.push(&rest[..at]);
+fn lines(mut rest: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let Some(at) = rest.find(['\r', '\n']) else {
+            return Some(std::mem::take(&mut rest));
+        };
+        let line = &rest[..at];
         let skip = if rest[at..].starts_with("\r\n") { 2 } else { 1 };
         rest = &rest[at + skip..];
-    }
-    if !rest.is_empty() {
-        lines.push(rest);
-    }
-    lines
+        Some(line)
+    })
 }
 
-fn quoted_printable(out: &mut Vec<u8>, line: &[u8]) {
+fn quoted_printable(out: &mut impl Out, line: &[u8]) {
     let mut width = 0;
     for (i, &b) in line.iter().enumerate() {
         let last = i + 1 == line.len();
         let literal = (b == b' ' || b == b'\t') && !last || (0x21..=0x7e).contains(&b) && b != b'=';
         let size = if literal { 1 } else { 3 };
         if width + size > LINE - 1 {
-            out.extend_from_slice(b"=\r\n");
+            out.put(b"=\r\n");
             width = 0;
         }
         if literal {
-            out.push(b);
+            out.put(&[b]);
         } else {
-            out.extend_from_slice(format!("={b:02X}").as_bytes());
+            out.put(format!("={b:02X}").as_bytes());
         }
         width += size;
     }
-    out.extend_from_slice(b"\r\n");
+    out.put(b"\r\n");
 }
 
 fn header_value_ok(value: &str) -> bool {
     !value.chars().any(|c| c.is_control() && c != '\t')
 }
 
-fn custom(out: &mut Vec<u8>, name: &str, value: &str) -> Result<(), Fault> {
+fn custom(out: &mut impl Out, name: &str, value: &str) -> Result<(), Fault> {
     let token = name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
@@ -345,55 +368,47 @@ fn custom(out: &mut Vec<u8>, name: &str, value: &str) -> Result<(), Fault> {
     {
         return Err(Fault::Header);
     }
-    out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    out.put(format!("{name}: {value}\r\n").as_bytes());
     Ok(())
 }
 
-fn unstructured(out: &mut Vec<u8>, name: &str, value: &str) -> Result<(), Fault> {
+fn unstructured(out: &mut impl Out, name: &str, value: &str) -> Result<(), Fault> {
     if !header_value_ok(value) {
         return Err(Fault::Header);
     }
     if value.is_ascii() && !value.contains("=?") && name.len() + 2 + value.len() <= FOLD {
-        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        out.put(format!("{name}: {value}\r\n").as_bytes());
         return Ok(());
     }
-    out.extend_from_slice(format!("{name}:").as_bytes());
+    out.put(format!("{name}:").as_bytes());
     let mut width = name.len() + 1;
     for word in encoded_words(value) {
         if width + 1 + word.len() > FOLD {
-            out.extend_from_slice(b"\r\n");
+            out.put(b"\r\n");
             width = 0;
         }
-        out.push(b' ');
-        out.extend_from_slice(word.as_bytes());
+        out.put(b" ");
+        out.put(word.as_bytes());
         width += 1 + word.len();
     }
-    out.extend_from_slice(b"\r\n");
+    out.put(b"\r\n");
     Ok(())
 }
 
-fn encoded_words(value: &str) -> Vec<String> {
+fn encoded_words(mut rest: &str) -> impl Iterator<Item = String> {
     let room = (WORD - "=?utf-8?B??=".len()) / 4 * 3;
-    let mut words = Vec::new();
-    let mut chunk = String::new();
-    for c in value.chars() {
-        if chunk.len() + c.len_utf8() > room {
-            words.push(format!("=?utf-8?B?{}?=", base64::encode(chunk.as_bytes())));
-            chunk.clear();
-        }
-        chunk.push(c);
-    }
-    if !chunk.is_empty() {
-        words.push(format!("=?utf-8?B?{}?=", base64::encode(chunk.as_bytes())));
-    }
-    words
+    std::iter::from_fn(move || {
+        let (chunk, tail) = rest.split_at(rest.floor_char_boundary(room));
+        rest = tail;
+        (!chunk.is_empty()).then(|| format!("=?utf-8?B?{}?=", base64::encode(chunk.as_bytes())))
+    })
 }
 
-fn addresses(out: &mut Vec<u8>, name: &str, list: &[Mailbox]) -> Result<(), Fault> {
+fn addresses(out: &mut impl Out, name: &str, list: &[Mailbox]) -> Result<(), Fault> {
     if list.is_empty() {
         return Ok(());
     }
-    out.extend_from_slice(format!("{name}:").as_bytes());
+    out.put(format!("{name}:").as_bytes());
     let mut width = name.len() + 1;
     for (i, mailbox) in list.iter().enumerate() {
         if !address_ok(&mailbox.address) {
@@ -420,34 +435,34 @@ fn addresses(out: &mut Vec<u8>, name: &str, list: &[Mailbox]) -> Result<(), Faul
         pieces.push(if end { address } else { format!("{address},") });
         for piece in pieces {
             if width + 1 + piece.len() > FOLD && width > name.len() + 1 {
-                out.extend_from_slice(b"\r\n");
+                out.put(b"\r\n");
                 width = 0;
             }
-            out.push(b' ');
-            out.extend_from_slice(piece.as_bytes());
+            out.put(b" ");
+            out.put(piece.as_bytes());
             width += 1 + piece.len();
         }
     }
-    out.extend_from_slice(b"\r\n");
+    out.put(b"\r\n");
     Ok(())
 }
 
-fn filename(out: &mut Vec<u8>, name: &str) {
+fn filename(out: &mut impl Out, name: &str) {
     let simple = name.is_ascii()
         && name.len() <= 60
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b" !#$%&'()*+,-.;=@[]^_`{|}~".contains(&b));
     if simple {
-        out.extend_from_slice(format!("filename=\"{name}\"").as_bytes());
+        out.put(format!("filename=\"{name}\"").as_bytes());
         return;
     }
-    out.extend_from_slice(b"\r\n filename*=utf-8''");
+    out.put(b"\r\n filename*=utf-8''");
     for &b in name.as_bytes() {
         if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
-            out.push(b);
+            out.put(&[b]);
         } else {
-            out.extend_from_slice(format!("%{b:02X}").as_bytes());
+            out.put(format!("%{b:02X}").as_bytes());
         }
     }
 }

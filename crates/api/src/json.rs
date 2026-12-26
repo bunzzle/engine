@@ -316,9 +316,21 @@ impl Parser<'_> {
         Ok(value)
     }
 
+    fn raw(&self) -> usize {
+        let mut at = self.at;
+        while let Some(&b) = self.bytes.get(at) {
+            match b {
+                b'"' => break,
+                b'\\' => at += 2,
+                _ => at += 1,
+            }
+        }
+        at.min(self.bytes.len()) - self.at
+    }
+
     fn string(&mut self) -> Result<String, Error> {
         self.eat(b'"')?;
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.raw());
         loop {
             let start = self.at;
             while let Some(b) = self.peek() {

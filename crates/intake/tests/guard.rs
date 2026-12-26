@@ -271,3 +271,26 @@ fn sessions_and_memory_stay_within_the_core_limits() {
         assert_eq!(guard.stats().sessions, 0);
     });
 }
+
+#[test]
+fn a_reservation_is_resized_within_the_budget() {
+    let limits = Limits {
+        budget: 100,
+        ..Limits::default()
+    };
+    let (machine, guards) = guards(0, limits);
+    machine.block_on(0, async move {
+        let guard = &guards[0];
+        let mut held = guard.reserve(30).expect("held");
+        let other = guard.reserve(40).expect("other");
+        assert!(held.resize(60));
+        assert!(!held.resize(61));
+        assert_eq!((guard.stats().reserved, guard.stats().busy), (100, 1));
+        assert!(held.resize(10));
+        assert_eq!((guard.stats().reserved, guard.stats().peak), (50, 100));
+        drop(held);
+        assert_eq!(guard.stats().reserved, 40);
+        drop(other);
+        assert_eq!(guard.stats().reserved, 0);
+    });
+}

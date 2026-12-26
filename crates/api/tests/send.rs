@@ -18,7 +18,7 @@ use control::{Domain, Object, Pool, Scopes, State, Tenant, Verification};
 use crypto::{DkimAlg, Ids};
 use dkim::BodyHash;
 use http::{parse_rfc3339, rfc3339};
-use intake::{Conn, End, Guard, Limits};
+use intake::{Conn, End, Guard, Limits, data_hold};
 use keys::{
     Audit, BatchSettings, Client as KeyClient, Connect, Ring, RingSettings, Server as KeyServer,
     Settings as KeySettings, Vault,
@@ -488,9 +488,13 @@ fn client_config(provider: Arc<CryptoProvider>) -> Arc<ClientConfig> {
 }
 
 fn guard() -> Guard {
+    guard_with(Limits::default())
+}
+
+fn guard_with(limits: Limits) -> Guard {
     let mesh = Mesh::new(1);
     let ends = mesh.take(0).expect("ends");
-    Guard::start(ends, [7; 16], Limits::default()).0
+    Guard::start(ends, [7; 16], limits).0
 }
 
 struct Ports(Api);
@@ -515,6 +519,16 @@ async fn serve(node: &Node<Idle>, seed: u64, config: ApiConfig) -> Ports {
 }
 
 async fn serve_with(node: &Node<Idle>, seed: u64, config: ApiConfig, ends: Ends<Forward>) -> Ports {
+    serve_guarded(node, seed, config, ends, &guard()).await
+}
+
+async fn serve_guarded(
+    node: &Node<Idle>,
+    seed: u64,
+    config: ApiConfig,
+    ends: Ends<Forward>,
+    guard: &Guard,
+) -> Ports {
     let secure = TcpListener::bind(SocketAddr::from((HOST, HTTPS)), 64)
         .await
         .expect("bind");
@@ -531,13 +545,7 @@ async fn serve_with(node: &Node<Idle>, seed: u64, config: ApiConfig, ends: Ends<
             loopback: true,
         },
     ];
-    Ports(start(
-        node.clone(),
-        sockets,
-        Rc::new(config),
-        &guard(),
-        ends,
-    ))
+    Ports(start(node.clone(), sockets, Rc::new(config), guard, ends))
 }
 
 #[derive(Debug)]
@@ -906,6 +914,88 @@ fn refusals_answer_stable_codes_and_store_nothing() {
         });
         cluster.stop();
     });
+}
+
+fn text_body(text: &str) -> String {
+    format!(r#"{{"from":"ann@example.org","to":"d@example.com","text":"{text}"}}"#)
+}
+
+fn text_body_of(size: usize) -> String {
+    let empty = text_body("").len();
+    let line = format!("{}\\n", "x".repeat(78));
+    let text = line.repeat((size - empty) / line.len());
+    let rest = "x".repeat(size - empty - text.len());
+    text_body(&format!("{text}{rest}"))
+}
+
+fn chunked(token: &str, body: &str) -> Vec<u8> {
+    let head = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: api.test\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+        body.len()
+    );
+    [head.as_bytes(), body.as_bytes(), b"\r\n0\r\n\r\n"].concat()
+}
+
+#[test]
+fn json_messages_reserve_memory_for_their_own_size() {
+    let cluster = started(5, 1);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        let token = prepare(&nodes).await.first;
+        let base = data_hold(&nodes[0]);
+        let budget = 2 * base + 2 * 1024 * 1024;
+        let guard = guard_with(Limits {
+            budget,
+            ..Limits::default()
+        });
+        let forwards = Mesh::new(2);
+        let ends = forwards.take(0).expect("ends");
+        let config = ApiConfig::new("mx1.example.net".into());
+        let ports = serve_guarded(&nodes[0], 5, config, ends, &guard).await;
+        let large = text_body_of(700_000);
+        let expanding = text_body(&"é".repeat(150_000));
+
+        let mut http = Http::plain().await;
+        for body in [&text_body("x"), &large, &expanding] {
+            http.post(&token, body).await.id();
+            assert_eq!(guard.stats().reserved, 0);
+        }
+        http.send(&chunked(&token, &large)).await;
+        http.reply().await.expect("reply").id();
+        let reply = http.post(&token, &text_body(&"é".repeat(300_000))).await;
+        assert_eq!((reply.status, reply.code().as_str()), (413, "too_large"));
+        http.post(&token, &text_body("x")).await.id();
+
+        let huge = text_body_of(1_300_000);
+        for request in [post(&token, &huge), chunked(&token, &huge)] {
+            let mut http = Http::plain().await;
+            http.try_send(&request).await;
+            let reply = http.reply().await.expect("reply");
+            assert_eq!((reply.status, reply.code().as_str()), (413, "too_large"));
+            assert!(http.closed().await);
+        }
+
+        let request = post(&token, &large);
+        let (left, right) = request.split_at(request.len() / 2);
+        http.send(left).await;
+        until("reserved", || guard.stats().reserved > 0).await;
+        let mut second = Http::plain().await;
+        second.try_send(&request).await;
+        let reply = second.reply().await.expect("reply");
+        assert_eq!((reply.status, reply.code().as_str()), (503, "unavailable"));
+        assert!(second.closed().await);
+        let mut third = Http::plain().await;
+        third.post(&token, &text_body("x")).await.id();
+        http.send(right).await;
+        http.reply().await.expect("reply").id();
+
+        let stats = guard.stats();
+        assert_eq!((stats.reserved, stats.busy), (0, 1));
+        assert!(stats.peak <= budget);
+        ports.close().await;
+    });
+    cluster.stop();
 }
 
 #[test]

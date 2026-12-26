@@ -1,4 +1,4 @@
-use api::mime::{Attachment, Fault, Mailbox, Message, build};
+use api::mime::{self, Attachment, Fault, Mailbox, Message};
 use dkim::base64;
 
 use crate::common::{Rng, cases};
@@ -18,6 +18,13 @@ fn mailbox(address: &str) -> Mailbox {
         address: address.to_owned(),
         name: None,
     }
+}
+
+fn build(message: &Message, boundary: &str) -> Result<Vec<u8>, Fault> {
+    let size = mime::size(message, boundary)?;
+    let bytes = mime::build(message, boundary, size)?;
+    assert_eq!(bytes.len(), size);
+    Ok(bytes)
 }
 
 fn simple() -> Message {

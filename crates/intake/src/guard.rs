@@ -130,6 +130,21 @@ pub struct Reserved {
     bytes: usize,
 }
 
+impl Reserved {
+    pub fn resize(&mut self, bytes: usize) -> bool {
+        let inner = &self.inner;
+        let total = inner.reserved.get() - self.bytes + bytes;
+        if bytes > self.bytes && total > inner.limits.budget {
+            inner.busy.set(inner.busy.get() + 1);
+            return false;
+        }
+        inner.reserved.set(total);
+        inner.peak.set(inner.peak.get().max(total));
+        self.bytes = bytes;
+        true
+    }
+}
+
 impl Drop for Reserved {
     fn drop(&mut self) {
         self.inner
