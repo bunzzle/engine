@@ -13,14 +13,18 @@ pub fn check(path: &Path) -> Result<Config, String> {
     load(path).map(|(config, _, _)| config)
 }
 
-pub fn load(path: &Path) -> Result<(Config, Certs, Option<Vec<u8>>), String> {
-    let euid = sys::process::euid();
-    if euid == 0 {
+pub fn read_config(path: &Path) -> Result<Config, String> {
+    if sys::process::euid() == 0 {
         return Err(String::from("must not run as root"));
     }
     let text = read(path)?;
     let text = String::from_utf8(text).map_err(|_| format!("{}: not UTF-8", path.display()))?;
-    let mut config = parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn load(path: &Path) -> Result<(Config, Certs, Option<Vec<u8>>), String> {
+    let mut config = read_config(path)?;
+    let euid = sys::process::euid();
     if let Some(admin) = &mut config.admin {
         admin.socket = socket_path(&admin.socket, euid)?;
     }
