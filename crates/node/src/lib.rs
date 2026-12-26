@@ -5,6 +5,7 @@ pub mod domains;
 mod error;
 mod native;
 mod ops;
+mod ready;
 mod report;
 pub mod returns;
 mod scrape;
@@ -17,6 +18,7 @@ pub use check::{check, key_file, load};
 pub use create::{Created, create};
 pub use error::Error;
 pub use native::{deliver, serve};
+pub use ready::notify_ready;
 pub use report::submit as submit_report;
 pub use settings::{
     Admin, Api, Config, Delivery, Keys, Listen, Metrics, Store, Tls, Tlsrpt, parse,

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use keys::{Audit, Listed, Server, Settings, Vault};
-use node::{clear_socket, socket_path, user_id};
+use node::{clear_socket, notify_ready, socket_path, user_id};
 use rt::{Native, Runtime, UnixListener};
 
 const DAY_MS: u64 = 86_400_000;
@@ -179,7 +179,9 @@ async fn serve(dir: PathBuf, socket: PathBuf, engine: u32) -> Result<(), String>
         ..Settings::default()
     };
     let server = Server::start(vault, audit, settings);
-    let error = server.listen(listener, engine).await;
+    let listening = server.listen(listener, engine);
+    notify_ready();
+    let error = listening.await;
     Err(format!("{}: {error}", socket.display()))
 }
 
