@@ -166,18 +166,32 @@ pub fn run(command: Command) -> Result<(), String> {
     }
 }
 
+fn alone(dir: &Path) -> Result<fs::File, String> {
+    let file = fs::File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(format!(
+            "another `bunzzle keys recovery` uses {}",
+            dir.display()
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(format!("{}: {e}", dir.display())),
+    }
+}
+
 fn new_code(dir: PathBuf) -> Result<(), String> {
+    let _alone = alone(&dir)?;
     let runtime = runtime()?;
-    let vault = dir.clone();
-    let replaces = runtime.block_on(async move { keys::recovery(&vault).await.is_ok() });
+    let replaces = dir.join("recovery").exists();
     let code = Code::random().map_err(|e| e.to_string())?;
     show(&code, replaces, &mut io::stdout()).map_err(|e| format!("stdout: {e}"))?;
     confirm(&code, &mut io::stdin().lock(), &mut io::stderr())?;
     let lock = code.lock().map_err(|e| e.to_string())?;
     runtime
         .block_on(async move { keys::set_recovery(&dir, &lock).await })
-        .map_err(|e| e.to_string())?;
-    println!("The recovery code is set.");
+        .map_err(|e| {
+            format!("{e}; this code may be in use already, so keep it and run the command again")
+        })?;
+    let _ = io::Write::write_all(&mut io::stdout(), b"The recovery code is set.\n");
     Ok(())
 }
 

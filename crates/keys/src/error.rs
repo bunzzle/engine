@@ -44,7 +44,10 @@ impl fmt::Display for Error {
             Self::Corrupt(what) => write!(f, "corrupt key file {what}"),
             Self::Unreadable => write!(f, "no key file slot opens"),
             Self::Exists => write!(f, "key vault already exists"),
-            Self::Interrupted => write!(f, "key vault setup was interrupted; run it again"),
+            Self::Interrupted => write!(
+                f,
+                "key vault setup was interrupted; run the same setup command again"
+            ),
             Self::Failed => write!(f, "key vault stopped after a failed write"),
             Self::Unknown => write!(f, "unknown tenant"),
             Self::Generation => write!(f, "tenant exists with another generation"),

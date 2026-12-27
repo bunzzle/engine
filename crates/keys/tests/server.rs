@@ -1641,6 +1641,7 @@ fn the_recovery_lock_and_export_need_a_code_and_follow_a_new_one() {
         assert_eq!(ring.export(&old, 0).await.err(), Some(Error::Recovery));
 
         set_recovery(dir, &old).await.expect("set");
+        assert!(ring.export(&old, 0).await.is_ok());
         assert_eq!(ring.export(&new, 0).await.err(), Some(Error::Recovery));
         let held = ring.recovery().await.expect("lock");
         assert_eq!(held.public(), old.public());

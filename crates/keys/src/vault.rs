@@ -91,7 +91,7 @@ fn options(create: Create) -> OpenOptions {
         write: true,
         create_new: create == Create::New,
         create: create == Create::Over,
-        truncate: create == Create::Over,
+        truncate: false,
         lock: false,
         direct: false,
         mode: Some(MODE),
@@ -118,6 +118,18 @@ async fn vacant(dir: &Path) -> Result<bool, Error> {
         }
     }
     Ok(true)
+}
+
+async fn unused(dir: &Path) -> Result<bool, Error> {
+    let options = OpenOptions {
+        read: true,
+        ..OpenOptions::default()
+    };
+    match File::open(dir.join(SLOTS[1]), &options).await {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+        Ok(file) => Ok(file.stat().await?.len == 0),
+    }
 }
 
 async fn phase(dir: &Path) -> Result<(File, Option<u8>), Error> {
@@ -208,14 +220,28 @@ impl Vault {
     async fn build(dir: &Path, state: State, step: u8) -> Result<Self, Error> {
         let (marker, current) = phase(dir).await?;
         let create = match current {
-            Some(INIT) => Create::Over,
-            Some(RESTORE) if step == RESTORE => Create::Over,
+            Some(INIT) if unused(dir).await? => Create::Over,
+            Some(RESTORE) if step == RESTORE && unused(dir).await? => Create::Over,
             None | Some(DONE) if vacant(dir).await? => Create::New,
             _ => return Err(Error::Exists),
         };
         set_phase(dir, &marker, step).await?;
-        let masters = open_pair(dir, MASTERS, create).await?;
-        let slots = open_pair(dir, SLOTS, create).await?;
+        let opened = async {
+            let masters = open_pair(dir, MASTERS, create).await?;
+            Ok((masters, open_pair(dir, SLOTS, create).await?))
+        };
+        let (masters, slots) = match opened.await {
+            Err(Error::Io(ErrorKind::AlreadyExists)) => {
+                set_phase(dir, &marker, DONE).await?;
+                return Err(Error::Exists);
+            }
+            opened => opened?,
+        };
+        if create == Create::Over {
+            for master in &masters {
+                write(master, &[0; MASTER]).await?;
+            }
+        }
         let master = Master::generate(1)?;
         write(&masters[0], &master.encode()).await?;
         write(&slots[0], &file::seal(&master, 1, &state.encode())?).await?;

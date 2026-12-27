@@ -996,16 +996,8 @@ fn a_vault_opened_after_a_broken_init_survives_a_power_loss() {
                 };
                 Ok::<_, Error>(Served::new(&vault))
             });
-            match served {
-                Ok(served) => assert_eq!(serve(seed, restart.crash()).1, served, "{case}"),
-                Err(error) => {
-                    assert_eq!(error, Error::Exists, "{case}");
-                    assert!(
-                        !restart.disk().exists(&Path::new(DIR).join("master.0")),
-                        "{case}: keys exist but do not open"
-                    );
-                }
-            }
+            let served = served.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(serve(seed, restart.crash()).1, served, "{case}");
         }
     });
 }

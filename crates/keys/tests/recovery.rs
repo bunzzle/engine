@@ -329,6 +329,118 @@ fn a_restore_stopped_at_any_point_never_opens_half_done_and_can_run_again() {
 }
 
 #[test]
+fn every_restore_makes_other_day_keys() {
+    let days = [7, 8].map(|seed| {
+        let driver = Rc::new(SimDriver::new(seed, quiet()));
+        run(&driver, async {
+            let dir = Path::new(DIR);
+            let export = sample(&[1, 2]);
+            let restored = Vault::restore(dir, 100, export).await.expect("restore");
+            restored.finish().await.expect("finish");
+            let vault = Vault::open(dir).await.expect("open");
+            let keys = [1, 2].map(|tenant| vault.keys(tenant, 3).expect("keys"));
+            keys.map(|k| [k.today, k.tomorrow]).concat()
+        })
+    });
+    assert!(days[0].iter().all(|day| !days[1].contains(day)));
+}
+
+#[test]
+fn a_used_vault_is_never_replaced_even_with_a_wrong_phase() {
+    let source = Rc::new(SimDriver::new(9, quiet()));
+    run(&source, async {
+        let mut vault = Vault::init(Path::new(DIR), 100).await.expect("init");
+        vault.create(1, 1, 30).expect("create");
+        vault.flush().await.expect("flush");
+    });
+    let full = source.crash();
+    let files = ["master.0", "master.1", "keys.0", "keys.1"];
+    let bytes = |disk: &Disk| files.map(|name| disk.contents(&at(name)).map(<[u8]>::to_vec));
+    for phase in [0, 1, 2, 9] {
+        let mut disk = full.clone();
+        disk.put(&at("phase"), &[phase]);
+        let driver = Rc::new(SimDriver::with_disk(9, quiet(), disk));
+        run(&driver, async move {
+            let dir = Path::new(DIR);
+            let restored = Vault::restore(dir, 100, sample(&[2])).await.err();
+            assert_eq!(restored, Some(Error::Exists), "phase {phase}");
+            let made = Vault::init(dir, 100).await.err();
+            assert_eq!(made, Some(Error::Exists), "phase {phase}");
+        });
+        assert_eq!(bytes(&driver.disk()), bytes(&full), "phase {phase}");
+    }
+}
+
+#[test]
+fn a_restore_can_replace_an_unfinished_init() {
+    let stopped = Rc::new(SimDriver::new(10, quiet()));
+    run(&stopped, async {
+        Vault::init(Path::new(DIR), 100).await.expect("init");
+    });
+    let mut disk = stopped.crash();
+    disk.put(&at("phase"), &[1]);
+    let driver = Rc::new(SimDriver::with_disk(10, quiet(), disk));
+    run(&driver, async {
+        let dir = Path::new(DIR);
+        let restored = Vault::restore(dir, 100, sample(&[2])).await;
+        restored.expect("restore").finish().await.expect("finish");
+        let vault = Vault::open(dir).await.expect("open");
+        assert_eq!(vault.naming().expose(), &[1; 16]);
+        assert!(vault.keys(2, 3).is_ok());
+    });
+}
+
+#[test]
+fn a_repeated_restore_overwrites_the_first_master_key_in_place() {
+    let source = Rc::new(SimDriver::new(11, quiet()));
+    run(&source, async {
+        let export = sample(&[1]);
+        drop(Vault::restore(Path::new(DIR), 100, export).await);
+    });
+    let before = source.crash();
+    let master = |disk: &Disk| disk.contents(&at("master.0")).expect("master").to_vec();
+    let first = master(&before);
+    let again = |config| {
+        let driver = Rc::new(SimDriver::with_disk(11, config, before.clone()));
+        run(&driver, async {
+            let task = spawn(async {
+                drop(Vault::restore(Path::new(DIR), 100, sample(&[1])).await);
+            });
+            let _ = rt::timeout(Duration::from_secs(5), task).await;
+        });
+        driver
+    };
+    let full = again(quiet());
+    assert_ne!(master(&full.disk()), first);
+    let mut zeroed = false;
+    for halt in 1..=full.disk_ops() {
+        let config = Config {
+            halt_after: Some(halt),
+            ..quiet()
+        };
+        let found = master(&again(config).disk());
+        assert_eq!(found.len(), first.len(), "halt {halt}");
+        zeroed |= found.iter().all(|&byte| byte == 0);
+    }
+    assert!(zeroed);
+}
+
+#[test]
+fn a_vault_with_a_failed_write_exports_nothing() {
+    let driver = Rc::new(SimDriver::new(13, quiet()));
+    let control = Rc::clone(&driver);
+    run(&driver, async move {
+        let lock = code().lock().expect("lock");
+        let mut vault = Vault::init(Path::new(DIR), 100).await.expect("init");
+        assert!(vault.export(&lock, 0).is_ok());
+        vault.create(1, 1, 30).expect("create");
+        control.fail_sync(control.syncs() + 1);
+        assert!(vault.flush().await.is_err());
+        assert_eq!(vault.export(&lock, 0).err(), Some(Error::Failed));
+    });
+}
+
+#[test]
 fn key_files_without_a_phase_file_are_never_overwritten() {
     let source = Rc::new(SimDriver::new(6, quiet()));
     run(&source, async {

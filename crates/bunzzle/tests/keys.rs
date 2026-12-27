@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -28,15 +28,78 @@ fn recovery(dir: &Path, answer: impl Fn(&str) -> String) -> (String, Output) {
     (shown, child.wait_with_output().expect("exit"))
 }
 
-fn scratch() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bunzzle-recovery-{}", std::process::id()));
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bunzzle-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     dir
 }
 
+fn made(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    assert!(keys("init", &dir).output().expect("run").status.success());
+    dir
+}
+
+#[test]
+fn only_one_recovery_command_runs_at_a_time() {
+    let dir = made("recovery-twice");
+    let (shown, set) = recovery(&dir, |code| {
+        let second = keys("recovery", &dir).output().expect("run");
+        assert!(!second.status.success());
+        assert_eq!(second.stdout.len(), 0);
+        let text = String::from_utf8_lossy(&second.stderr);
+        assert!(text.contains("another"), "{text}");
+        format!("{code}\n")
+    });
+    assert!(set.status.success() && !shown.contains("old code"));
+    let (shown, _) = recovery(&dir, |_| String::new());
+    assert!(shown.contains("old code"), "{shown}");
+    fs::write(dir.join("recovery"), "damaged").expect("damage");
+    let (shown, _) = recovery(&dir, |_| String::new());
+    assert!(shown.contains("old code"), "{shown}");
+    fs::remove_dir_all(&dir).expect("clean");
+}
+
+#[test]
+fn a_recovery_code_needs_a_private_directory() {
+    let dir = made("recovery-open");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).expect("mode");
+    let refused = keys("recovery", &dir).output().expect("run");
+    assert!(!refused.status.success());
+    assert_eq!(refused.stdout.len(), 0);
+    let text = String::from_utf8_lossy(&refused.stderr);
+    assert!(text.contains("must have mode 0700"), "{text}");
+    fs::remove_dir_all(&dir).expect("clean");
+}
+
+#[test]
+fn key_files_on_a_missing_disk_are_not_replaced() {
+    let dir = made("keys-links");
+    let disk = scratch("keys-disk");
+    fs::create_dir(&disk).expect("disk");
+    let files = ["master.0", "master.1", "keys.0", "keys.1"];
+    for name in files {
+        fs::rename(dir.join(name), disk.join(name)).expect("move");
+        symlink(disk.join(name), dir.join(name)).expect("link");
+    }
+    let list = || keys("list", &dir).output().expect("run");
+    let before = files.map(|name| fs::read(disk.join(name)).expect("file"));
+    assert!(list().status.success());
+    let away = scratch("keys-away");
+    fs::rename(&disk, &away).expect("unmount");
+    assert!(!keys("init", &dir).output().expect("run").status.success());
+    fs::rename(&away, &disk).expect("mount");
+    assert!(!keys("init", &dir).output().expect("run").status.success());
+    assert!(list().status.success());
+    let after = files.map(|name| fs::read(disk.join(name)).expect("file"));
+    assert_eq!(after, before);
+    fs::remove_dir_all(&dir).expect("clean");
+    fs::remove_dir_all(&disk).expect("clean");
+}
+
 #[test]
 fn a_recovery_code_is_set_only_after_it_is_typed_back() {
-    let dir = scratch();
+    let dir = scratch("recovery");
     let file = dir.join("recovery");
     let refused = keys("recovery", &dir).output().expect("run");
     assert!(!refused.status.success());
