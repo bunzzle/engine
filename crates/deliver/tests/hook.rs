@@ -2122,6 +2122,9 @@ fn deleting_the_tenant_during_the_lookup_stops_the_call() {
         expire_one(node, 3, 1).await;
         lookup_started(&slow).await;
         node.delete_tenant(3).await.expect("delete");
+        sleep(Duration::from_secs(2)).await;
+        let state = node.table().tenant(3).map(|t| t.state);
+        assert_eq!(state, Some(State::Deleting));
         wait_for(&nodes, 3, 1, State::Deleted).await;
         sleep(Duration::from_secs(20)).await;
         assert_eq!(server.open.get(), 0, "the call went out after deletion");

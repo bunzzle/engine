@@ -665,6 +665,36 @@ fn names_racing_a_sweep_leave_no_queue_behind() {
     }
 }
 
+fn closed_sweep(seed: u64, wait: Duration) {
+    let cores: u16 = 2;
+    let sealer = Rc::new(Toy::default());
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let machine = machine(&driver, cores);
+    let node = Node::start(&machine, cores, &sealer).expect("start");
+    let queues = node.queues[0].clone();
+    machine.block_on(1, async move {
+        for d in DOMAINS {
+            queues.name(&name(1, 1, 1, d)).await.expect("name");
+        }
+        let swept = queues.clone();
+        let sweep = rt::spawn(async move { swept.sweep(1, &first_gone).await });
+        rt::sleep(wait).await;
+        queues.close();
+        let ended = timeout(Duration::from_secs(5), sweep).await;
+        assert!(ended.is_ok(), "the sweep hangs after a close at {wait:?}");
+        let again = timeout(Duration::from_secs(5), queues.sweep(1, &first_gone)).await;
+        assert!(matches!(again, Ok(Err(Error::Refused))), "{again:?}");
+    });
+    machine.block_on(0, node.stop());
+}
+
+#[test]
+fn a_sweep_ends_when_its_core_closes() {
+    for seed in 0..16 {
+        closed_sweep(200 + seed, Duration::from_micros(seed * 150));
+    }
+}
+
 #[test]
 fn records_that_do_not_open_or_decode_are_skipped_at_start() {
     let cores: u16 = 1;

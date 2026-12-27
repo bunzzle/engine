@@ -14,7 +14,7 @@ use store::{Changes, Core, Keeper};
 
 use crate::admin::{Desk, Desks};
 use crate::clock::Clock;
-use crate::delete::sweep_queues;
+use crate::delete::{Drops, sweep_queues};
 use crate::error::Error;
 use crate::events::{self, KIND_EVENT};
 use crate::finder::Query;
@@ -123,7 +123,7 @@ pub(crate) struct Inner<T> {
     writer: RefCell<Option<Writer>>,
     writing: Cell<bool>,
     restored: u64,
-    pub(crate) dropped: Cell<u64>,
+    pub(crate) drops: Drops,
     pub(crate) delete_retries: Cell<u64>,
     pub(crate) cursored: RefCell<BTreeMap<u32, (u32, u32)>>,
     pub(crate) hook_reports: Rc<RefCell<Reports>>,
@@ -191,7 +191,7 @@ impl<T: Transport + 'static> Node<T> {
         let clock = parts.clock;
         retain_current(&mut core, &table, clock);
         let applied = Rc::new(Notify::default());
-        let (hook_reports, (config, config_done, deletions)) =
+        let (hook_reports, drops, (config, config_done, deletions)) =
             start_config(links.config, &table, &applied, &parts.keys, clock);
         let control = control.map(|(loaded, snapshot)| {
             broadcast(&config, cores, &control::Note::Snapshot(snapshot));
@@ -270,7 +270,7 @@ impl<T: Transport + 'static> Node<T> {
             writer: RefCell::new(writer),
             writing: Cell::new(false),
             restored,
-            dropped: Cell::new(0),
+            drops,
             delete_retries: Cell::new(0),
             cursored: RefCell::new(cursored),
             hook_reports,
@@ -620,6 +620,7 @@ impl<T: Transport + 'static> Node<T> {
         let inner = &self.inner;
         inner.ticker.stopped.set(true);
         inner.ticker.wake.notify();
+        inner.drops.close();
         inner.sched.close();
         inner.queues.close();
         inner.leases.close();
@@ -737,6 +738,7 @@ fn drop_deleted<T: Transport + 'static>(
             let Some(strong) = inner.upgrade() else {
                 return;
             };
+            strong.drops.begin(tenant);
             if now {
                 Node { inner: strong }.drop_tenant(tenant).await;
             } else {
@@ -842,8 +844,8 @@ async fn sweep_at_start(
     cores: u16,
 ) -> Result<Writer, Error> {
     let mut removed = Vec::new();
-    let swept = |tenant, generation| table.borrow().swept(tenant, generation);
-    let result = writer.sweep(&swept, &mut removed).await;
+    let gone = |tenant, generation| table.borrow().gone(tenant, generation);
+    let result = writer.sweep(&gone, &mut removed).await;
     for removal in removed {
         broadcast(config, cores, &control::Note::Remove(removal));
     }
@@ -922,8 +924,9 @@ fn start_config(
     applied: &Rc<Notify>,
     keys: &Rc<dyn Keys>,
     clock: Clock,
-) -> (Rc<RefCell<Reports>>, Started) {
+) -> (Rc<RefCell<Reports>>, Drops, Started) {
     let (deleting, deletions) = rt::channel();
+    let drops = Drops::new(deleting.clone());
     let table = Rc::clone(table);
     let applied = Rc::clone(applied);
     let keys = Rc::clone(keys);
@@ -946,7 +949,7 @@ fn start_config(
         tracking.borrow_mut().prune(&table.borrow(), now);
         applied.notify();
     });
-    (reports, (config, done, deletions))
+    (reports, drops, (config, done, deletions))
 }
 
 fn deleted(note: &control::Note) -> Vec<(u32, u32, bool)> {

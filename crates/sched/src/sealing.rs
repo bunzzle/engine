@@ -130,53 +130,79 @@ pub trait Keys: KeySource {
     ) -> Unwrapped<'_>;
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Holds(Rc<RefCell<BTreeMap<u32, u64>>>, Rc<Cell<u64>>);
+type Counts = Rc<RefCell<BTreeMap<u32, u64>>>;
+
+pub(crate) struct Counted {
+    counts: Counts,
+    key: u32,
+}
+
+impl Counted {
+    fn new(counts: &Counts, key: u32) -> Self {
+        *counts.borrow_mut().entry(key).or_default() += 1;
+        Self {
+            counts: Rc::clone(counts),
+            key,
+        }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let mut counts = self.counts.borrow_mut();
+        if let Some(count) = counts.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Holds {
+    days: Counts,
+    works: Counts,
+    kept: Rc<Cell<u64>>,
+}
 
 impl Holds {
-    pub(crate) fn hold(&self, day: u32) -> DayHold {
-        *self.0.borrow_mut().entry(day).or_default() += 1;
+    pub(crate) fn hold(&self, tenant: u32, day: u32) -> DayHold {
         DayHold {
-            holds: self.clone(),
-            day,
-            kept: false,
+            day: Counted::new(&self.days, day),
+            _work: self.work(tenant),
+            kept: Rc::clone(&self.kept),
         }
     }
 
+    pub(crate) fn work(&self, tenant: u32) -> Counted {
+        Counted::new(&self.works, tenant)
+    }
+
+    pub(crate) fn working(&self, tenant: u32) -> u64 {
+        self.works.borrow().get(&tenant).copied().unwrap_or(0)
+    }
+
     pub(crate) fn oldest(&self) -> Option<u32> {
-        self.0.borrow().keys().next().copied()
+        self.days.borrow().keys().next().copied()
     }
 
     pub(crate) fn kept(&self) -> u64 {
-        self.1.get()
+        self.kept.get()
     }
 }
 
 pub(crate) struct DayHold {
-    holds: Holds,
-    day: u32,
-    kept: bool,
+    day: Counted,
+    _work: Counted,
+    kept: Rc<Cell<u64>>,
 }
 
 impl DayHold {
-    pub(crate) fn keep(mut self) {
-        self.kept = true;
-        self.holds.1.set(self.holds.1.get() + 1);
-    }
-}
-
-impl Drop for DayHold {
-    fn drop(&mut self) {
-        if self.kept {
-            return;
-        }
-        let mut days = self.holds.0.borrow_mut();
-        if let Some(count) = days.get_mut(&self.day) {
-            *count -= 1;
-            if *count == 0 {
-                days.remove(&self.day);
-            }
-        }
+    pub(crate) fn keep(self) {
+        self.kept.set(self.kept.get() + 1);
+        let mut days = self.day.counts.borrow_mut();
+        *days.entry(self.day.key).or_default() += 1;
     }
 }
 
@@ -425,7 +451,7 @@ impl<T: Transport + 'static> Node<T> {
             return Err(Refusal::Tenant);
         }
         let batch = batch.map_err(|_| Refusal::Keys)?;
-        draft.hold(self.inner.holds.hold(batch.day));
+        draft.hold(self.inner.holds.hold(tenant, batch.day));
         Ok(Sealing {
             tenant,
             generation,

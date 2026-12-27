@@ -631,6 +631,18 @@ impl Spool {
         }
     }
 
+    pub fn ending(&self, id: MessageId) -> bool {
+        let table = self.inner.table.borrow();
+        let entry = table.messages.get(&(id.shard, id.key));
+        entry.is_some_and(|entry| !entry.ending.is_empty() || entry.dropping)
+    }
+
+    pub fn claimed(&self, id: MessageId) -> bool {
+        let table = self.inner.table.borrow();
+        let entry = table.messages.get(&(id.shard, id.key));
+        entry.is_some_and(|entry| !entry.claimed.is_empty())
+    }
+
     pub async fn cancel(&self, id: MessageId) -> Result<(), Error> {
         self.end(id, None, Vec::new()).await
     }

@@ -261,6 +261,7 @@ async fn send<L: Local>(
         body: &mut body,
         size: 100,
         begin: &|| true,
+        gone: &|| false,
     };
     deliver.deliver(destination, message).await
 }
@@ -682,6 +683,174 @@ fn no_transaction_starts_after_a_close_loses_unsaved_results() {
             .expect("answers");
         assert!(!mailed(&waits.next), "{:?}", commands(&waits.next));
         assert!(matches!(answers[0].answer, Answer::Later(_)), "{answers:?}");
+    });
+}
+
+#[test]
+fn a_message_of_a_gone_tenant_is_never_ended() {
+    for size in [0, 10, 3000, 300_000] {
+        let (outcomes, seen) = run(async move {
+            let seen = serve(MX1, Script::new(&["PIPELINING"]));
+            let deliver = deliverer(zone(), settings());
+            let recipient = Recipient {
+                address: "a@example.com".into(),
+                ..Recipient::default()
+            };
+            let mut body = Body::Inline(vec![b'a'; size]);
+            let message = Message {
+                envelope: &envelope(),
+                recipients: &[(0, recipient)],
+                header: HEADER,
+                body: &mut body,
+                size: 100,
+                begin: &|| true,
+                gone: &|| true,
+            };
+            let destination = destination("example.com");
+            let outcomes = deliver.deliver(&destination, message).await;
+            sleep(Duration::from_secs(60)).await;
+            (outcomes, seen)
+        });
+        assert!(commands(&seen).contains(&"DATA".into()), "size {size}");
+        assert!(seen.borrow().bodies.is_empty(), "size {size}");
+        assert_eq!(answers(&outcomes), [TEMPORARY], "size {size}");
+    }
+}
+
+fn state_of(node: &Node<ObservedDelivery>) -> Option<State> {
+    node.table().tenant(1).map(|t| t.state)
+}
+
+async fn deleted_during(script: Script) -> (Rc<RefCell<Seen>>, Option<State>, usize) {
+    let seen = serve(MX1, script);
+    let keys = Rc::new(DeliveryKeys::default());
+    let (node, running, _, _observed, _) = delivering(keys, zone()).await;
+    let sender = prepare_sender(&node).await;
+    enqueue_to(&node, &sender, &["a@example.com"]).await;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(node.sched().active(), 1);
+    node.delete_tenant(1).await.expect("delete");
+    sleep(Duration::from_secs(5)).await;
+    let during = state_of(&node);
+    sleep(Duration::from_secs(300)).await;
+    assert_eq!(state_of(&node), Some(State::Deleted));
+    let left = node.spool().messages().len();
+    node.close();
+    drop(running.stop().await);
+    (seen, during, left)
+}
+
+#[test]
+fn a_delivery_that_waits_for_the_greeting_is_not_sent_after_a_delete() {
+    run(async {
+        let mut script = Script::new(&["PIPELINING"]);
+        script.ehlo_wait = Duration::from_secs(10);
+        let (seen, during, left) = deleted_during(script).await;
+        assert!(!mailed(&seen), "{:?}", commands(&seen));
+        assert_eq!((during, left), (Some(State::Deleting), 0));
+    });
+}
+
+#[test]
+fn a_transaction_is_cut_before_its_end_after_a_delete() {
+    run(async {
+        let mut script = Script::new(&["PIPELINING"]);
+        script.go_wait = Duration::from_secs(10);
+        let (seen, during, left) = deleted_during(script).await;
+        assert!(mailed(&seen));
+        assert!(seen.borrow().bodies.is_empty(), "the message was ended");
+        assert_eq!((during, left), (Some(State::Deleting), 0));
+        assert_eq!(seen.borrow().connections, 1);
+    });
+}
+
+#[test]
+fn an_ended_message_keeps_its_tenant_deleting_until_the_reply() {
+    run(async {
+        let mut script = Script::new(&["PIPELINING"]);
+        script.done_wait = Duration::from_secs(10);
+        let (seen, during, left) = deleted_during(script).await;
+        assert_eq!(seen.borrow().bodies.len(), 1);
+        assert_eq!((during, left), (Some(State::Deleting), 0));
+        assert_eq!(seen.borrow().connections, 1);
+    });
+}
+
+#[test]
+fn a_slow_delivery_does_not_hold_the_other_mail_of_a_deleted_tenant() {
+    run(async {
+        let zone = zone();
+        zone.set("other.example", Type::Mx, mx(&[(10, "mx1.other.example")]));
+        zone.set("mx1.other.example", Type::A, a(&[MX3]));
+        let mut script = Script::new(&["PIPELINING"]);
+        script.done_wait = Duration::from_secs(100);
+        let seen = serve(MX1, script);
+        let refusing = Script::new(&["PIPELINING"]);
+        *refusing.mail.borrow_mut() = "451 4.3.0 later";
+        serve(MX3, refusing);
+        let (node, running, _, _observed, _) = delivering(Rc::default(), zone).await;
+        let sender = prepare_sender(&node).await;
+        enqueue_to(&node, &sender, &["a@example.com"]).await;
+        for _ in 0..4 {
+            enqueue_to(&node, &sender, &["a@other.example"]).await;
+        }
+        sleep(Duration::from_secs(10)).await;
+        assert_eq!(node.spool().messages().len(), 5);
+        node.delete_tenant(1).await.expect("delete");
+        sleep(Duration::from_secs(10)).await;
+        assert_eq!(node.spool().messages().len(), 1);
+        assert_eq!(state_of(&node), Some(State::Deleting));
+        sleep(Duration::from_secs(200)).await;
+        assert_eq!(node.spool().messages(), []);
+        assert_eq!(state_of(&node), Some(State::Deleted));
+        assert_eq!(seen.borrow().bodies.len(), 1);
+        node.close();
+        drop(running.stop().await);
+    });
+}
+
+#[test]
+fn a_stop_does_not_wait_for_a_slow_delivery_of_a_deleted_tenant() {
+    run(async {
+        let mut script = Script::new(&["PIPELINING"]);
+        script.done_wait = Duration::from_secs(100);
+        serve(MX1, script);
+        let (node, running, _, _observed, _) = delivering(Rc::default(), zone()).await;
+        let sender = prepare_sender(&node).await;
+        enqueue_to(&node, &sender, &["a@example.com"]).await;
+        sleep(Duration::from_secs(2)).await;
+        node.delete_tenant(1).await.expect("delete");
+        sleep(Duration::from_secs(2)).await;
+        node.close();
+        let stopped = timeout(Duration::from_secs(5), running.stop()).await;
+        assert!(stopped.is_ok(), "the stop hangs");
+    });
+}
+
+#[test]
+fn a_delete_waits_for_space_and_then_drops_the_rest_of_the_mail() {
+    run(async {
+        let refusing = Script::new(&["PIPELINING"]);
+        *refusing.mail.borrow_mut() = "451 4.3.0 later";
+        serve(MX1, refusing);
+        let (node, running, _, _observed, client) = delivering(Rc::default(), zone()).await;
+        let sender = prepare_sender(&node).await;
+        for _ in 0..40 {
+            enqueue_to(&node, &sender, &["a@example.com"]).await;
+        }
+        sleep(Duration::from_secs(10)).await;
+        node.delete_tenant(1).await.expect("delete");
+        let leases = fill(&node, &client).await;
+        sleep(Duration::from_secs(20)).await;
+        assert_ne!(node.spool().messages(), []);
+        assert_eq!(state_of(&node), Some(State::Deleting));
+        drop(leases);
+        client.checkpoint().await.expect("checkpoint");
+        sleep(Duration::from_secs(100)).await;
+        assert_eq!(node.spool().messages(), []);
+        assert_eq!(state_of(&node), Some(State::Deleted));
+        node.close();
+        drop(running.stop().await);
     });
 }
 
