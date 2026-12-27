@@ -200,6 +200,14 @@ impl Loaded {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NextIds {
+    pub dkim: u32,
+    pub access: u32,
+    pub domain: u32,
+    pub hook: u32,
+}
+
 pub struct Writer {
     changes: Changes,
     loaded: Loaded,
@@ -375,6 +383,29 @@ impl Writer {
         self.put_node(HOOK_IDS, u64::from(next)).await?;
         self.loaded.hook_next = next;
         Ok(id)
+    }
+
+    pub async fn raise_ids(&mut self, next: NextIds) -> Result<(), Error> {
+        let next = NextIds {
+            dkim: self.loaded.dkim_next.max(next.dkim),
+            access: self.loaded.access_next.max(next.access),
+            domain: self.loaded.domain_next.max(next.domain),
+            hook: self.loaded.hook_next.max(next.hook),
+        };
+        for (id, next) in [
+            (DKIM_IDS, next.dkim),
+            (ACCESS_IDS, next.access),
+            (DOMAIN_IDS, next.domain),
+            (HOOK_IDS, next.hook),
+        ] {
+            self.put_node(id, u64::from(next)).await?;
+        }
+        let loaded = &mut self.loaded;
+        loaded.dkim_next = next.dkim;
+        loaded.access_next = next.access;
+        loaded.domain_next = next.domain;
+        loaded.hook_next = next.hook;
+        Ok(())
     }
 
     pub async fn remove(&mut self, object: &Object) -> Result<Removal, Error> {

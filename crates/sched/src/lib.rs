@@ -91,7 +91,7 @@ pub use stream::{
 };
 pub use suppress::{
     Ask, Hash, Inputs, KIND_SUPPRESS, Listed, Page, Place, Raw, RawPage, Reason, SEAL_SUPPRESS,
-    SHAPE, Suppression, Suppressions, keyed_hash, retain,
+    SHAPE, Suppression, Suppressions, keyed_hash, load_suppressions, retain,
 };
 pub use system::{Done, RecordStats, Records, Restore, Saved, Unsaved};
 pub use transport::{

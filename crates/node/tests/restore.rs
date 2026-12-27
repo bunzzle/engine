@@ -1,0 +1,504 @@
+use std::cell::RefCell;
+use std::io::Cursor;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Duration;
+
+use admin::Request::{KeyList, KeyRevoke, TenantResume, TenantSuspend};
+use admin::{Code as Reply, Request};
+use control::{Access, Limits, Object, Scopes, State, Tenant};
+use crypto::Code;
+use keys::{Vault, set_recovery};
+use node::backup::{
+    Head, Kind, Numbers, Part, Records, Sealer, Unusable, encode_objects, encode_suppressions,
+};
+use node::restore::{Contents, build, living_keys, origin, read_records, settle};
+use rt::sim::{Config, Disk, SimDriver};
+use rt::{Runtime, sleep};
+use sched::{Answer, Answered, Attempt, EventBody, EventKind, Raw, Transport};
+use store::{LAST_BOOT, Setup};
+
+use crate::backup::{DIR, backup, bytes, code, extra, filled, key};
+use crate::boot::{
+    API, CORES, KEYS, Keeping, OPTIONS, PATH, UID, ask, booted_with, config_with, created, delete,
+    dns_up, exchange, post, recipient, scrape, serving, settled, stopped, tenant_is,
+};
+
+const SETUP: Setup = Setup {
+    cores: CORES,
+    credits: 4,
+    reserve: 4,
+    flush: 1,
+};
+
+struct Telling;
+
+impl Transport for Telling {
+    async fn send(&self, attempt: Attempt) -> Vec<Answered> {
+        let prepared = match attempt.outgoing.prepare().await {
+            Ok(prepared) => prepared,
+            Err(fault) => return fault.answers(&attempt.recipients),
+        };
+        let answered = attempt.recipients.iter().map(|claimed| {
+            let body = EventBody {
+                kind: EventKind::Delivered,
+                time: rt::wall_ms(),
+                address: b"bob@example.com".to_vec(),
+                reply: b"250 ok".to_vec(),
+                attempts: 1,
+                class: 0,
+            };
+            let event = prepared
+                .opener
+                .event(claimed.recipient, claimed.stamp, &body);
+            Answered {
+                recipient: claimed.recipient,
+                answer: Answer::Delivered,
+                reply: Vec::new(),
+                event: Some(event.expect("event")),
+                bounced: None,
+            }
+        });
+        answered.collect()
+    }
+}
+
+type Bytes = Cursor<Vec<u8>>;
+
+fn contents(bytes: &[u8], code: &Code) -> Result<Contents<Bytes>, Unusable> {
+    Contents::read(Cursor::new(bytes.to_vec()), bytes.len() as u64, code)
+}
+
+fn found(bytes: &[u8], code: &Code, backup: &Head) -> Result<(u64, Records), String> {
+    read_records(bytes, bytes.len() as u64, code, backup)
+}
+
+fn empty(seed: u64) -> Rc<SimDriver> {
+    let driver = Rc::new(SimDriver::new(seed, Config::default()));
+    driver.set_uid(UID);
+    driver
+}
+
+async fn restored(
+    backup: Vec<u8>,
+    records: Option<Vec<u8>>,
+    code: &Code,
+    keep: bool,
+) -> Result<String, String> {
+    let mut contents = contents(&backup, code).map_err(|e| e.to_string())?;
+    let records = match records {
+        Some(records) => Some(found(&records, code, contents.head())?),
+        None => None,
+    };
+    let settled = settle(&contents, records.as_ref(), keep);
+    let keys = living_keys(&contents, &settled);
+    let day = u32::try_from(rt::wall_ms() / 86_400_000).expect("day");
+    let vault = Vault::restore(Path::new(KEYS), day, keys)
+        .await
+        .map_err(|e| e.to_string())?;
+    let from = (&mut contents, code);
+    build(Path::new(PATH), &OPTIONS, SETUP, from, &settled).await?;
+    let lock = code.lock().expect("lock");
+    let set = set_recovery(Path::new(KEYS), &lock).await;
+    set.map_err(|e| e.to_string())?;
+    vault.finish().await.map_err(|e| e.to_string())?;
+    Ok(settled.report)
+}
+
+struct Lost {
+    code: Rc<Code>,
+    backup: Vec<u8>,
+    records: Vec<u8>,
+    suppressed: Vec<String>,
+    hooks: u32,
+}
+
+fn lost(seed: u64) -> Lost {
+    let driver = created(seed);
+    let (code, lock) = code();
+    let kept = Rc::new(RefCell::new(None));
+    let (control, out) = (Rc::clone(&driver), Rc::clone(&kept));
+    let node = booted_with(&driver, config_with(7, &extra(DIR)), CORES, || Keeping);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        set_recovery(Path::new(KEYS), &lock).await.expect("set");
+        let hooks = filled().await;
+        assert_eq!(ask(Request::Backup).await.0, Reply::Ok);
+        let backup = bytes(&control.crash(), Kind::Backup);
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(ask(KeyRevoke { tenant: 5, id: 1 }).await.0, Reply::Ok);
+        assert_eq!(ask(TenantSuspend(6)).await.0, Reply::Ok);
+        let deleted = ask(delete(6, Some("example.net"))).await;
+        assert_eq!(deleted.0, Reply::Ok, "{}", deleted.1);
+        let records = bytes(&control.crash(), Kind::Records);
+        let suppressed = settled(5, 60).await;
+        *out.borrow_mut() = Some((backup, records, suppressed, hooks));
+    });
+    stopped(&driver, node);
+    let (backup, records, suppressed, hooks) = kept.take().expect("filled");
+    Lost {
+        code: Rc::new(code),
+        backup,
+        records,
+        suppressed,
+        hooks,
+    }
+}
+
+fn running(disk: Disk, seed: u64) -> Rc<SimDriver> {
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), disk));
+    driver.set_uid(UID);
+    driver
+}
+
+async fn hook(secret: &str, method: &str, path: &str, body: &str) -> String {
+    let request = format!(
+        "{method} /v1/webhooks{path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+         Authorization: Bearer {secret}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    exchange(API, &request).await
+}
+
+async fn retried() -> u64 {
+    let request = "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let metrics = scrape(request).await;
+    metrics
+        .lines()
+        .filter(|line| line.starts_with("bunzzle_webhook_retried_total"))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+#[test]
+fn a_restored_node_is_quiet_and_goes_on_with_new_numbers() {
+    let lost = lost(201);
+    let old = backup(&lost.backup, &lost.code);
+    let driver = empty(202);
+    let (from, records) = (lost.backup.clone(), lost.records.clone());
+    let code = Rc::clone(&lost.code);
+    let report = Runtime::new(driver.clone())
+        .block_on(async move { restored(from, Some(records), &code, false).await })
+        .expect("restored");
+    for line in [
+        "tenant 5 active -> suspended, domains 1, webhooks 1, suppressed addresses 60",
+        "tenant 6 active -> deleted (deleted in the recovery records)",
+        "webhook 1 of tenant 5 -> paused",
+    ] {
+        assert!(report.lines().any(|l| l == line), "{line} in {report}");
+    }
+
+    let driver = running(driver.crash(), 203);
+    let control = Rc::clone(&driver);
+    let node = booted_with(&driver, config_with(7, &extra(DIR)), CORES, || Telling);
+    let code = Rc::clone(&lost.code);
+    let (hooks, suppressed) = (lost.hooks, lost.suppressed);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        drop(dns_up().await);
+        for (id, state) in [(5, "suspended"), (6, "deleted"), (7, "deleted")] {
+            tenant_is(id, state).await;
+        }
+        assert_eq!(ask(TenantResume(6)).await.0, Reply::Refused);
+        assert_eq!(ask(TenantResume(5)).await.0, Reply::Ok);
+        assert_eq!(settled(5, 60).await, suppressed);
+        let keys = KeyList { tenant: 5, from: 0 };
+        assert_eq!(ask(keys).await, (Reply::Ok, String::new()));
+
+        let (sender, token) = key(5, false).await;
+        let (_, owner) = key(5, true).await;
+        assert!(sender >= hooks + (1 << 20));
+        let shown = hook(&owner, "GET", "", "").await;
+        assert!(shown.contains("\"state\":\"paused\""), "{shown}");
+        let sent = post(&token, "ann@example.org", &[recipient(5, 3)]).await;
+        assert!(sent.contains("suppressed"), "{sent}");
+        let sent = post(&token, "ann@example.org", &[recipient(5, 99)]).await;
+        assert!(sent.starts_with("HTTP/1.1 200 "), "{sent}");
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!(retried().await, 0);
+        let id = shown.split("\"id\":\"").nth(1).expect("id");
+        let path = format!("/{}", id.split('"').next().expect("id"));
+        let active = hook(&owner, "PATCH", &path, r#"{"enabled":true}"#).await;
+        assert!(active.starts_with("HTTP/1.1 200 "), "{active}");
+        let mut waited = 0;
+        while retried().await == 0 {
+            waited += 1;
+            assert!(waited < 600, "the webhook missed the events before it");
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        assert_eq!(ask(Request::Backup).await.0, Reply::Ok);
+        let new = backup(&bytes(&control.crash(), Kind::Backup), &code);
+        assert_eq!(new.head.installation, old.head.installation);
+        assert!(new.numbers.boot > old.numbers.boot + (1 << 16));
+        assert!(new.numbers.sequence > old.numbers.sequence + (1 << 40));
+        for (new, old) in [
+            (new.numbers.dkim_next, old.numbers.dkim_next),
+            (new.numbers.domain_next, old.numbers.domain_next),
+            (new.numbers.hook_next, old.numbers.hook_next),
+        ] {
+            assert_eq!(new, old + (1 << 20));
+        }
+        assert!(new.keys.tenants.keys().eq(&[5]));
+        assert_eq!(new.keys.naming.expose(), old.keys.naming.expose());
+        assert_eq!(new.keys.system.expose(), old.keys.system.expose());
+    });
+    stopped(&driver, node);
+}
+
+#[test]
+fn a_restore_with_a_failed_sync_is_never_reported_as_done() {
+    let lost = lost(204);
+    let (mut refused, mut whole) = (0, 0);
+    for fail in 1..400 {
+        let driver = empty(300 + fail);
+        driver.fail_sync(fail);
+        let (from, records) = (lost.backup.clone(), lost.records.clone());
+        let code = Rc::clone(&lost.code);
+        let result = Runtime::new(driver.clone())
+            .block_on(async move { restored(from, Some(records), &code, false).await });
+        if result.is_err() {
+            refused += 1;
+            let opened = Runtime::new(running(driver.crash(), 1))
+                .block_on(async { Vault::open(Path::new(KEYS)).await.map(drop) });
+            assert!(opened.is_err(), "sync {fail}: {result:?}");
+            continue;
+        }
+        whole += 1;
+        if driver.syncs() < fail {
+            break;
+        }
+    }
+    println!("{refused} refused, {whole} whole");
+    assert!(refused > 10 && whole == 1, "{refused} {whole}");
+}
+
+fn tenant(id: u32, generation: u32, state: State) -> Object {
+    Object::Tenant(Tenant {
+        id,
+        generation,
+        state,
+        default_pool: 1,
+        pools: vec![1],
+        limits: Limits::default(),
+    })
+}
+
+fn access(id: u32, tenant: u32) -> Object {
+    Object::Access(Access {
+        id,
+        tenant,
+        generation: 1,
+        hash: [u8::try_from(id).expect("small"); 32],
+        scopes: Scopes {
+            api: true,
+            ..Scopes::default()
+        },
+        pool: 0,
+    })
+}
+
+fn sealed(code: &Code, kind: Kind, installation: u64, time: u64) -> Sealer {
+    let lock = code.lock().expect("lock");
+    let head = Head {
+        kind,
+        installation,
+        lock: lock.id(),
+        time,
+        node: 7,
+        shards: 256,
+    };
+    Sealer::new(&head, lock)
+}
+
+fn records(code: &Code, installation: u64, time: u64, records: &Records) -> Vec<u8> {
+    let mut sealer = sealed(code, Kind::Records, installation, time);
+    for (part, clear) in records.encode() {
+        sealer.part(part, &clear).expect("part");
+    }
+    sealer.finish()
+}
+
+const NUMBERS: Numbers = Numbers {
+    sequence: 1 << 40,
+    boot: 9,
+    dkim_next: 1,
+    access_next: 1,
+    domain_next: 1,
+    hook_next: 1,
+};
+
+fn made(code: &Code, objects: Vec<Object>, suppressed: &[Raw]) -> (Vec<u8>, u64) {
+    let driver = empty(9);
+    let lock = code.lock().expect("lock");
+    let (naming, page) = Runtime::new(driver).block_on(async move {
+        let mut vault = Vault::init(Path::new(KEYS), 20_000).await.expect("init");
+        for tenant in 1..=4 {
+            vault.create(tenant, 1, 30).expect("create");
+        }
+        vault.flush().await.expect("save");
+        let page = vault.export(&lock, 0).expect("export");
+        (control::naming_check(vault.naming().expose()), page)
+    });
+    let mut sealer = sealed(code, Kind::Backup, naming, 1_000);
+    sealer.sealed(Part::Keys, &page.sealed).expect("keys");
+    for chunk in encode_objects(objects) {
+        sealer.part(Part::Objects, &chunk).expect("objects");
+    }
+    if !suppressed.is_empty() {
+        let clear = encode_suppressions(suppressed);
+        sealer.part(Part::Suppressions, &clear).expect("part");
+    }
+    let numbers = NUMBERS.encode();
+    sealer.part(Part::Numbers, &numbers).expect("numbers");
+    (sealer.finish(), naming)
+}
+
+fn fates(report: &str) -> Vec<(&str, &str)> {
+    let lines = report.lines().filter_map(|line| line.split_once(" -> "));
+    lines
+        .map(|(what, fate)| {
+            let short = what.split(',').next().expect("name");
+            (short, fate.split(',').next().expect("fate"))
+        })
+        .collect()
+}
+
+#[test]
+fn the_records_decide_what_comes_back() {
+    let (code, _) = code();
+    let objects = vec![
+        tenant(1, 1, State::Active),
+        tenant(2, 1, State::Suspended),
+        tenant(3, 1, State::Active),
+        tenant(4, 2, State::Active),
+        tenant(5, 1, State::Active),
+        access(11, 1),
+        access(12, 1),
+        access(13, 1),
+        access(14, 2),
+        access(15, 5),
+    ];
+    let (bytes, naming) = made(&code, objects, &[]);
+    let contents = contents(&bytes, &code).expect("contents");
+    let mut later = Records::default();
+    later.deleted.extend([(2, 1), (3, 0), (9, 4)]);
+    later.access.extend([
+        (11, [11; 32]),
+        (12, [99; 32]),
+        (14, [14; 32]),
+        (20, [1; 32]),
+    ]);
+    let later = records(&code, naming, 1_000, &later);
+    let later = found(&later, &code, contents.head()).expect("records");
+
+    let tenants = [
+        ("tenant 1 active", "suspended"),
+        (
+            "tenant 2 suspended",
+            "deleted (deleted in the recovery records)",
+        ),
+        ("tenant 3 active", "suspended"),
+        ("tenant 4 active", "deleted (without keys in the backup)"),
+        ("tenant 5 active", "deleted (without keys in the backup)"),
+        (
+            "tenant 9 not in the backup",
+            "deleted (deleted in the recovery records)",
+        ),
+    ];
+    let gone = "revoked in the recovery records";
+    for (keep, fate) in [(false, "disabled"), (true, "kept")] {
+        let settled = settle(&contents, Some(&later), keep);
+        let keys = [
+            ("access key 11 of tenant 1", fate),
+            ("access key 12 of tenant 1", gone),
+            ("access key 13 of tenant 1", gone),
+        ];
+        assert_eq!(fates(&settled.report), [&tenants[..], &keys].concat());
+        let made = "access keys made after the backup: 1, not restored";
+        assert!(settled.report.contains(made), "{}", settled.report);
+        assert!(living_keys(&contents, &settled).tenants.keys().eq(&[1, 3]));
+    }
+
+    let settled = settle(&contents, None, true);
+    let fates = fates(&settled.report);
+    assert_eq!(fates[1], ("tenant 2 suspended", "suspended"));
+    let keys: Vec<_> = fates
+        .iter()
+        .filter(|(what, _)| what.contains("key"))
+        .collect();
+    assert_eq!(keys.len(), 4);
+    assert!(keys.iter().all(|(_, fate)| *fate == "disabled"), "{keys:?}");
+    assert!(settled.report.contains("records not used"));
+}
+
+#[test]
+fn records_that_do_not_belong_to_the_backup_are_refused() {
+    let (code, _) = code();
+    let (bytes, naming) = made(&code, Vec::new(), &[]);
+    let contents = contents(&bytes, &code).expect("contents");
+    let head = contents.head();
+    let list = Records::default();
+    let refused = |bytes: &[u8]| found(bytes, &code, head).expect_err("refused");
+    assert!(found(&records(&code, naming, 1_000, &list), &code, head).is_ok());
+    assert!(refused(&records(&code, naming, 999, &list)).contains("older than the backup"));
+    assert!(refused(&records(&code, naming + 1, 1_000, &list)).contains("another installation"));
+    let (other, _) = self::code();
+    let foreign = records(&other, naming, 1_000, &list);
+    refused(&foreign);
+    assert!(found(&foreign, &other, head).is_ok());
+    refused(&bytes);
+    let mut changed = records(&code, naming, 1_000, &list);
+    changed[40] ^= 1;
+    refused(&changed);
+    assert!(contents_of(&foreign, &other).is_err());
+}
+
+fn contents_of(bytes: &[u8], code: &Code) -> Result<(), Unusable> {
+    contents(bytes, code).map(drop)
+}
+
+#[test]
+fn a_backup_with_the_keys_of_another_installation_is_refused() {
+    let (code, _) = code();
+    let (bytes, naming) = made(&code, Vec::new(), &[]);
+    assert!(contents_of(&bytes, &code).is_ok());
+    let mut head = Head::decode(&bytes).expect("head");
+    head.installation = naming + 1;
+    let lock = || code.lock().expect("lock");
+    let mut sealer = Sealer::new(&head, lock());
+    let opened = node::backup::Parts::open(&bytes[..], bytes.len() as u64, Kind::Backup, &lock());
+    let (_, mut parts) = opened.expect("open");
+    while let Some((part, sealed)) = parts.part().expect("part") {
+        sealer.sealed(part, &sealed).expect("copy");
+    }
+    let refused = contents_of(&sealer.finish(), &code);
+    assert!(matches!(refused, Err(Unusable::Changed)));
+}
+
+#[test]
+fn numbers_never_go_back_when_the_clock_does() {
+    let numbers = Numbers {
+        sequence: 1 << 61,
+        boot: 1_900_000_000,
+        ..NUMBERS
+    };
+    let slow = origin(1_700_000_000_000, &numbers).expect("origin");
+    assert_eq!(slow.boot, 1_900_000_000 + (1 << 16));
+    assert_eq!(slow.sequence, (1 << 61) + (1 << 40));
+    let now = 1_800_000_000_000;
+    let normal = origin(now, &NUMBERS).expect("origin");
+    assert_eq!(normal.boot, 1_800_000_000);
+    assert_eq!(normal.sequence, now << 20);
+    let last = Numbers {
+        boot: LAST_BOOT - (1 << 16),
+        ..NUMBERS
+    };
+    assert_eq!(origin(now, &last).expect("last").boot, LAST_BOOT);
+    let over = Numbers {
+        boot: LAST_BOOT - (1 << 16) + 1,
+        ..NUMBERS
+    };
+    assert_eq!(origin(now, &over), None);
+}

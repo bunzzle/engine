@@ -60,7 +60,21 @@ pub struct Core {
     pub ids: Ids,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub boot: u32,
+    pub sequence: u64,
+}
+
 pub async fn boot(path: impl AsRef<Path>, setup: Setup) -> Result<Booted, Error> {
+    boot_from(path, setup, None).await
+}
+
+pub async fn boot_from(
+    path: impl AsRef<Path>,
+    setup: Setup,
+    origin: Option<Origin>,
+) -> Result<Booted, Error> {
     let mut data = DataFile::open(path).await?;
     let superblock = *data.superblock();
     let shards = superblock.shards();
@@ -76,9 +90,19 @@ pub async fn boot(path: impl AsRef<Path>, setup: Setup) -> Result<Booted, Error>
         return Err(Error::Config("reserves leave no region for intake"));
     }
     let loaded = load(&data, setup.reserve).await?;
-    let recovered = recover(&data, loaded.position, loaded.state).await?;
+    let mut recovered = recover(&data, loaded.position, loaded.state).await?;
+    let boot = match origin {
+        Some(origin) => {
+            let written = recovered.state.record_sequence > 1;
+            if superblock.boot() != 0 || written || origin.sequence == 0 {
+                return Err(Error::Invalid("origin"));
+            }
+            recovered.state.record_sequence = origin.sequence;
+            data.boot_at(origin.boot).await?
+        }
+        None => data.next_boot().await?,
+    };
     let durable = recovered.state.record_sequence.saturating_sub(1);
-    let boot = data.next_boot().await?;
     let (mut committer, client) = Committer::new(data, recovered.journal, recovered.state);
     let parts: Arc<[Part]> = loaded.parts.into();
     let entries: Arc<[Entry]> = recovered.entries.into();

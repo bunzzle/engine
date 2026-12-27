@@ -11,7 +11,7 @@ use crate::check::read_config;
 const MIB: u64 = 1 << 20;
 const REGION: u64 = 64 * MIB;
 const JOURNAL: u64 = 64 * MIB;
-const SHARDS: u32 = 256;
+pub(crate) const SHARDS: u32 = 256;
 const OPEN_PER_CORE: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,7 +43,7 @@ pub fn create(config: &Path, size: &str) -> Result<Created, String> {
     })
 }
 
-fn layout(setup: &Setup, size: u64) -> Result<Options, String> {
+pub(crate) fn layout(setup: &Setup, size: u64) -> Result<Options, String> {
     const { assert!(SHARDS <= MAX_SHARDS) };
     let cores = setup.cores;
     if u32::from(cores) > SHARDS {

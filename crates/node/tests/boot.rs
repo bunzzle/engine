@@ -23,7 +23,7 @@ use tls::{Certs, Clock as TlsClock, Stream, simulated};
 
 use crate::packets;
 
-const PATH: &str = "/data/store";
+pub(crate) const PATH: &str = "/data/store";
 pub(crate) const KEYS: &str = "/keys";
 const SOCKET: &str = "/run/keys.sock";
 pub(crate) const UID: u32 = 1000;
@@ -35,7 +35,7 @@ const METRICS: &str = "127.0.0.1:9464";
 pub(crate) const ADMIN: &str = "/run/admin.sock";
 pub(crate) const WAIT: Duration = Duration::from_secs(5);
 const STOPS_IN: Duration = Duration::from_secs(30);
-const OPTIONS: Options = Options {
+pub(crate) const OPTIONS: Options = Options {
     journal_size: 8 * SLOT_SIZE,
     region_size: 8 * SLOT_SIZE,
     region_count: 96,
@@ -309,7 +309,7 @@ async fn health() -> String {
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
-async fn scrape(request: &str) -> String {
+pub(crate) async fn scrape(request: &str) -> String {
     exchange(METRICS, request).await
 }
 

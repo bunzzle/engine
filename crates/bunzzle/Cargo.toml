@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 admin = { path = "../admin" }
 crypto = { path = "../crypto" }
+http = { path = "../http" }
 keys = { path = "../keys" }
 node = { path = "../node" }
 rt = { path = "../rt" }
@@ -20,6 +21,11 @@ dkim = { path = "../dkim" }
 
 [[test]]
 name = "install"
+harness = false
+test = false
+
+[[test]]
+name = "restore"
 harness = false
 test = false
 

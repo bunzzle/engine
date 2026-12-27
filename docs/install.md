@@ -154,6 +154,51 @@ When `tenant delete` or `key revoke` prints a warning about the recovery records
 
 To replace the recovery code, run `bunzzle keys recovery` again and make a new backup at once. Older copies open only with the older code, so keep that code as long as you keep them. If somebody else has both a copy and its code, also replace the access keys, the webhook secrets and the domains' signing keys.
 
+## Restore after a loss
+
+When the data file or `/var/lib/bunzzle-keys` is lost or damaged, build both again from the backup. One cannot be repaired without the other. A restore never changes an existing data file or existing keys.
+
+| Data | After the restore |
+|---|---|
+| Tenants | Suspended until you resume them |
+| Tenants deleted before the last `records` file | Stay deleted |
+| Access keys | Disabled, make new ones |
+| Webhooks | Paused, each tenant turns them on again |
+| Pools, domains and signing keys | As in the backup, so the DNS records stay valid |
+| Suppressed addresses | Blocked as in the backup |
+| Waiting mail, events, search and idempotency keys | Lost |
+
+Make sure that the old server cannot start again: two servers with the same `id` must never run. On the new server, do steps 1 to 3 with the same `id` in `[node]`, and leave out step 4. On the same server, stop both services and move the old data file and the files in `/var/lib/bunzzle-keys` away.
+
+Copy the newest `backup` and the newest `records` into one directory, for example `/root/bunzzle-backup`. See what a restore would do. This changes nothing:
+
+```sh
+sudo bunzzle restore preview /root/bunzzle-backup
+```
+
+Check the two times at the top. The restore knows only the deletions and revocations that happened before the time of `records`. Then restore with the size of the new data file:
+
+```sh
+sudo bunzzle restore run /etc/bunzzle/bunzzle.toml 20GiB /var/lib/bunzzle-keys /root/bunzzle-backup
+```
+
+If the restore is interrupted, run the same command again. The services do not start from an unfinished restore. The recovery code stays the same.
+
+Start the services as in step 5. Then:
+
+1. Delete the tenants that you deleted after the time of `records`.
+2. For each other tenant, run `tenant resume` and make new access keys with `key create`.
+3. Ask each tenant to turn its webhooks on: `PATCH /v1/webhooks/{id}` with `{"enabled":true}`.
+4. Run `backup` and start the timer as in step 8.
+
+**Without `records`.** The restore refuses to start when `records` is missing, damaged or older than `backup`. Look for a newer copy first. If there is none, add `without-records` at the end of both commands. A tenant that was deleted after the backup then comes back suspended, with its settings and keys, so delete it again.
+
+**Keep the access keys.** Add `keep-access-keys` only when you are sure that no key was revoked and no tenant was deleted after the time of `records`, for example after a planned move. The engine cannot check this, so the command asks you to type it. Otherwise a revoked key works again.
+
+**Planned move.** Waiting mail is not in the backup. Stop sending, wait until `queue list` shows no waiting mail, run `backup`, and stop both services before you copy the two files.
+
+Never put back an old copy of `/var/lib/bunzzle` or `/var/lib/bunzzle-keys`. Deleted tenants and revoked keys would return, and mail could be sent twice.
+
 ## Renew the certificate
 
 Install the new files as in step 3, then load them without a restart:

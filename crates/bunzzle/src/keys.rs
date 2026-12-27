@@ -77,7 +77,7 @@ pub async fn bind(socket: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-fn harden() -> Result<(), String> {
+pub fn harden() -> Result<(), String> {
     sys::process::private_umask();
     sys::process::no_core_dumps().map_err(|e| format!("cannot turn off core dumps: {e}"))?;
     if let Err(e) = sys::process::lock_memory() {

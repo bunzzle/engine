@@ -5,8 +5,9 @@ use std::time::Duration;
 use rt::sim::{Config, Disk, Faults, SimDriver, check};
 use rt::{JoinHandle, Runtime, sleep, spawn};
 use store::{
-    CONTROL_BOOT, CONTROL_KINDS, Client, Committer, DataFile, Ids, LAST_BOOT, Options, SLOT_SIZE,
-    Setup, boot, control_key, is_control, load, message_key, next_boot, recover, split_key,
+    Batch, CONTROL_BOOT, CONTROL_KINDS, Change, Client, Committer, DataFile, Delivery, Error,
+    HEAD_ITEM, Ids, LAST_BOOT, Op, Options, Origin, SLOT_SIZE, Setup, Shards, boot, boot_from,
+    control_key, is_control, load, message_key, next_boot, recover, split_key,
 };
 
 const PATH: &str = "/data/store";
@@ -112,6 +113,63 @@ fn every_start_takes_a_new_boot() {
             drop(committer.await);
             assert_eq!(stored_boot().await, expected);
         }
+    });
+}
+
+fn batch() -> Batch {
+    let change = Change::Put(Delivery {
+        status: 0,
+        attempts: 0,
+        due: 0,
+    });
+    Batch {
+        shard: 0,
+        message: control_key(1, 1),
+        tenant: 3,
+        ops: vec![Op {
+            item: HEAD_ITEM,
+            change,
+            clear: vec![7; 48],
+            bodies: Vec::new(),
+            sealed: Vec::new(),
+        }],
+    }
+}
+
+#[test]
+fn only_a_new_file_can_start_from_given_numbers() {
+    let driver = Rc::new(SimDriver::with_disk(2, Config::default(), created(2)));
+    let origin = |boot, sequence| Some(Origin { boot, sequence });
+    Runtime::new(driver.clone()).block_on(async move {
+        let refused = async |boot, sequence| {
+            let result = boot_from(PATH, SETUP, origin(boot, sequence)).await;
+            assert!(matches!(result, Err(Error::Invalid(_))), "{boot}");
+        };
+        refused(0, 5).await;
+        refused(LAST_BOOT + 1, 5).await;
+        refused(700, 0).await;
+        assert_eq!(stored_boot().await, 0);
+        let sequence = 1 << 50;
+        for (written, from) in [(0, origin(700, sequence)), (1, None), (2, None)] {
+            let booted = boot_from(PATH, SETUP, from).await.expect("boot");
+            let committer = spawn(booted.committer.run());
+            for start in booted.starts {
+                let core = start.open().await.expect("open");
+                assert_eq!(core.durable, sequence - 1 + written);
+                let shard = core.shards[0];
+                let (shards, changes) = Shards::new(core);
+                let owner = spawn(shards.run());
+                if shard == 0 {
+                    changes.apply(batch()).await.expect("apply");
+                }
+                changes.close();
+                drop(owner.await);
+            }
+            drop(booted.client);
+            drop(committer.await);
+            refused(900, sequence).await;
+        }
+        assert_eq!(stored_boot().await, 702);
     });
 }
 

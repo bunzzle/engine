@@ -737,7 +737,7 @@ fn either(reply: Result<Reply, Reply>) -> Reply {
     }
 }
 
-fn scope_list(scopes: Scopes) -> String {
+pub(crate) fn scope_list(scopes: Scopes) -> String {
     let mut names = Vec::new();
     if scopes.smtp {
         names.push("smtp");
@@ -855,7 +855,7 @@ fn verb(to: State) -> &'static str {
     }
 }
 
-fn state(state: State) -> &'static str {
+pub(crate) fn state(state: State) -> &'static str {
     match state {
         State::Active => "active",
         State::Suspended => "suspended",
