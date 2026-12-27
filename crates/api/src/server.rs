@@ -11,7 +11,7 @@ use std::time::Duration;
 use control::{Grant, Scope};
 use crypto::Secret;
 use http::{Event, Framing, Limits, Phase, Request, Response, Server, Status, Timeouts};
-use intake::{Conn, End, Guard, Refused, Slot};
+use intake::{Conn, End, Guard, Refused, Slot, Stopping};
 use rt::{Instant, TcpStream, now, timeout};
 use sched::{CONTROL_SHARD, Node, Transport};
 use tls::Acceptor;
@@ -97,6 +97,7 @@ pub(crate) async fn connection<T: Transport + 'static>(
     io: TcpStream,
     ip: IpAddr,
     shard: usize,
+    stopping: Stopping,
 ) -> End {
     let Ok(net) = context.guard.open(ip).await else {
         let _ = io.shutdown().await;
@@ -104,10 +105,14 @@ pub(crate) async fn connection<T: Transport + 'static>(
     };
     let handshake = context.config.timeouts.handshake;
     let conn = match &port.acceptor {
-        Some(acceptor) => match timeout(handshake, acceptor.accept(io)).await {
-            Ok(Ok(stream)) => Conn::tls(stream),
-            _ => return End::Tls,
-        },
+        Some(acceptor) => {
+            let accepted = timeout(handshake, acceptor.accept(io));
+            match stopping.unless(true, accepted).await {
+                Some(Ok(Ok(stream))) => Conn::tls(stream),
+                Some(_) => return End::Tls,
+                None => return End::Closed,
+            }
+        }
         None => Conn::plain(io),
     };
     let mut session = Session {
@@ -122,6 +127,7 @@ pub(crate) async fn connection<T: Transport + 'static>(
         head: now(),
         last: now(),
         body: None,
+        stopping,
     };
     let end = session.run().await;
     if let Some(conn) = session.conn.as_mut() {
@@ -175,6 +181,7 @@ struct Session<'a, T> {
     head: Instant,
     last: Instant,
     body: Option<(Instant, u64)>,
+    stopping: Stopping,
 }
 
 enum Piece {
@@ -197,7 +204,7 @@ impl<T: Transport + 'static> Session<'_, T> {
                     }
                     Event::Body(_) | Event::End => continue,
                 };
-                self.respond(route, &response);
+                self.respond(route, response);
             }
             if let Err(end) = self.flush().await {
                 return end;
@@ -211,9 +218,12 @@ impl<T: Transport + 'static> Session<'_, T> {
         }
     }
 
-    fn respond(&mut self, route: Route, response: &Response) {
+    fn respond(&mut self, route: Route, mut response: Response) {
+        if self.stopping.get() {
+            response = response.close();
+        }
         let clock = self.context.node.sched().clock().now();
-        self.server.respond(response, clock);
+        self.server.respond(&response, clock);
         let key = (route, response.status().code());
         *self
             .context
@@ -257,11 +267,16 @@ impl<T: Transport + 'static> Session<'_, T> {
         let wait = self.deadline().saturating_duration_since(now());
         let conn = self.conn.as_mut().ok_or(End::Io)?;
         let mut input = Vec::new();
-        match timeout(wait, conn.read(&mut input)).await {
+        let read = timeout(wait, conn.read(&mut input));
+        let Some(read) = self.stopping.unless(self.server.waiting(), read).await else {
+            conn.end_reads();
+            return Err(End::Closed);
+        };
+        match read {
             Err(_) => {
                 if phase != Phase::Idle {
                     let response = Problem::framing(Status::REQUEST_TIMEOUT).response(&id());
-                    self.respond(Route::Other, &response);
+                    self.respond(Route::Other, response);
                     let _ = timeout(Duration::from_secs(1), self.flush()).await;
                 }
                 Err(End::Timeout)

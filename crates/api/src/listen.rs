@@ -110,9 +110,16 @@ pub fn start<T: Transport + 'static>(
                 loopback: socket.loopback,
             });
             let context = Rc::clone(&context);
-            Listener::start(socket.socket, guard.clone(), drain, move |io, ip, count| {
-                connection(Rc::clone(&context), Rc::clone(&port), io, ip, count)
-            })
+            let guard = guard.clone();
+            Listener::start(
+                socket.socket,
+                guard,
+                drain,
+                move |io, ip, count, stopping| {
+                    let (context, port) = (Rc::clone(&context), Rc::clone(&port));
+                    connection(context, port, io, ip, count, stopping)
+                },
+            )
         })
         .collect();
     Api {

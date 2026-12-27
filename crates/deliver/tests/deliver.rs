@@ -260,7 +260,7 @@ async fn send<L: Local>(
         header: HEADER,
         body: &mut body,
         size: 100,
-        stopped: &|| false,
+        begin: &|| true,
     };
     deliver.deliver(destination, message).await
 }
@@ -682,6 +682,90 @@ fn no_transaction_starts_after_a_close_loses_unsaved_results() {
             .expect("answers");
         assert!(!mailed(&waits.next), "{:?}", commands(&waits.next));
         assert!(matches!(answers[0].answer, Answer::Later(_)), "{answers:?}");
+    });
+}
+
+async fn drained(node: &Node<ObservedDelivery>) -> Duration {
+    let started = now();
+    node.sched().drain().await;
+    assert_eq!(node.sched().active(), 0);
+    now().saturating_duration_since(started)
+}
+
+#[test]
+fn a_drain_finishes_an_open_transaction_and_saves_its_result() {
+    run(async {
+        let mut script = Script::new(&["PIPELINING"]);
+        script.done_wait = Duration::from_secs(10);
+        let seen = serve(MX1, script);
+        let (node, running, _, mut observed, _) = delivering(Rc::default(), zone()).await;
+        enqueue_delivery(&node).await;
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(seen.borrow().bodies.len(), 1);
+        let waited = drained(&node).await;
+        assert!(
+            waited > Duration::from_secs(7) && waited < Duration::from_secs(10),
+            "{waited:?}"
+        );
+        let answers = observed.recv().await.expect("answers");
+        assert!(answers.iter().all(|a| a.answer == Answer::Delivered));
+        assert_eq!(node.spool().messages(), []);
+        assert_eq!(seen.borrow().bodies.len(), 1);
+        node.close();
+        drop(running.stop().await);
+    });
+}
+
+#[test]
+fn a_retry_due_during_a_drain_does_not_hold_it() {
+    run(async {
+        let zone = zone();
+        zone.set("other.example", Type::Mx, mx(&[(10, "mx1.other.example")]));
+        zone.set("mx1.other.example", Type::A, a(&[MX3]));
+        let mut script = Script::new(&["PIPELINING"]);
+        script.done_wait = Duration::from_secs(100);
+        let seen = serve(MX1, script);
+        let refusing = Script::new(&["PIPELINING"]);
+        *refusing.mail.borrow_mut() = "451 4.3.0 later";
+        let refused = serve(MX3, refusing);
+        let (node, running, _, _observed, _) = delivering(Rc::default(), zone).await;
+        let sender = prepare_sender(&node).await;
+        enqueue_to(&node, &sender, &["a@other.example"]).await;
+        enqueue_to(&node, &sender, &["a@example.com"]).await;
+        sleep(Duration::from_secs(2)).await;
+        assert!(mailed(&refused) && mailed(&seen));
+        let waited = drained(&node).await;
+        assert!(waited > Duration::from_secs(90), "{waited:?}");
+        assert_eq!(refused.borrow().connections, 1);
+        assert_eq!(node.spool().messages().len(), 1);
+        node.close();
+        drop(running.stop().await);
+    });
+}
+
+#[test]
+fn a_drain_drops_a_delivery_that_sent_nothing_and_keeps_its_mail() {
+    run(async {
+        let mut script = Script::new(&["PIPELINING"]);
+        script.ehlo_wait = Duration::from_secs(100);
+        let seen = serve(MX1, script);
+        let (node, running, _, _observed, _) = delivering(Rc::default(), zone()).await;
+        let sender = prepare_sender(&node).await;
+        enqueue_to(&node, &sender, &["a@example.com"]).await;
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(commands(&seen).len(), 1);
+        assert_eq!(node.sched().active(), 1);
+        let waited = drained(&node).await;
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
+        assert_eq!(node.spool().messages().len(), 1);
+
+        enqueue_to(&node, &sender, &["b@example.com"]).await;
+        sleep(Duration::from_secs(300)).await;
+        assert_eq!(node.spool().messages().len(), 2);
+        assert_eq!(seen.borrow().connections, 1);
+        assert!(!mailed(&seen), "{:?}", commands(&seen));
+        node.close();
+        drop(running.stop().await);
     });
 }
 

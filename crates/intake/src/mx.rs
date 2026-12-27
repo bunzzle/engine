@@ -10,6 +10,7 @@ use tls::Acceptor;
 
 use crate::conn::Conn;
 use crate::guard::{Guard, Reserved, Slot};
+use crate::listen::{Stopping, leave};
 use crate::session::{Config, End, message_limit};
 
 pub const KEEP: usize = 1 << 20;
@@ -174,7 +175,7 @@ pub async fn serve<T: Transport + 'static>(
     conn: Conn,
     config: &Config,
     guard: &Guard,
-    net: Slot,
+    (net, stopping): (Slot, Stopping),
     reports: &Reports,
 ) -> End {
     let server = Server::new(smtp::Config {
@@ -196,6 +197,7 @@ pub async fn serve<T: Transport + 'static>(
         tx: None,
         start: now(),
         last: now(),
+        stopping,
     };
     let end = session.run().await;
     if let Some(conn) = session.conn.as_mut() {
@@ -216,6 +218,7 @@ struct Session<'a, T> {
     tx: Option<Tx>,
     start: Instant,
     last: Instant,
+    stopping: Stopping,
 }
 
 #[derive(Default)]
@@ -245,7 +248,11 @@ impl<T: Transport + 'static> Session<'_, T> {
                 return End::Io;
             };
             input.clear();
-            match timeout(wait, conn.read(&mut input)).await {
+            let read = timeout(wait, conn.read(&mut input));
+            let Some(read) = self.stopping.unless(self.tx.is_none(), read).await else {
+                return leave(conn).await;
+            };
+            match read {
                 Err(_) => {
                     self.conn = None;
                     return End::Timeout;
@@ -329,14 +336,15 @@ impl<T: Transport + 'static> Session<'_, T> {
     async fn starttls(&mut self) -> Result<(), End> {
         self.flush().await?;
         let conn = self.conn.take().ok_or(End::Io)?;
-        let upgraded = timeout(self.config.handshake, conn.upgrade(self.acceptor)).await;
-        match upgraded {
-            Ok(Ok(conn)) => {
+        let upgraded = timeout(self.config.handshake, conn.upgrade(self.acceptor));
+        match self.stopping.unless(true, upgraded).await {
+            Some(Ok(Ok(conn))) => {
                 self.conn = Some(conn);
                 self.server.secured();
                 Ok(())
             }
-            _ => Err(End::Tls),
+            Some(_) => Err(End::Tls),
+            None => Err(End::Closed),
         }
     }
 

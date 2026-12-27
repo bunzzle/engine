@@ -1004,6 +1004,54 @@ fn json_messages_reserve_memory_for_their_own_size() {
 }
 
 #[test]
+fn close_ends_idle_connections_at_once_and_finishes_a_request() {
+    let cluster = started(7, 1);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        let tokens = prepare(&nodes).await;
+        let ports = serve(&nodes[0], 7, ApiConfig::new("mx1.example.net".into())).await;
+        let tls = client_config(simulated(107));
+        let body = r#"{"from":"ann@example.org","to":"a@example.com","text":"x"}"#;
+        let mut idle = vec![Http::plain().await, Http::tls(&tls).await];
+        for mut http in [Http::plain().await, Http::tls(&tls).await] {
+            let reply = http.post(&tokens.first, body).await;
+            assert_eq!(reply.header("connection"), None);
+            reply.id();
+            idle.push(http);
+        }
+        let silent = TcpStream::connect(SocketAddr::from((HOST, HTTPS)))
+            .await
+            .expect("connect");
+        idle.push(Http {
+            conn: Conn::plain(silent),
+            input: Vec::new(),
+        });
+        let request = post(&tokens.first, body);
+        let (head, tail) = request.split_at(request.len() - 5);
+        let mut active = Http::plain().await;
+        active.send(head).await;
+        sleep(Duration::from_secs(1)).await;
+        let started = rt::now();
+        let since = move || rt::now().saturating_duration_since(started);
+        let closing = spawn(async move { ports.close().await });
+        for http in &mut idle {
+            assert!(http.closed().await);
+        }
+        assert!(since() < Duration::from_secs(1), "{:?}", since());
+        sleep(Duration::from_secs(2)).await;
+        active.send(tail).await;
+        let reply = active.reply().await.expect("reply");
+        assert_eq!(reply.header("connection"), Some("close"));
+        reply.id();
+        assert!(active.closed().await);
+        closing.await;
+        assert!(since() < Duration::from_secs(4), "{:?}", since());
+        assert_eq!(stored(&nodes).len(), 3);
+    });
+    cluster.stop();
+}
+
+#[test]
 fn slow_and_idle_connections_time_out() {
     let cluster = started(7, 1);
     let nodes = cluster.nodes.clone();
