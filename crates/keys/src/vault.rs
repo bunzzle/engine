@@ -94,6 +94,7 @@ fn options(create: Create) -> OpenOptions {
         truncate: false,
         lock: false,
         direct: false,
+        no_follow: create != Create::No,
         mode: Some(MODE),
     }
 }
@@ -138,6 +139,7 @@ async fn phase(dir: &Path) -> Result<(File, Option<u8>), Error> {
         write: true,
         create: true,
         lock: true,
+        no_follow: true,
         mode: Some(MODE),
         ..OpenOptions::default()
     };
@@ -145,6 +147,14 @@ async fn phase(dir: &Path) -> Result<(File, Option<u8>), Error> {
     let file = File::open(&path, &options).await?;
     let bytes = read_durable(&path, &file).await?;
     Ok((file, bytes.first().copied()))
+}
+
+pub fn restoring(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::read(dir.join(PHASE)) {
+        Ok(bytes) => Ok(bytes.first() == Some(&RESTORE)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 async fn set_phase(dir: &Path, file: &File, value: u8) -> Result<(), Error> {

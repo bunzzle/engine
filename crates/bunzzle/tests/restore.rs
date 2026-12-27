@@ -187,8 +187,9 @@ impl Node {
         let mut child = command.spawn().expect("start");
         let start = Instant::now();
         while !up(self) {
-            if child.try_wait().expect("status").is_some() {
-                return Err(fs::read_to_string(&log).expect("log"));
+            if let Some(status) = child.try_wait().expect("status") {
+                let log = fs::read_to_string(&log).expect("log");
+                return Err(format!("{status}: {log}"));
             }
             if start.elapsed() > WAIT {
                 let _ = child.kill();
@@ -493,6 +494,10 @@ fn refusals(scratch: &Scratch, made: &Made) {
         refused(&made.fresh, &[], &answer, "user of the engine");
     }
     own(&data, ENGINE, 0o700);
+    symlink(node.dir.join("engine.toml"), keys.join("master.0")).expect("link");
+    let error = node.restore(&made.fresh, &[], &answer).expect_err("link");
+    assert!(error.contains("not a plain file"), "{error}");
+    fs::remove_file(keys.join("master.0")).expect("remove");
     let store = node.dir.join("data/store");
     for link in [false, true] {
         if link {
@@ -548,9 +553,17 @@ fn quiet(scratch: &Scratch, made: &Made) -> Duration {
     let start = Instant::now();
     let report = node.restore(&made.fresh, &[], &answer).expect("restored");
     let took = start.elapsed();
-    assert!(report.starts_with(&preview(&made.fresh, &[], &made.code).expect("preview")));
+    let before = preview(&made.fresh, &[], &made.code).expect("preview");
+    let steady = |line: &&str| !line.starts_with("clock ");
+    assert!(
+        before.lines().filter(steady).eq(report
+            .lines()
+            .filter(steady)
+            .take(before.lines().count() - 1))
+    );
     assert!(report.ends_with(" MiB\n"), "{report}");
     owned(&node);
+    only_with_its_own_keys_and_id(&mut node);
     node.up();
     for (tenant, is) in [("5", "suspended"), ("6", "deleted"), ("7", "deleted")] {
         assert_eq!(state(&node, tenant), is, "{tenant}");
@@ -576,10 +589,48 @@ fn quiet(scratch: &Scratch, made: &Made) -> Duration {
     assert!(again.contains("tenant 5 active -> suspended"), "{again}");
     node.down();
     let error = node.restore(&made.fresh, &[], &answer).expect_err("used");
-    assert!(error.contains("already exists"), "{error}");
+    assert!(error.contains("is complete"), "{error}");
     node.up();
     assert_eq!(state(&node, "5"), "active");
+    node.down();
+    let mut copy = Node::new(scratch, "copy");
+    let store = |node: &Node| node.dir.join("data/store");
+    fs::rename(store(&node), store(&copy)).expect("move");
+    let mut command = Command::new("cp");
+    command.arg("-a").arg(node.dir.join("keys")).arg(&copy.dir);
+    assert!(command.status().expect("cp").success());
+    copy.up();
+    assert_eq!(state(&copy, "5"), "active");
+    assert_eq!(copy.hooks(&new.1).0, 200);
+    copy.down();
     took
+}
+
+fn only_with_its_own_keys_and_id(node: &mut Node) {
+    let config = node.path("engine.toml");
+    let (keys, away) = (node.dir.join("keys"), node.dir.join("keys.away"));
+    let refused = |node: &mut Node, why: &str| {
+        node.keys_up().expect("key server");
+        let served = node.start(ENGINE, &["serve", &config], |node| {
+            node.admin(&["status"]).is_ok()
+        });
+        let error = served.expect_err(why);
+        assert!(error.contains(why), "{error}");
+        node.down();
+    };
+    node.configure(2);
+    refused(node, "node");
+    node.configure(1);
+    fs::rename(&keys, &away).expect("move");
+    fs::create_dir(&keys).expect("directory");
+    own(&keys, KEYS, 0o700);
+    let init = node
+        .by(KEYS, &["keys", "init", &node.path("keys")])
+        .output();
+    assert!(init.expect("run").status.success());
+    refused(node, "naming key");
+    fs::remove_dir_all(&keys).expect("remove");
+    fs::rename(&away, &keys).expect("move back");
 }
 
 fn kept(scratch: &Scratch, made: &Made) {
@@ -648,7 +699,9 @@ fn interrupted(scratch: &Scratch, made: &Made) {
     let mut stopped = 0;
     let mut wait = Duration::ZERO;
     let step = made.took / 12;
-    let whole = loop {
+    let (store, next) = ("data/store", "data/store.restore");
+    let (store, next) = (node.dir.join(store), node.dir.join(next));
+    loop {
         assert!(wait < WAIT, "never restored");
         let mut child = bunzzle(&args).spawn().expect("start");
         let mut stdin = child.stdin.take().expect("stdin");
@@ -661,7 +714,8 @@ fn interrupted(scratch: &Scratch, made: &Made) {
         let _ = child.kill();
         let output = child.wait_with_output().expect("exit");
         if output.status.success() {
-            break output;
+            assert!(text(&output.stdout).contains("\nrestored, "));
+            break;
         }
         assert_eq!(output.status.code(), None, "{}", text(&output.stderr));
         wait += step;
@@ -669,8 +723,9 @@ fn interrupted(scratch: &Scratch, made: &Made) {
             continue;
         }
         unlocked(&phase);
-        let done = fs::read(&phase).expect("phase") == [0];
-        assert!(!done, "finished without saying so");
+        if fs::read(&phase).expect("phase") == [0] {
+            break;
+        }
         stopped += 1;
         for (path, ..) in listing(&node.dir.join("keys")) {
             own(&path, KEYS, 0o600);
@@ -678,8 +733,12 @@ fn interrupted(scratch: &Scratch, made: &Made) {
         let error = node.keys_up().expect_err("an unfinished restore");
         assert!(error.contains("interrupted"), "{error}");
         unlocked(&phase);
-    };
-    assert!(text(&whole.stdout).contains("\nrestored, "));
+        if store.exists() && !next.exists() {
+            let error = node.restore(&made.fresh, &[], &answer);
+            assert!(error.expect_err("last step").contains("last step"));
+            fs::remove_file(&store).expect("move away");
+        }
+    }
     println!("killed {stopped} times during the restore");
     assert!(stopped >= 3);
     owned(&node);
@@ -706,7 +765,7 @@ fn last_step(node: &Node, made: &Made) {
     unfinished();
     let before = inode();
     let error = restore().expect_err("a data file of its own");
-    assert!(error.contains("already exists"), "{error}");
+    assert!(error.contains("last step"), "{error}");
     assert_eq!(inode(), before);
     fs::remove_file(&store).expect("move away");
     fs::write(&next, "half").expect("half");
@@ -716,7 +775,7 @@ fn last_step(node: &Node, made: &Made) {
     fs::hard_link(&store, &next).expect("link");
     let before = inode();
     let error = restore().expect_err("a finished restore");
-    assert!(error.contains("already has keys"), "{error}");
+    assert!(error.contains("not from an unfinished restore"), "{error}");
     assert_eq!(inode(), before);
     fs::remove_file(&next).expect("remove");
 }

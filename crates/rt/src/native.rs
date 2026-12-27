@@ -169,8 +169,12 @@ fn open(path: &Path, options: &OpenOptions) -> io::Result<fs::File> {
     if let Some(mode) = options.mode {
         std::os::unix::fs::OpenOptionsExt::mode(&mut open, mode);
     }
-    #[cfg(target_os = "linux")]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, flags(path, options));
+    let links = if options.no_follow {
+        sys::fs::NO_FOLLOW
+    } else {
+        0
+    };
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, links | flags(path, options));
     let file = open.open(path).map_err(|e| {
         if options.direct && e.kind() == io::ErrorKind::InvalidInput {
             io::Error::new(
@@ -201,6 +205,11 @@ fn flags(path: &Path, options: &OpenOptions) -> i32 {
         flags |= sys::fs::DIRECT;
     }
     flags
+}
+
+#[cfg(not(target_os = "linux"))]
+fn flags(_: &Path, _: &OpenOptions) -> i32 {
+    0
 }
 
 #[cfg(target_os = "linux")]

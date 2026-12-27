@@ -57,6 +57,7 @@ pub fn lock(dir: &Path) -> Result<fs::File, String> {
         .create(true)
         .truncate(false)
         .mode(keys::MODE)
+        .custom_flags(sys::fs::NO_FOLLOW)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     match file.try_lock() {
@@ -435,6 +436,16 @@ mod tests {
         assert!(lock(&dir).is_err());
         drop(held);
         assert!(lock(&dir).is_ok());
+        fs::remove_dir_all(&dir).expect("clean");
+    }
+
+    #[test]
+    fn the_lock_is_never_taken_through_a_link() {
+        let dir = scratch("lock-link");
+        let foreign = dir.join("foreign");
+        std::os::unix::fs::symlink(&foreign, dir.join("lock")).expect("link");
+        assert!(lock(&dir).is_err());
+        assert!(!foreign.exists());
         fs::remove_dir_all(&dir).expect("clean");
     }
 

@@ -23,6 +23,7 @@ const IDS: u32 = 1 << 20;
 const BOOTS: u32 = 1 << 16;
 const SEQUENCES: u64 = 1 << 40;
 const PER_MS: u64 = 1 << 20;
+const CREDITS: u32 = 256;
 
 pub struct Contents<R> {
     read: R,
@@ -99,6 +100,11 @@ impl<R: Read + Seek> Contents<R> {
         self.read
             .seek(SeekFrom::Start(0))
             .map_err(|e| e.to_string())?;
+        let expected: u64 = (self.suppressed.iter())
+            .filter(|((tenant, generation), _)| alive.get(tenant) == Some(generation))
+            .map(|(_, count)| count)
+            .sum();
+        let mut loaded = 0;
         let read = BufReader::new(&mut self.read);
         let (head, mut parts) = Parts::open(read, self.len, Kind::Backup, &lock).map_err(unlike)?;
         if head != self.head {
@@ -114,9 +120,15 @@ impl<R: Read + Seek> Contents<R> {
                 let owner = raw.owner();
                 owner.is_some_and(|(tenant, generation)| alive.get(&tenant) == Some(&generation))
             });
+            loaded += page.len() as u64;
             load_suppressions(changes, page)
                 .await
                 .map_err(|e| e.to_string())?;
+        }
+        if loaded != expected {
+            return Err(format!(
+                "{loaded} suppressed addresses instead of {expected}"
+            ));
         }
         Ok(())
     }
@@ -152,6 +164,7 @@ pub fn read_records(
 
 pub struct Settled {
     pub report: String,
+    newest: u64,
     objects: Vec<Object>,
     alive: BTreeMap<u32, u32>,
 }
@@ -160,9 +173,12 @@ pub fn settle<R>(
     contents: &Contents<R>,
     records: Option<&(u64, Records)>,
     keep_access: bool,
+    now: u64,
 ) -> Settled {
+    let written = records.map_or(0, |(time, _)| *time);
     let mut settled = Settled {
         report: String::new(),
+        newest: contents.head.time.max(written),
         objects: Vec::new(),
         alive: BTreeMap::new(),
     };
@@ -181,12 +197,24 @@ pub fn settle<R>(
         report.push_str("records not used: later deletions and revocations are not known\n");
         None
     };
+    let _ = writeln!(report, "clock of this server {}", http::rfc3339(now));
     settled.tenants(contents, records);
     settled.owned(contents, records.filter(|_| keep_access), records);
     settled
 }
 
 impl Settled {
+    pub fn clock(&self, now: u64) -> Result<(), String> {
+        if now >= self.newest {
+            return Ok(());
+        }
+        Err(format!(
+            "the clock of this server shows {}, but the backup was written at {}; set the clock",
+            http::rfc3339(now),
+            http::rfc3339(self.newest)
+        ))
+    }
+
     fn tenants<R>(&mut self, contents: &Contents<R>, records: Option<&Records>) {
         const DELETED: &str = "deleted in the recovery records";
         let mut later = records.map(|r| r.deleted.clone()).unwrap_or_default();
@@ -333,12 +361,14 @@ pub fn origin(now: u64, numbers: &Numbers) -> Option<Origin> {
     })
 }
 
-fn next_ids(numbers: &Numbers) -> Option<NextIds> {
+pub fn next_ids(now: u64, numbers: &Numbers) -> Option<NextIds> {
+    let seconds = u32::try_from(now / 1000).ok()?;
+    let after = |next: u32| Some(next.checked_add(IDS)?.max(seconds));
     Some(NextIds {
-        dkim: numbers.dkim_next.checked_add(IDS)?,
-        access: numbers.access_next.checked_add(IDS)?,
-        domain: numbers.domain_next.checked_add(IDS)?,
-        hook: numbers.hook_next.checked_add(IDS)?,
+        dkim: after(numbers.dkim_next)?,
+        access: after(numbers.access_next)?,
+        domain: after(numbers.domain_next)?,
+        hook: after(numbers.hook_next)?,
     })
 }
 
@@ -351,8 +381,14 @@ pub async fn build<R: Read + Seek>(
 ) -> Result<u64, String> {
     let fail = |e: store::Error| format!("{}: {e}", path.display());
     let used = "the numbers in the backup are used up";
-    let origin = origin(rt::wall_ms(), &contents.numbers).ok_or(used)?;
-    let setup = Setup { cores: 1, ..setup };
+    let now = rt::wall_ms();
+    let origin = origin(now, &contents.numbers).ok_or(used)?;
+    let next = next_ids(now, &contents.numbers).ok_or(used)?;
+    let setup = Setup {
+        cores: 1,
+        credits: CREDITS,
+        ..setup
+    };
     let data = DataFile::create(path, options).await.map_err(fail)?;
     let bytes = data.superblock().file_size();
     drop(data);
@@ -371,7 +407,7 @@ pub async fn build<R: Read + Seek>(
     let filled = match loaded {
         Ok((loaded, _)) => {
             let mut writer = loaded.writer(changes.clone());
-            let settings = settings(&mut writer, contents, settled).await;
+            let settings = settings(&mut writer, contents, settled, next).await;
             match settings.map_err(|e| e.to_string()) {
                 Ok(()) => {
                     let shards = u16::try_from(options.shards).unwrap_or(u16::MAX);
@@ -401,10 +437,10 @@ async fn settings<R>(
     writer: &mut Writer,
     contents: &Contents<R>,
     settled: &Settled,
+    next: NextIds,
 ) -> Result<(), control::Error> {
     writer.set_naming_check(contents.head.installation).await?;
     writer.set_node_id(contents.head.node.into()).await?;
-    let next = next_ids(&contents.numbers).ok_or(control::Error::Full)?;
     writer.raise_ids(next).await?;
     for object in &settled.objects {
         let sealing = object.sealed().and_then(|label| {

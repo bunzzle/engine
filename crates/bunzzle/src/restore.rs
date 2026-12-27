@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crypto::Code;
 use node::backup::{Kind, Records};
@@ -170,7 +171,9 @@ pub fn run(command: &Command) -> Result<(), String> {
         .and_then(|(file, len)| read_records(file, len, &code, contents.head()));
     let records = choose(records, command.choice)?;
     let keep = command.choice == Choice::KeepAccessKeys;
-    let settled = settle(&contents, records.as_ref(), keep);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX));
+    let settled = settle(&contents, records.as_ref(), keep, now);
     let mut out = io::stdout();
     out.write_all(settled.report.as_bytes())
         .and_then(|()| out.flush())
