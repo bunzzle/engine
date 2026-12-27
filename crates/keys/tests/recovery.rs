@@ -429,6 +429,71 @@ fn a_repeated_restore_overwrites_the_first_master_key_in_place() {
 }
 
 #[test]
+fn random_setups_and_crashes_never_lose_a_finished_vault() {
+    async fn setup(restoring: bool, tenants: &[u32]) -> Result<(), Error> {
+        let dir = Path::new(DIR);
+        if restoring {
+            let restored = Vault::restore(dir, 100, sample(tenants)).await?;
+            return restored.finish().await;
+        }
+        Vault::init(dir, 100).await.map(drop)
+    }
+    async fn naming() -> Result<[u8; 16], Error> {
+        let vault = Vault::open(Path::new(DIR)).await?;
+        Ok(*vault.naming().expose())
+    }
+    check(0..300, |seed| {
+        let mut disk = Disk::new(4096);
+        let mut finished: Option<[u8; 16]> = None;
+        for step in 0..6 {
+            let mixed = (seed * 6 + step).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+            let restoring = mixed & 1 == 1;
+            let count = usize::try_from(mixed >> 1 & 7).expect("small");
+            let tenants: Vec<u32> = (1..=200).take(count * 25).collect();
+            let halt = mixed >> 4 & 31;
+            let config = if halt < 24 { cut_at(halt + 1) } else { quiet() };
+            let driver = Rc::new(SimDriver::with_disk(seed * 6 + step, config, disk.clone()));
+            if (mixed >> 9).is_multiple_of(4) {
+                driver.fail_sync((mixed >> 11 & 7) + 1);
+            }
+            let result = run(&driver, async move {
+                let task = spawn(async move { setup(restoring, &tenants).await });
+                rt::timeout(Duration::from_secs(10), task).await
+            });
+            let done = matches!(result, Ok(Ok(())));
+            disk = match mixed >> 14 & 3 {
+                0 => driver.disk(),
+                1 => driver.crash(),
+                _ => {
+                    let mut config = cut_at(0);
+                    config.halt_after = None;
+                    let names = Rc::new(SimDriver::with_disk(seed, config, driver.disk()));
+                    run(&names, rt::sync_dir(Path::new(DIR))).expect("names");
+                    names.crash()
+                }
+            };
+            let case = format!("seed {seed} step {step} restoring {restoring} {result:?}");
+            let restart = Rc::new(SimDriver::with_disk(seed, quiet(), disk.clone()));
+            let opened = run(&restart, naming());
+            if let Some(kept) = finished {
+                assert!(!done, "{case}: replaced a finished vault");
+                assert_eq!(opened, Ok(kept), "{case}");
+            } else if done {
+                assert!(opened.is_ok(), "{case}: {opened:?}");
+            }
+            finished = finished.or(opened.ok());
+        }
+        if finished.is_none() {
+            let driver = Rc::new(SimDriver::with_disk(seed, quiet(), disk));
+            run(&driver, async move {
+                assert_eq!(setup(true, &[1]).await, Ok(()), "seed {seed}");
+                assert!(naming().await.is_ok());
+            });
+        }
+    });
+}
+
+#[test]
 fn a_vault_with_a_failed_write_exports_nothing() {
     let driver = Rc::new(SimDriver::new(13, quiet()));
     let control = Rc::clone(&driver);
