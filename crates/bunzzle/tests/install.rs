@@ -273,6 +273,7 @@ fn deleting(
     release(place);
     until("the deleted tenant", || is("6", "deleted"));
     refused(use_key(&token6, "example.net"), "401");
+    assert_eq!(place.mail().len(), subjects.len());
     println!("tenant 6: deleted while a delivery was open");
 
     for (id, domain, signal) in [
@@ -805,10 +806,13 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
     let mut output = stream.try_clone().expect("stream");
     let mut input = BufReader::new(stream);
     let mut say = |line: &str| output.write_all(format!("{line}\r\n").as_bytes()).is_ok();
-    while dir.join("hold").exists() {
-        fs::write(dir.join("held"), "").expect("held");
-        sleep(Duration::from_millis(100));
-    }
+    let hold = || {
+        while dir.join("hold").exists() {
+            fs::write(dir.join("held"), "").expect("held");
+            sleep(Duration::from_millis(100));
+        }
+    };
+    hold();
     say("220 mail.example.com ESMTP");
     let gone = |line: &str| {
         fs::read_to_string(dir.join("gone")).is_ok_and(|address| line.contains(&address))
@@ -823,9 +827,15 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
             .to_uppercase();
         let reply = match word.as_str() {
             "EHLO" => "250-mail.example.com\r\n250 8BITMIME",
+            "MAIL" => {
+                hold();
+                "250 2.0.0 ok"
+            }
             "DATA" => {
                 say("354 go on");
-                let message = data(&mut input);
+                let Some(message) = data(&mut input) else {
+                    return;
+                };
                 let file = dir.join(format!("{connection}-{count}"));
                 count += 1;
                 fs::write(&file, message).expect("message");
@@ -846,14 +856,16 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
     }
 }
 
-fn data(input: &mut impl BufRead) -> Vec<u8> {
+fn data(input: &mut impl BufRead) -> Option<Vec<u8>> {
     let mut message = Vec::new();
     loop {
         let mut line = Vec::new();
         let size = input.read_until(b'\n', &mut line).expect("message line");
-        assert!(size > 0, "the message was cut");
+        if size == 0 {
+            return None;
+        }
         if line == b".\r\n" {
-            return message;
+            return Some(message);
         }
         message.extend(line.strip_prefix(b".").unwrap_or(&line));
     }
