@@ -47,13 +47,16 @@ fn pages(vault: &Vault, code: &Code) -> Vec<KeyExport> {
     let mut pages = Vec::new();
     let mut after = 0;
     loop {
-        let (next, sealed) = vault.export(&lock, after).expect("export");
-        assert!(sealed.len() + 64 <= MAX_FRAME);
-        pages.push(KeyExport::open(code, &sealed).expect("page"));
-        if next == 0 {
+        let page = vault.export(&lock, after).expect("export");
+        assert!(page.sealed.len() + 8 * page.tenants.len() + 64 <= MAX_FRAME);
+        let export = KeyExport::open(code, &page.sealed).expect("page");
+        let held = export.tenants.iter().map(|(&id, key)| (id, key.generation));
+        assert!(held.eq(page.tenants));
+        pages.push(export);
+        if page.next == 0 {
             return pages;
         }
-        after = next;
+        after = page.next;
     }
 }
 
@@ -121,7 +124,7 @@ fn an_export_holds_every_durable_tenant_and_opens_only_with_its_code() {
             };
             assert_eq!((entry.generation, entry.retention), (tenant + 5, retention));
         }
-        let (_, sealed) = vault.export(&lock, 0).expect("export");
+        let sealed = vault.export(&lock, 0).expect("export").sealed;
         let first = all.tenants[&1].key.expose();
         assert!(!sealed.windows(32).any(|window| window == first));
         assert!(

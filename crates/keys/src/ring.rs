@@ -13,7 +13,7 @@ use rt::{Instant, Sender};
 use crate::cache::{Cache, CacheStats};
 use crate::proto::{Answer, Request};
 use crate::server::FORCE_AFTER;
-use crate::{Client, Error, PendingRetention, search_floor};
+use crate::{Client, Error, Exported, PendingRetention, search_floor};
 
 pub type Connecting = Pin<Box<dyn Future<Output = Result<Client, Error>>>>;
 pub type Connect = Rc<dyn Fn() -> Connecting>;
@@ -1328,10 +1328,10 @@ impl Ring {
         }
     }
 
-    pub async fn export(&self, lock: &Lock, after: u32) -> Result<(u32, Vec<u8>), Error> {
+    pub async fn export(&self, lock: &Lock, after: u32) -> Result<Exported, Error> {
         let lock = lock.id();
         match self.call(&Request::Export { lock, after }).await? {
-            Answer::Export { next, sealed } => Ok((next, sealed)),
+            Answer::Export(page) => Ok(page),
             Answer::Refused(error) => Err(error),
             _ => Err(Error::Bad),
         }

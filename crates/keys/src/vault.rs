@@ -11,7 +11,7 @@ use crypto::{
 use rt::{Buf, File, OpenOptions};
 
 use crate::file::{self, MASTER, Master};
-use crate::recovery::{self, KeyExport, PAGE, TenantKey};
+use crate::recovery::{self, Exported, KeyExport, PAGE, TenantKey};
 use crate::state::{LOWERING_DELAY_DAYS, PendingRetention};
 use crate::{CatchUp, Entry, Error, State};
 
@@ -329,7 +329,7 @@ impl Vault {
         recovery::recovery(&self.dir).await
     }
 
-    pub fn export(&self, lock: &Lock, after: u32) -> Result<(u32, Vec<u8>), Error> {
+    pub fn export(&self, lock: &Lock, after: u32) -> Result<Exported, Error> {
         self.check()?;
         let mut left = self
             .state
@@ -357,7 +357,13 @@ impl Vault {
             system: self.state.system.copy(),
             tenants,
         };
-        Ok((next, page.seal(lock)?))
+        Ok(Exported {
+            next,
+            tenants: (page.tenants.iter())
+                .map(|(&tenant, key)| (tenant, key.generation))
+                .collect(),
+            sealed: page.seal(lock)?,
+        })
     }
 
     pub fn day(&self) -> u32 {

@@ -461,7 +461,7 @@ impl Core {
             None => Err(Error::Recovery),
         };
         match page {
-            Ok((next, sealed)) => Answer::Export { next, sealed },
+            Ok(page) => Answer::Export(page),
             Err(error) => self.refused(error),
         }
     }

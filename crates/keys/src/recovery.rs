@@ -7,7 +7,7 @@ use rt::{Buf, File, OpenOptions};
 use crate::proto::MAX_FRAME;
 use crate::{Error, MAX_RETENTION, MODE};
 
-pub const PAGE: usize = 90;
+pub const PAGE: usize = 75;
 
 const NAME: &str = "recovery";
 const MAGIC: [u8; 4] = *b"bkr1";
@@ -16,12 +16,19 @@ const KIND: &[u8] = b"keys";
 const FORMAT: u8 = 1;
 const FIXED: usize = 1 + 16 + 32;
 const TENANT: usize = 4 + 4 + 2 + 32;
-const _: () = assert!(FIXED + PAGE * TENANT + LOCKED + 64 <= MAX_FRAME);
+const _: () = assert!(FIXED + PAGE * (TENANT + 8) + LOCKED + 64 <= MAX_FRAME);
 
 pub struct TenantKey {
     pub generation: u32,
     pub retention: u16,
     pub key: Secret<32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exported {
+    pub next: u32,
+    pub tenants: Vec<(u32, u32)>,
+    pub sealed: Vec<u8>,
 }
 
 pub struct KeyExport {

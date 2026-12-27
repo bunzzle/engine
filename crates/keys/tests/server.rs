@@ -1646,8 +1646,9 @@ fn the_recovery_lock_and_export_need_a_code_and_follow_a_new_one() {
         let held = ring.recovery().await.expect("lock");
         assert_eq!(held.public(), old.public());
         assert_eq!(held.mac_key().expose(), old.mac_key().expose());
-        let (next, sealed) = ring.export(&held, 0).await.expect("export");
-        assert_eq!(next, 0);
+        let page = ring.export(&held, 0).await.expect("export");
+        assert_eq!((page.next, page.tenants), (0, vec![(3, 1)]));
+        let sealed = page.sealed;
         let export = KeyExport::open(&first, &sealed).expect("opens");
         assert!(export.tenants.keys().eq(&[3]));
         assert!(KeyExport::open(&second, &sealed).is_err());
@@ -1657,7 +1658,7 @@ fn the_recovery_lock_and_export_need_a_code_and_follow_a_new_one() {
         let held = ring.recovery().await.expect("lock");
         assert_eq!(held.id(), new.id());
         assert_eq!(ring.export(&old, 0).await.err(), Some(Error::Recovery));
-        let (_, after) = ring.export(&held, 0).await.expect("export");
+        let after = ring.export(&held, 0).await.expect("export").sealed;
         assert!(KeyExport::open(&second, &after).is_ok());
         assert!(KeyExport::open(&first, &after).is_err());
         sleep(Duration::from_secs(2)).await;

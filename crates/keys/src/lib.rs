@@ -21,7 +21,7 @@ pub use client::Client;
 pub use clock::{Clock, MIN_GAP, Step};
 pub use error::Error;
 pub use limit::{Limits, Rate};
-pub use recovery::{KeyExport, PAGE, TenantKey, recovery, set_recovery};
+pub use recovery::{Exported, KeyExport, PAGE, TenantKey, recovery, set_recovery};
 pub use ring::{
     Connect, Connecting, Fault, Floor, Group, MAX_CACHE_AGE, Ring, RingSettings, RingStats,
     SearchKeys, Working, wall_day,
