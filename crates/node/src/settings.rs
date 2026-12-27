@@ -25,6 +25,7 @@ pub struct Config {
     pub api: Option<Api>,
     pub metrics: Option<Metrics>,
     pub admin: Option<Admin>,
+    pub backup: Option<Backup>,
     pub dns: dns::Settings,
     pub delivery: Delivery,
     pub tlsrpt: Option<Tlsrpt>,
@@ -60,6 +61,11 @@ pub struct Metrics {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admin {
     pub socket: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backup {
+    pub dir: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +143,7 @@ pub fn parse(text: &str) -> Result<Config, Error> {
         Some(table) => Some(admin(table, &keys)?),
         None => None,
     };
+    let backup = root.table("backup").map(backup).transpose()?;
     let dns = dns(section(&mut root, "dns")?)?;
     let mut delivery = Delivery {
         settings: deliver::Settings::new(name.str()?),
@@ -168,6 +175,7 @@ pub fn parse(text: &str) -> Result<Config, Error> {
         api,
         metrics,
         admin,
+        backup,
         dns,
         delivery,
         tlsrpt,
@@ -310,6 +318,12 @@ fn admin(mut table: Table, keys: &Keys) -> Result<Admin, Error> {
     }
     table.finish()?;
     Ok(Admin { socket })
+}
+
+fn backup(mut table: Table) -> Result<Backup, Error> {
+    let dir = path(&table.require("dir")?)?;
+    table.finish()?;
+    Ok(Backup { dir })
 }
 
 fn tls(mut table: Table) -> Result<Tls, Error> {

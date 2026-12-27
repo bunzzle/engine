@@ -84,6 +84,16 @@ pub struct Page {
     pub next: Option<Hash>,
 }
 
+pub type Place = (u16, Key);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Raw {
+    pub shard: u16,
+    pub key: Key,
+    pub value: Vec<u8>,
+    pub payload: Vec<u8>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Value {
     generation: u32,
@@ -176,6 +186,10 @@ enum Request {
         after: Option<Hash>,
         limit: usize,
     },
+    Copy {
+        from: Option<Place>,
+        limit: usize,
+    },
 }
 
 enum Answer {
@@ -184,6 +198,7 @@ enum Answer {
     Removed(Result<bool, Refusal>),
     Got(Result<Option<Suppression>, Refusal>),
     Listed(Result<Vec<(Hash, Listed)>, Refusal>),
+    Copied(Result<(Vec<Raw>, Option<Place>), Refusal>),
 }
 
 pub struct Ask(Message);
@@ -463,6 +478,19 @@ impl Suppressions {
         })
     }
 
+    pub async fn copy(
+        &self,
+        core: u16,
+        from: Option<Place>,
+        limit: usize,
+    ) -> Result<(Vec<Raw>, Option<Place>), Refusal> {
+        let mut answer = self.send(core, Request::Copy { from, limit });
+        match answer.recv().await {
+            Some(Answer::Copied(result)) => result,
+            _ => Err(Refusal::Failed),
+        }
+    }
+
     async fn ask(&self, shard: u16, request: Request) -> Result<Answer, Refusal> {
         let mut answer = self.send(shard % self.inner.cores, request);
         answer.recv().await.ok_or(Refusal::Failed)
@@ -552,6 +580,7 @@ impl Suppressions {
                 after,
                 limit,
             } => Answer::Listed(self.listed(tenant, generation, after, limit).await),
+            Request::Copy { from, limit } => Answer::Copied(self.copied(from, limit).await),
         }
     }
 
@@ -847,6 +876,48 @@ impl Suppressions {
         out.sort_by_key(|(hash, _)| *hash);
         out.truncate(limit);
         Ok(out)
+    }
+
+    async fn copied(
+        &self,
+        from: Option<Place>,
+        limit: usize,
+    ) -> Result<(Vec<Raw>, Option<Place>), Refusal> {
+        const FIRST: Key = [0; 20];
+        let parts = &self.inner.parts;
+        let after = |shard: Option<u16>| {
+            let later = parts.shards.iter().filter(|&&s| Some(s) > shard);
+            later.min().map(|&s| (s, FIRST))
+        };
+        let Some((shard, at)) = from.or_else(|| after(None)) else {
+            return Ok((Vec::new(), None));
+        };
+        let page = parts
+            .changes
+            .scan(shard, PARTITION, at..[0xff; 20], limit)
+            .await
+            .map_err(|e| refusal(&e))?;
+        let last = page.last().filter(|_| page.len() >= limit);
+        let rest = last.and_then(|last| next(last.key)).map(|key| (shard, key));
+        let now = parts.clock.now();
+        let table = parts.table.borrow();
+        let raw = page
+            .into_iter()
+            .filter(|entry| {
+                let value = Value::decode(&entry.value).filter(|_| entry.op == Op::Put);
+                value.is_some_and(|value| {
+                    value.live(value.generation, now)
+                        && !table.gone(index::tenant(&entry.key), value.generation)
+                })
+            })
+            .map(|entry| Raw {
+                shard,
+                key: entry.key,
+                value: entry.value,
+                payload: entry.payload,
+            })
+            .collect();
+        Ok((raw, rest.or_else(|| after(Some(shard)))))
     }
 }
 

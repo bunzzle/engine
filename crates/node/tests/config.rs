@@ -999,6 +999,20 @@ fn admin_settings_are_read() {
 }
 
 #[test]
+fn backup_settings_are_read() {
+    assert!(parse(MINIMAL).expect("config").backup.is_none());
+    let text = format!("{MINIMAL}[backup]\ndir = \"/var/lib/bunzzle/backup\"\n");
+    let backup = parse(&text).expect("config").backup.expect("backup");
+    assert_eq!(backup.dir, Path::new("/var/lib/bunzzle/backup"));
+    assert_eq!(
+        error(&format!("{MINIMAL}[backup]\ndir = \"backup\"\n")),
+        "line 22, column 1: `dir` must be an absolute path"
+    );
+    assert!(error(&format!("{MINIMAL}[backup]\n")).contains("dir"));
+    assert!(error(&format!("{MINIMAL}[backup]\ndir = \"/a\"\nevery = 1\n")).contains("every"));
+}
+
+#[test]
 fn mx_listen_flag_must_be_a_boolean() {
     assert_eq!(
         error(&format!("{MINIMAL}mx = \"yes\"\n")),

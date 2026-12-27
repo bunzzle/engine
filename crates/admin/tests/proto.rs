@@ -186,6 +186,7 @@ fn every_request_round_trips() {
             tenant: 5,
             address: "bob@example.com".to_owned(),
         },
+        Request::Backup,
     ];
     for request in requests {
         assert_eq!(Request::decode(&body(&request.encode())), Ok(request));
@@ -240,6 +241,7 @@ fn operations_keep_their_numbers() {
             },
             23,
         ),
+        (Request::Backup, 24),
     ] {
         assert_eq!(body(&request.encode())[..2], [VERSION, number]);
     }

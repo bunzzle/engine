@@ -7334,6 +7334,41 @@ fn listing(case: u64, cores: u16) {
         }
         let empty = lists.list(1, None, 0).await.expect("list");
         assert!(empty.listed.is_empty() && empty.next.is_none());
+
+        lists
+            .add(1, "over@example.org", Reason::Manual, Some(1))
+            .await
+            .expect("expired");
+        for size in [1, 7, 25, 200] {
+            let mut copied = BTreeSet::new();
+            for core in 0..cores {
+                let mut from = None;
+                loop {
+                    let (page, next) = lists.copy(core, from, size).await.expect("copy");
+                    assert!(page.len() <= size);
+                    for raw in page {
+                        assert_eq!(raw.shard % cores, core);
+                        let tenant = index::tenant(&raw.key);
+                        assert_eq!(
+                            lists.owner(tenant, &raw.key[4..].try_into().expect("hash")),
+                            raw.shard
+                        );
+                        assert!(copied.insert(raw.key), "page size {size}: copied twice");
+                    }
+                    match next {
+                        Some(next) => from = Some(next),
+                        None => break,
+                    }
+                }
+            }
+            let mut keys = BTreeSet::new();
+            let other = ("elsewhere@example.org", 2);
+            for (address, tenant) in expected.iter().map(|a| (a.as_str(), 1)).chain([other]) {
+                let hash = lists.hash(tenant, 1, address).await.expect("hash");
+                keys.insert(index::key(tenant, hash));
+            }
+            assert_eq!(copied, keys, "page size {size}");
+        }
     });
     cluster.stop();
 }

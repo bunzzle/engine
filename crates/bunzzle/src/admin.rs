@@ -31,17 +31,20 @@ pub const USAGE: &str = "usage: bunzzle admin <config> status
        bunzzle admin <config> domain list <tenant> [from <id>]
        bunzzle admin <config> suppression list <tenant> [after '<address>']
        bunzzle admin <config> suppression show <tenant> '<address>'
-       bunzzle admin <config> suppression remove <tenant> '<address>'";
+       bunzzle admin <config> suppression remove <tenant> '<address>'
+       bunzzle admin <config> backup";
 
 const MAX_ITEMS: usize = 255;
 
 const WAIT: Duration = Duration::from_secs(90);
+const BACKUP_WAIT: Duration = Duration::from_hours(1);
 
 pub fn parse(args: &[String]) -> Option<(&str, Request)> {
     let (config, rest) = args.split_first()?;
     let words: Vec<&str> = rest.iter().map(String::as_str).collect();
     let request = match words.as_slice() {
         ["status"] => Request::Status,
+        ["backup"] => Request::Backup,
         ["tenant", words @ ..] => tenant(words)?,
         ["pool", "list"] => Request::PoolList(0),
         ["pool", "list", "from", id] => Request::PoolList(id.parse().ok()?),
@@ -233,8 +236,12 @@ pub fn run(config: &Path, request: &Request) -> Result<Reply, String> {
     let socket = node::socket_path(&settings.socket, owner)?;
     let driver = Native::new().map_err(|e| format!("cannot start the runtime: {e}"))?;
     let request = request.clone();
+    let wait = match request {
+        Request::Backup => BACKUP_WAIT,
+        _ => WAIT,
+    };
     Runtime::new(Rc::new(driver)).block_on(async move {
-        admin::call(&socket, owner, &request, WAIT)
+        admin::call(&socket, owner, &request, wait)
             .await
             .map_err(|e| format!("{}: {e}", socket.display()))
     })
@@ -316,6 +323,12 @@ mod tests {
             assert_eq!(config, "/etc/bunzzle.toml");
             request
         })
+    }
+
+    #[test]
+    fn parses_the_backup_command() {
+        assert_eq!(parsed(&["backup"]), Some(Request::Backup));
+        assert_eq!(parsed(&["backup", "now"]), None);
     }
 
     #[test]

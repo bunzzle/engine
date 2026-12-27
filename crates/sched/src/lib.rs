@@ -1,6 +1,7 @@
 mod access;
 mod admin;
 mod clock;
+mod copy;
 mod cursor;
 mod delete;
 mod dkim;
@@ -41,6 +42,7 @@ pub use admin::{
     SitePage,
 };
 pub use clock::Clock;
+pub use copy::Copied;
 pub use cursor::{Cursor, drop_cursor, read_cursor, write_cursor};
 pub use envelope::{Envelope, Recipient, Required, Ret, decode_slice, encode_slice};
 pub use error::{Error, Refusal};
@@ -50,6 +52,7 @@ pub use events::{
     retired as retired_events, sealed as event_sealed, sequence as event_sequence,
 };
 pub use finder::{Query as SearchQuery, SEARCH_DAYS, SEARCH_LIMIT};
+pub use gate::{Gate, Guard};
 pub use hook::{HookChange, MAX_HOOKS, ROTATION_MS};
 pub use inbound::{Block as ReportBlock, Inbound, Outcome as ReportOutcome, ReportKind};
 pub use intake::{Draft, domain_of};
@@ -87,8 +90,8 @@ pub use stream::{
     BATCH_BYTES, BATCH_EVENTS, Call, Deliver, Outcome, Sealed as SealedEvent, Sending,
 };
 pub use suppress::{
-    Ask, Hash, Inputs, KIND_SUPPRESS, Listed, Page, Reason, SEAL_SUPPRESS, SHAPE, Suppression,
-    Suppressions, keyed_hash, retain,
+    Ask, Hash, Inputs, KIND_SUPPRESS, Listed, Page, Place, Raw, Reason, SEAL_SUPPRESS, SHAPE,
+    Suppression, Suppressions, keyed_hash, retain,
 };
 pub use system::{Done, RecordStats, Records, Restore, Saved, Unsaved};
 pub use transport::{

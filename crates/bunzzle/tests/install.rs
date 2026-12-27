@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::os::unix::fs::{PermissionsExt, chown};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{sleep, spawn};
@@ -61,6 +61,7 @@ fn install() {
     delivered(&place, &["by json", "by raw", "by smtp"], &records);
     suppressions(&place, &token, &mut records);
     let mut subjects = stopping(&place, &token, &records, &mut running);
+    backing_up(&place);
     deleting(&place, &token, &mut records, &mut running, &mut subjects);
     running.finish();
     let vault = bunzzle(KEYS, &["keys", "list", &place.path("keys")]);
@@ -205,6 +206,53 @@ fn stopping(
     subjects
 }
 
+fn backing_up(place: &Place) {
+    let file = |name: &str| fs::read(place.dir.join("backup").join(name)).ok();
+    let status = |name: &str| {
+        let status = place.admin(&["status"]).expect("status");
+        let line = status.lines().find_map(|l| l.strip_prefix(name));
+        line.expect("line").trim().to_owned()
+    };
+    let refused = place.admin(&["backup"]).expect_err("no code");
+    assert!(refused.contains("bunzzle keys recovery"), "{refused}");
+    assert_eq!(status("backup"), "never");
+    assert_eq!(status("records"), "never");
+    assert!(file("backup").is_none() && file("records").is_none());
+
+    place.recovery();
+    let made = place.admin(&["backup"]).expect("backup");
+    let time = status("backup");
+    let start = format!("backup {time} bytes ");
+    assert!(made.starts_with(&start), "{made}");
+    assert!(made.ends_with(&format!("\nrecords {}\n", status("records"))));
+    let (backup, records) = (file("backup").expect("backup"), file("records"));
+    for name in ["backup", "records"] {
+        let meta = fs::metadata(place.dir.join("backup").join(name)).expect("file");
+        assert_eq!((meta.uid(), meta.mode() & 0o777), (ENGINE, 0o600));
+    }
+    for clear in ["example.org", "example.net"] {
+        let clear = clear.as_bytes();
+        assert!(!backup.windows(clear.len()).any(|w| w == clear));
+    }
+
+    let token = place.key("5");
+    let id = |list: &str| {
+        let last = list.lines().last().expect("key").to_owned();
+        last.split(' ').nth(1).expect("id").to_owned()
+    };
+    let id = id(&place.admin(&["key", "list", "5"]).expect("keys"));
+    let denied = place.admin(&["key", "revoke", "6", &id]);
+    assert!(denied.expect_err("other tenant").contains("not found"));
+    assert_eq!(file("records"), records);
+    let revoked = place.admin(&["key", "revoke", "5", &id]).expect("revoke");
+    assert_eq!(revoked.lines().count(), 1, "{revoked}");
+    assert_ne!(file("records"), records);
+    assert_eq!(file("backup"), Some(backup));
+    let sent = place.json(&token, "ann@example.org", "bob@example.com", "never sent");
+    assert!(sent.expect_err("revoked").contains("401"));
+    println!("backup made, and the records follow a revoked key");
+}
+
 fn hold(place: &Place, tenant: &str, domain: &str, token: &str) {
     let mark = |name: &str| place.dir.join("mail").join(name);
     let _ = fs::remove_file(mark("held"));
@@ -254,7 +302,10 @@ fn deleting(
     refused(delete(&["6", "without-domains"]), "has domains");
     refused(delete(&["6", "domain", "example.org"]), "not found");
     assert!(is("6", "suspended"));
+    let records_file = place.dir.join("backup/records");
+    let before = fs::read(&records_file).expect("records");
     let reply = delete(&["6", "domain", "example.net"]).expect("delete");
+    assert!(!reply.contains("warning"), "{reply}");
     assert!(reply.starts_with("tenant 6 deleting, version "), "{reply}");
     until("the key deletion", || {
         let audit = fs::read_to_string(place.dir.join("keys/audit")).expect("audit");
@@ -272,6 +323,7 @@ fn deleting(
     );
     release(place);
     until("the deleted tenant", || is("6", "deleted"));
+    assert_ne!(fs::read(&records_file).expect("records"), before);
     refused(use_key(&token6, "example.net"), "401");
     assert_eq!(place.mail().len(), subjects.len());
     println!("tenant 6: deleted while a delivery was open");
@@ -516,6 +568,7 @@ impl Place {
             ("keys", KEYS, 0o700),
             ("run", KEYS, 0o755),
             ("data", ENGINE, 0o700),
+            ("backup", ENGINE, 0o700),
             ("mail", 0, 0o700),
         ] {
             fs::create_dir(self.dir.join(name)).expect("directory");
@@ -542,6 +595,7 @@ impl Place {
              [dns]\nservers = [\"{FAR}\"]\n\
              [[listen]]\naddress = \"127.0.0.1:587\"\n\
              [admin]\nsocket = \"{dir}/data/admin.sock\"\n\
+             [backup]\ndir = \"{dir}/backup\"\n\
              [api]\nplain = [\"127.0.0.1:8080\"]\n"
         );
         fs::write(self.dir.join("engine.toml"), config).expect("config");
@@ -606,6 +660,23 @@ impl Place {
             .max_by_key(|word| word.len())
             .expect("token")
             .to_owned()
+    }
+
+    fn recovery(&self) -> String {
+        let mut command = self.bunzzle(KEYS, &["keys", "recovery", &self.path("keys")]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.spawn().expect("start");
+        let mut output = BufReader::new(child.stdout.take().expect("output"));
+        let mut shown = String::new();
+        while !shown.contains("cannot be restored") {
+            assert!(output.read_line(&mut shown).expect("code") > 0, "{shown}");
+        }
+        let code = shown.lines().nth(2).expect("code").trim().to_owned();
+        let mut input = child.stdin.take().expect("input");
+        writeln!(input, "{code}").expect("answer");
+        output.read_line(&mut shown).expect("rest");
+        assert!(child.wait().expect("exit").success(), "no recovery code");
+        code
     }
 
     fn mail(&self) -> Vec<Vec<u8>> {

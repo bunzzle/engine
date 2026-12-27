@@ -12,6 +12,7 @@ use dns::Resolver;
 use rt::UnixListener;
 use sched::{Node, QueueDone, QueueRefusal, Reason, Refusal, Suppression, Transport};
 
+use crate::backup::{Backup, Failed, Kind};
 use crate::domains::{self, Unverified};
 
 const LIST_BYTES: usize = 60 * 1024;
@@ -39,6 +40,7 @@ struct Ops<T: Transport + 'static> {
     cores: u16,
     dns: dns::Settings,
     adding: Cell<bool>,
+    backup: Option<Backup>,
 }
 
 struct Adding<'a>(&'a Cell<bool>);
@@ -52,7 +54,7 @@ impl Drop for Adding<'_> {
 impl<T: Transport + 'static> Handler for Ops<T> {
     async fn handle(&self, request: Request) -> Reply {
         match request {
-            Request::Status => self.status(),
+            Request::Status => self.status().await,
             Request::TenantList(from) => self.tenants(from),
             Request::PoolList(from) => self.pools(from),
             Request::TenantCreate(spec) => self.create(spec).await,
@@ -99,7 +101,7 @@ impl<T: Transport + 'static> Handler for Ops<T> {
                 reply
             }
             Request::KeyRevoke { tenant, id } => {
-                let reply = self.key_revoke(tenant, id).await;
+                let reply = self.recorded(self.key_revoke(tenant, id).await).await;
                 logged(&format!("key revoke {tenant} {id}"), &reply);
                 reply
             }
@@ -129,16 +131,62 @@ impl<T: Transport + 'static> Handler for Ops<T> {
                 eprintln!("admin suppression remove {tenant}: {:?}", reply.code);
                 reply
             }
+            Request::Backup => {
+                let reply = either(self.back_up().await);
+                logged("backup", &reply);
+                reply
+            }
         }
     }
 }
 
 impl<T: Transport + 'static> Ops<T> {
-    fn status(&self) -> Reply {
+    async fn back_up(&self) -> Result<Reply, Reply> {
+        let Some(backup) = &self.backup else {
+            let text = "the config has no [backup] section";
+            return Err(Reply::new(Code::Refused, text));
+        };
+        let written = backup.run(&self.node, self.cores).await.map_err(failed)?;
+        let mut text = format!(
+            "backup {} bytes {} suppressions {}\n",
+            http::rfc3339(written.time),
+            written.bytes,
+            written.suppressions
+        );
+        let records = backup.records(&self.node).await.map_err(|error| {
+            let text = format!("the backup is written, but the recovery records are not: {error}");
+            Reply::new(Code::Failed, text)
+        })?;
+        let _ = writeln!(text, "records {}", http::rfc3339(records));
+        Ok(Reply::new(Code::Ok, text))
+    }
+
+    async fn recorded(&self, mut reply: Reply) -> Reply {
+        if reply.code == Code::Ok
+            && let Some(backup) = &self.backup
+            && let Err(error) = backup.records(&self.node).await
+        {
+            let _ = writeln!(
+                reply.text,
+                "warning: the recovery records do not show this yet: {error}"
+            );
+        }
+        reply
+    }
+
+    async fn status(&self) -> Reply {
         let mut text = String::new();
         let _ = writeln!(text, "node {}", self.node.settings().node);
         let _ = writeln!(text, "cores {}", self.cores);
         let _ = writeln!(text, "control version {}", self.node.table().version());
+        match &self.backup {
+            Some(backup) => {
+                for kind in [Kind::Backup, Kind::Records] {
+                    let _ = writeln!(text, "{} {}", kind.name(), backup.time(kind).await);
+                }
+            }
+            None => text.push_str("backup off\n"),
+        }
         Reply::new(Code::Ok, text)
     }
 
@@ -543,7 +591,10 @@ impl<T: Transport + 'static> Ops<T> {
         };
         let allow = move |table: &Table| deletable(table, id, domain.as_deref());
         let result = self.node.delete_tenant_if(id, allow).await;
-        written(&command, &format!("tenant {id} deleting"), result)
+        let reply = written(&format!("tenant {id} deleting"), result);
+        let reply = self.recorded(reply).await;
+        logged(&command, &reply);
+        reply
     }
 
     async fn pool(&self, spec: PoolSpec) -> Reply {
@@ -576,12 +627,22 @@ impl<T: Transport + 'static> Ops<T> {
     where
         F: FnOnce(&Table) -> Result<Object, Stop> + 'static,
     {
-        written(&command, &done, self.node.write_with(build).await)
+        let reply = written(&done, self.node.write_with(build).await);
+        logged(&command, &reply);
+        reply
     }
 }
 
-fn written(command: &str, done: &str, result: Result<Update, Stop>) -> Reply {
-    let reply = match result {
+fn failed(failed: Failed) -> Reply {
+    match failed {
+        Failed::Busy(what) => Reply::new(Code::Busy, what),
+        Failed::Refused(what) => Reply::new(Code::Refused, what),
+        Failed::Other(what) => Reply::new(Code::Failed, what),
+    }
+}
+
+fn written(done: &str, result: Result<Update, Stop>) -> Reply {
+    match result {
         Ok(update) => Reply::new(Code::Ok, format!("{done}, version {}\n", update.version)),
         Err(Stop::Reply(reply)) => reply,
         Err(Stop::Error(sched::Error::Control(control::Error::Busy))) => {
@@ -591,9 +652,7 @@ fn written(command: &str, done: &str, result: Result<Update, Stop>) -> Reply {
             error @ (control::Error::Invalid(_) | control::Error::Refused),
         ))) => Reply::new(Code::Refused, error.to_string()),
         Err(Stop::Error(error)) => Reply::new(Code::Failed, error.to_string()),
-    };
-    logged(command, &reply);
-    reply
+    }
 }
 
 fn deletable(table: &Table, id: u32, domain: Option<&str>) -> Result<(), Stop> {
@@ -796,18 +855,18 @@ fn state(state: State) -> &'static str {
 }
 
 pub(crate) fn serve<T: Transport + 'static>(
-    listener: Option<UnixListener>,
+    listener: UnixListener,
     node: &Node<T>,
-    cores: u16,
-    engine: u32,
+    (cores, engine): (u16, u32),
     dns: &dns::Settings,
-) -> Option<Admin> {
-    let listener = listener?;
+    backup: Option<Backup>,
+) -> Admin {
     let ops = Ops {
         node: node.clone(),
         cores,
         dns: dns.clone(),
         adding: Cell::new(false),
+        backup,
     };
-    Some(admin::serve(listener, vec![engine, 0], Rc::new(ops)))
+    admin::serve(listener, vec![engine, 0], Rc::new(ops))
 }

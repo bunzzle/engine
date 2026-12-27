@@ -24,15 +24,15 @@ use tls::{Certs, Clock as TlsClock, Stream, simulated};
 use crate::packets;
 
 const PATH: &str = "/data/store";
-const KEYS: &str = "/keys";
+pub(crate) const KEYS: &str = "/keys";
 const SOCKET: &str = "/run/keys.sock";
-const UID: u32 = 1000;
+pub(crate) const UID: u32 = 1000;
 const SHARED: &str = "shared@example.com";
-const CORES: u16 = 2;
+pub(crate) const CORES: u16 = 2;
 const SMTP: &str = "10.0.0.1:587";
-const API: &str = "127.0.0.1:8080";
+pub(crate) const API: &str = "127.0.0.1:8080";
 const METRICS: &str = "127.0.0.1:9464";
-const ADMIN: &str = "/run/admin.sock";
+pub(crate) const ADMIN: &str = "/run/admin.sock";
 const WAIT: Duration = Duration::from_secs(5);
 const STOPS_IN: Duration = Duration::from_secs(30);
 const OPTIONS: Options = Options {
@@ -76,7 +76,7 @@ impl Transport for Refusing {
     }
 }
 
-struct Keeping;
+pub(crate) struct Keeping;
 
 impl Transport for Keeping {
     async fn send(&self, attempt: Attempt) -> Vec<Answered> {
@@ -87,7 +87,7 @@ impl Transport for Keeping {
     }
 }
 
-fn recipient(tenant: u32, n: u32) -> String {
+pub(crate) fn recipient(tenant: u32, n: u32) -> String {
     match n {
         0 => SHARED.to_owned(),
         n => format!("t{tenant}n{n}@example.com"),
@@ -160,7 +160,7 @@ fn config(id: u32) -> Config {
     config_with(id, "")
 }
 
-fn config_with(id: u32, extra: &str) -> Config {
+pub(crate) fn config_with(id: u32, extra: &str) -> Config {
     let text = format!(
         "[node]\nid = {id}\nname = \"mx1.example.net\"\ncores = {CORES}\nboot_deadline = \"30s\"\n\
          [store]\npath = \"{PATH}\"\n\
@@ -175,7 +175,7 @@ fn config_with(id: u32, extra: &str) -> Config {
     parse(&text).expect("config")
 }
 
-fn created(seed: u64) -> Rc<SimDriver> {
+pub(crate) fn created(seed: u64) -> Rc<SimDriver> {
     created_with(seed, SimConfig::default())
 }
 
@@ -187,6 +187,14 @@ fn created_with(seed: u64, config: SimConfig) -> Rc<SimDriver> {
         DataFile::create(PATH, &OPTIONS).await.expect("create");
     });
     driver
+}
+
+fn private(dir: &Path, owner: u32) -> Result<(), String> {
+    assert_eq!(owner, UID);
+    if dir.starts_with("/open") {
+        return Err(format!("{} must have mode 0700", dir.display()));
+    }
+    Ok(())
 }
 
 fn keys_up(machine: &Machine) {
@@ -206,8 +214,8 @@ fn keys_up(machine: &Machine) {
     }));
 }
 
-struct Booted {
-    machine: Machine,
+pub(crate) struct Booted {
+    pub(crate) machine: Machine,
     cores: Vec<JoinHandle<Result<(), Error>>>,
     committer: JoinHandle<Committer>,
 }
@@ -223,7 +231,7 @@ fn probed(driver: &Rc<SimDriver>, config: Config, cores: u16, calls: &Arc<Atomic
     })
 }
 
-fn booted_with<T: Transport + 'static>(
+pub(crate) fn booted_with<T: Transport + 'static>(
     driver: &Rc<SimDriver>,
     config: Config,
     cores: u16,
@@ -243,7 +251,11 @@ fn booted_with<T: Transport + 'static>(
     };
     let store = machine.block_on(0, boot(PATH, setup)).expect("boot");
     let certs = Arc::new(Certs::new(CHAIN, KEY).expect("certs"));
-    let plan = Arc::new(Plan::new(config, certs, simulated(5), naming, [7; 16]).with_engine(UID));
+    let plan = Arc::new(
+        Plan::new(config, certs, simulated(5), naming, [7; 16])
+            .with_engine(UID)
+            .with_private(private),
+    );
     let mut committer = store.committer;
     if let Some(slab) = plan.metrics().and_then(|board| board.node()) {
         committer.observe(Arc::clone(slab));
@@ -300,7 +312,7 @@ async fn scrape(request: &str) -> String {
     exchange(METRICS, request).await
 }
 
-async fn exchange(address: &str, request: &str) -> String {
+pub(crate) async fn exchange(address: &str, request: &str) -> String {
     let stream = TcpStream::connect(address.parse().expect("address"))
         .await
         .expect("connect");
@@ -321,7 +333,7 @@ async fn exchange(address: &str, request: &str) -> String {
     String::from_utf8(out).expect("utf-8")
 }
 
-async fn serving() -> TcpStream {
+pub(crate) async fn serving() -> TcpStream {
     for _ in 0..600 {
         if let Ok(stream) = TcpStream::connect(smtp()).await {
             return stream;
@@ -331,7 +343,7 @@ async fn serving() -> TcpStream {
     panic!("never served");
 }
 
-fn stopped(driver: &Rc<SimDriver>, node: Booted) {
+pub(crate) fn stopped(driver: &Rc<SimDriver>, node: Booted) {
     let Booted {
         machine,
         cores,
@@ -828,14 +840,14 @@ fn the_admin_socket_answers_status_on_the_control_core() {
     });
 }
 
-async fn ask(request: admin::Request) -> (admin::Code, String) {
+pub(crate) async fn ask(request: admin::Request) -> (admin::Code, String) {
     let reply = admin::call(Path::new(ADMIN), UID, &request, WAIT)
         .await
         .expect("reply");
     (reply.code, reply.text)
 }
 
-fn tenant(id: u32, pools: &[u32]) -> admin::Request {
+pub(crate) fn tenant(id: u32, pools: &[u32]) -> admin::Request {
     admin::Request::TenantCreate(admin::TenantSpec {
         id,
         pools: pools.to_vec(),
@@ -1354,9 +1366,9 @@ fn the_admin_simulation_runs_every_command_and_stops() {
     });
 }
 
-type Zone = Rc<RefCell<BTreeMap<Vec<u8>, Vec<Vec<u8>>>>>;
+pub(crate) type Zone = Rc<RefCell<BTreeMap<Vec<u8>, Vec<Vec<u8>>>>>;
 
-async fn dns_up() -> Zone {
+pub(crate) async fn dns_up() -> Zone {
     let zone = Zone::default();
     let records = Rc::clone(&zone);
     let socket = rt::UdpSocket::bind("127.0.0.1:53".parse().expect("address"))
@@ -1497,7 +1509,7 @@ fn admin_adds_and_verifies_domains_of_one_tenant() {
     stopped(&driver, node);
 }
 
-async fn sender(zone: &Zone, id: u32, domain: &str) -> String {
+pub(crate) async fn sender(zone: &Zone, id: u32, domain: &str) -> String {
     use admin::Code::Ok;
     let tenant = admin::Request::TenantCreate(admin::TenantSpec {
         id,
@@ -1529,7 +1541,7 @@ async fn sender(zone: &Zone, id: u32, domain: &str) -> String {
     secret.to_owned()
 }
 
-async fn post(secret: &str, from: &str, to: &[String]) -> String {
+pub(crate) async fn post(secret: &str, from: &str, to: &[String]) -> String {
     let to = to.join("\",\"");
     let body = format!(r#"{{"from":"{from}","to":["{to}"],"text":"x"}}"#);
     let request = format!(
@@ -1568,7 +1580,7 @@ async fn suppressed(tenant: u32) -> Vec<String> {
     }
 }
 
-async fn settled(tenant: u32, count: usize) -> Vec<String> {
+pub(crate) async fn settled(tenant: u32, count: usize) -> Vec<String> {
     for _ in 0..600 {
         let found = suppressed(tenant).await;
         if found.len() >= count {
@@ -1678,14 +1690,14 @@ fn admin_lists_shows_and_removes_suppressions_of_one_tenant() {
     stopped(&driver, node);
 }
 
-fn delete(tenant: u32, domain: Option<&str>) -> admin::Request {
+pub(crate) fn delete(tenant: u32, domain: Option<&str>) -> admin::Request {
     admin::Request::TenantDelete {
         tenant,
         domain: domain.map(str::to_owned),
     }
 }
 
-async fn tenant_is(id: u32, state: &str) {
+pub(crate) async fn tenant_is(id: u32, state: &str) {
     let line = format!("tenant {id} {state} ");
     for _ in 0..600 {
         let (_, tenants) = ask(admin::Request::TenantList(id)).await;

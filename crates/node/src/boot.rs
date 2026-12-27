@@ -22,10 +22,11 @@ use store::{Changes, Core};
 use tls::rustls::crypto::CryptoProvider;
 use tls::{Acceptor, Certs, Connector};
 
+use crate::backup::{Backup, Private};
 use crate::ops;
 use crate::report;
 use crate::scrape;
-use crate::{Config, Error, Listen};
+use crate::{Config, Error, Listen, private_dir};
 
 const BACKLOG: u32 = 1024;
 const NAMES: usize = 65_536;
@@ -56,6 +57,7 @@ pub struct Plan {
     forwards: Mesh<Forward>,
     board: Option<Arc<metrics::Board>>,
     engine: u32,
+    private: Private,
 }
 
 impl Plan {
@@ -86,6 +88,7 @@ impl Plan {
             forwards: Mesh::new(cores),
             board,
             engine: sys::process::euid(),
+            private: private_dir,
         }
     }
 
@@ -98,6 +101,12 @@ impl Plan {
     #[must_use]
     pub fn with_engine(mut self, uid: u32) -> Self {
         self.engine = uid;
+        self
+    }
+
+    #[must_use]
+    pub fn with_private(mut self, private: Private) -> Self {
+        self.private = private;
         self
     }
 
@@ -253,7 +262,7 @@ pub async fn run<T: Transport + 'static>(
     });
     let metrics = plan.board.as_ref().zip(plan.config.metrics.as_ref());
     let scrapes = scrape::listeners(metrics, up.scrapes);
-    let admin = ops::serve(up.admin, &up.node, cores, plan.engine, &plan.config.dns);
+    let admin = administer(&plan, &up.node, &up.keys, up.admin);
     let sources = scrape::Sources {
         node: &up.node,
         smtp: &listeners.submission,
@@ -292,6 +301,27 @@ pub async fn run<T: Transport + 'static>(
     drop(hooking);
     peers.close();
     stopped
+}
+
+fn administer<T: Transport + 'static>(
+    plan: &Plan,
+    node: &Node<T>,
+    keys: &Rc<Keyring>,
+    listener: Option<UnixListener>,
+) -> Option<admin::Admin> {
+    let listener = listener?;
+    let config = &plan.config;
+    let backup = config
+        .backup
+        .as_ref()
+        .map(|b| Backup::new(b.dir.clone(), plan.engine, plan.private, Rc::clone(keys)));
+    Some(ops::serve(
+        listener,
+        node,
+        (config.cores, plan.engine),
+        &config.dns,
+        backup,
+    ))
 }
 
 async fn stop(

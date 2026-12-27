@@ -214,6 +214,12 @@ impl Spool {
         self.inner.ids.borrow().shards().collect()
     }
 
+    pub fn boot(&self) -> u32 {
+        let ids = self.inner.ids.borrow();
+        let boots = ids.shards().filter_map(|shard| ids.boot(shard));
+        boots.max().unwrap_or(0)
+    }
+
     pub fn stream_records(&self) -> u64 {
         let per = record_size(CHUNK_FIXED + self.inner.bounds.stream) as u64;
         self.inner.limits.body / per

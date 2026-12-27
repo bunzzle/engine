@@ -1,13 +1,13 @@
 use std::fmt::Write;
 use std::fs;
 use std::io::{self, BufRead};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crypto::Code;
 use keys::{Audit, Listed, Server, Settings, Vault};
-use node::{clear_socket, notify_ready, socket_path, user_id};
+use node::{clear_socket, notify_ready, private_dir, socket_path, user_id};
 use rt::{Native, Runtime, UnixListener};
 
 const DAY_MS: u64 = 86_400_000;
@@ -47,20 +47,6 @@ impl Command {
             _ => None,
         }
     }
-}
-
-pub fn private_dir(dir: &Path, uid: u32) -> Result<(), String> {
-    let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if !meta.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
-    if meta.uid() != uid {
-        return Err(format!("{} belongs to another user", dir.display()));
-    }
-    if meta.mode() & 0o077 != 0 {
-        return Err(format!("{} must have mode 0700", dir.display()));
-    }
-    Ok(())
 }
 
 pub fn lock(dir: &Path) -> Result<fs::File, String> {
