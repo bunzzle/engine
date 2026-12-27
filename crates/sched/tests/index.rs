@@ -7344,9 +7344,9 @@ fn listing(case: u64, cores: u16) {
             for core in 0..cores {
                 let mut from = None;
                 loop {
-                    let (page, next) = lists.copy(core, from, size).await.expect("copy");
-                    assert!(page.len() <= size);
-                    for raw in page {
+                    let page = lists.copy(core, from, size).await.expect("copy");
+                    assert!(page.entries.len() <= size && page.sequence > 0);
+                    for raw in page.entries {
                         assert_eq!(raw.shard % cores, core);
                         let tenant = index::tenant(&raw.key);
                         assert_eq!(
@@ -7355,7 +7355,7 @@ fn listing(case: u64, cores: u16) {
                         );
                         assert!(copied.insert(raw.key), "page size {size}: copied twice");
                     }
-                    match next {
+                    match page.next {
                         Some(next) => from = Some(next),
                         None => break,
                     }

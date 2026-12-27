@@ -90,8 +90,8 @@ pub use stream::{
     BATCH_BYTES, BATCH_EVENTS, Call, Deliver, Outcome, Sealed as SealedEvent, Sending,
 };
 pub use suppress::{
-    Ask, Hash, Inputs, KIND_SUPPRESS, Listed, Page, Place, Raw, Reason, SEAL_SUPPRESS, SHAPE,
-    Suppression, Suppressions, keyed_hash, retain,
+    Ask, Hash, Inputs, KIND_SUPPRESS, Listed, Page, Place, Raw, RawPage, Reason, SEAL_SUPPRESS,
+    SHAPE, Suppression, Suppressions, keyed_hash, retain,
 };
 pub use system::{Done, RecordStats, Records, Restore, Saved, Unsaved};
 pub use transport::{

@@ -268,7 +268,7 @@ fn dkim_records_open_only_with_their_tenant_keys() {
         assert!(table.dkim(6, 3).is_none());
         assert_eq!(source.asked.get(), 2);
         let mut writer = loaded.writer(node.changes.clone());
-        assert_eq!(writer.skipped(), 2);
+        assert_eq!((writer.skipped(), writer.lost()), (2, 1));
         assert_eq!(writer.dkim_next(), 4);
         assert_eq!(writer.write(pool(1)).await.expect("write").version, 8);
         node.close().await;
@@ -383,7 +383,8 @@ fn damaged_or_misplaced_records_are_skipped_at_start() {
         let (node, loaded, snapshot) = Node::open(BUDGET).await;
         assert_eq!(snapshot.version, 1);
         assert_eq!(snapshot.objects, vec![tenant(1, State::Active)]);
-        assert_eq!(loaded.writer(node.changes.clone()).skipped(), 3);
+        let writer = loaded.writer(node.changes.clone());
+        assert_eq!((writer.skipped(), writer.lost()), (3, 3));
         node.close().await;
     });
 }

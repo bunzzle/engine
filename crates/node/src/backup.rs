@@ -1,13 +1,14 @@
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use control::naming_check;
+use control::{Object, naming_check};
 use crypto::Lock;
 use rt::{Buf, File, OpenOptions};
-use sched::{Gate, Keyring, Node, Transport};
+use sched::{Copied, Gate, Keyring, Node, Transport};
 
 mod format;
 
@@ -84,6 +85,7 @@ pub(crate) struct Written {
     pub(crate) time: u64,
     pub(crate) bytes: u64,
     pub(crate) suppressions: u64,
+    pub(crate) lost: u64,
 }
 
 impl Backup {
@@ -111,8 +113,43 @@ impl Backup {
         let lock = ring.recovery().await?;
         let time = rt::wall_ms();
         let copied = node.copy_settings().await?;
+        let lost = copied.lost;
         let mut writing = self.create(node, Kind::Backup, time, &lock).await?;
-        let numbers = Numbers {
+        let written = async {
+            let filled = self.fill((node, cores), copied, &lock, &mut writing).await;
+            let suppressions = filled?;
+            let whole = writing.finish().await?;
+            if ring.recovery().await?.id() != lock.id() {
+                return Err(Failed::Refused(
+                    "the recovery code changed during the backup; run it again".into(),
+                ));
+            }
+            Ok(Written {
+                time,
+                bytes: whole.replace().await?,
+                suppressions,
+                lost,
+            })
+        };
+        let written = written.await;
+        self.kept(Kind::Backup, written).await
+    }
+
+    async fn fill<T: Transport + 'static>(
+        &self,
+        (node, cores): (&Node<T>, u16),
+        copied: Copied,
+        lock: &Lock,
+        writing: &mut Writing<'_>,
+    ) -> Result<u64, Failed> {
+        let ring = self.keys.ring();
+        let mut keyless: BTreeSet<(u32, u32)> = (copied.objects.iter())
+            .filter_map(|object| match object {
+                Object::Tenant(t) if !t.state.deleted() => Some((t.id, t.generation)),
+                _ => None,
+            })
+            .collect();
+        let mut numbers = Numbers {
             sequence: copied.sequence,
             boot: copied.boot,
             dkim_next: copied.dkim_next,
@@ -120,7 +157,6 @@ impl Backup {
             domain_next: copied.domain_next,
             hook_next: copied.hook_next,
         };
-        writing.part(Part::Numbers, &numbers.encode()).await?;
         for chunk in encode_objects(copied.objects) {
             writing.part(Part::Objects, &chunk).await?;
         }
@@ -128,35 +164,58 @@ impl Backup {
         for core in 0..cores {
             let mut from = None;
             loop {
-                let copied = node.suppressions().copy(core, from, RAW_PAGE).await;
-                let (page, next) = copied.map_err(|e| Failed::Other(e.to_string()))?;
-                if !page.is_empty() {
-                    suppressions += page.len() as u64;
-                    let page = encode_suppressions(&page);
-                    writing.part(Part::Suppressions, &page).await?;
+                let page = node.suppressions().copy(core, from, RAW_PAGE).await;
+                let page = page.map_err(|e| Failed::Other(e.to_string()))?;
+                numbers.sequence = numbers.sequence.max(page.sequence);
+                if !page.entries.is_empty() {
+                    suppressions += page.entries.len() as u64;
+                    let entries = encode_suppressions(&page.entries);
+                    writing.part(Part::Suppressions, &entries).await?;
                 }
-                if next.is_none() {
+                if page.next.is_none() {
                     break;
                 }
-                from = next;
+                from = page.next;
             }
         }
+        writing.part(Part::Numbers, &numbers.encode()).await?;
         let mut after = 0;
         loop {
-            let (next, sealed) = ring.export(&lock, after).await?;
-            writing.sealer.sealed(Part::Keys, &sealed)?;
+            let page = ring.export(lock, after).await?;
+            for owner in &page.tenants {
+                keyless.remove(owner);
+            }
+            writing.sealer.sealed(Part::Keys, &page.sealed)?;
             writing.flush(FLUSH).await?;
-            if next == 0 {
+            if page.next == 0 {
                 break;
             }
-            after = next;
+            after = page.next;
         }
-        let bytes = writing.finish().await?;
-        Ok(Written {
-            time,
-            bytes,
-            suppressions,
-        })
+        let table = node.table();
+        let live = |&&(tenant, generation): &&(u32, u32)| {
+            let current = table.tenant(tenant).filter(|t| t.generation == generation);
+            current.is_some_and(|t| !t.state.deleted())
+        };
+        if let Some((tenant, _)) = keyless.iter().find(live) {
+            return Err(Failed::Other(format!(
+                "the key server has no keys for tenant {tenant}; the backup before is kept"
+            )));
+        }
+        Ok(suppressions)
+    }
+
+    async fn kept<V>(&self, kind: Kind, result: Result<V, Failed>) -> Result<V, Failed> {
+        if result.is_err() {
+            let options = OpenOptions {
+                write: true,
+                truncate: true,
+                ..OpenOptions::default()
+            };
+            let next = self.dir.join(kind.name()).with_extension("next");
+            let _ = File::open(next, &options).await;
+        }
+        result
     }
 
     pub(crate) async fn records<T: Transport + 'static>(
@@ -175,10 +234,14 @@ impl Backup {
             }
         };
         let mut writing = self.create(node, Kind::Records, time, &lock).await?;
-        for (part, bytes) in records.encode() {
-            writing.part(part, &bytes).await?;
-        }
-        writing.finish().await?;
+        let written = async {
+            for (part, bytes) in records.encode() {
+                writing.part(part, &bytes).await?;
+            }
+            writing.finish().await?.replace().await
+        };
+        let written = written.await;
+        self.kept(Kind::Records, written).await?;
         Ok(time)
     }
 
@@ -254,7 +317,7 @@ struct Writing<'a> {
     path: PathBuf,
 }
 
-impl Writing<'_> {
+impl<'a> Writing<'a> {
     async fn part(&mut self, part: Part, clear: &[u8]) -> Result<(), Failed> {
         self.sealer.part(part, clear)?;
         self.flush(FLUSH).await
@@ -279,18 +342,39 @@ impl Writing<'_> {
         Ok(())
     }
 
-    async fn finish(mut self) -> Result<u64, Failed> {
+    async fn finish(mut self) -> Result<Whole<'a>, Failed> {
         self.flush(1).await?;
         let mac = self.sealer.finish();
         let (written, _) = self.file.write_all_at(Buf::from_slice(&mac), self.at).await;
         let done = async {
             written?;
-            self.file.sync_data().await?;
+            self.file.sync_data().await
+        };
+        done.await.map_err(|e| broken(&self.next, &e))?;
+        Ok(Whole {
+            bytes: self.at + mac.len() as u64,
+            dir: self.dir,
+            next: self.next,
+            path: self.path,
+        })
+    }
+}
+
+struct Whole<'a> {
+    bytes: u64,
+    dir: &'a Path,
+    next: PathBuf,
+    path: PathBuf,
+}
+
+impl Whole<'_> {
+    async fn replace(self) -> Result<u64, Failed> {
+        let done = async {
             rt::rename(&self.next, &self.path).await?;
             rt::sync_dir(self.dir).await
         };
         done.await.map_err(|e| broken(&self.path, &e))?;
-        Ok(self.at + mac.len() as u64)
+        Ok(self.bytes)
     }
 }
 

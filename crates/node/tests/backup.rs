@@ -7,18 +7,18 @@ use admin::Request::{KeyRevoke, PoolSet, Status, TenantSuspend};
 use admin::{Code as Reply, PoolSpec, Request};
 use control::{HookState, Object, State};
 use crypto::{Code, Lock, Secret};
-use keys::{KeyExport, set_recovery};
+use keys::{KeyExport, Vault, set_recovery};
 use node::backup::{
     HEAD, Head, Kind, Numbers, Part, Parts, Records, Sealer, Unusable, decode_objects,
     decode_suppressions, encode_objects,
 };
 use rt::sim::{Disk, SimDriver};
-use rt::{sleep, spawn};
+use rt::{Runtime, sleep, spawn};
 use sched::Raw;
 
 use crate::boot::{
-    ADMIN, API, CORES, KEYS, Keeping, ask, booted_with, config_with, created, delete, dns_up,
-    exchange, post, recipient, sender, serving, settled, stopped, tenant, tenant_is,
+    ADMIN, API, CORES, KEYS, Keeping, UID, WAIT, ask, booted_with, config_with, created, delete,
+    dns_up, exchange, post, recipient, sender, serving, settled, stopped, tenant, tenant_is,
 };
 
 const DIR: &str = "/backup";
@@ -183,7 +183,13 @@ fn a_backup_needs_a_recovery_code_and_a_private_directory() {
         let (id, _) = key(5, false).await;
         let (code, text) = ask(KeyRevoke { tenant: 5, id }).await;
         assert_eq!(code, Reply::Ok);
-        assert!(text.contains("warning: the recovery records"), "{text}");
+        assert!(text.contains("\nwarning: the recovery records"), "{text}");
+        assert_eq!(ask(TenantSuspend(5)).await.0, Reply::Ok);
+        for _ in 0..2 {
+            let (code, text) = ask(delete(5, None)).await;
+            assert_eq!(code, Reply::Ok);
+            assert!(text.contains("\nwarning: the recovery records"), "{text}");
+        }
         assert_eq!(status().await, ["backup never", "records never"]);
         let (_, lock) = self::code();
         set_recovery(Path::new(KEYS), &lock).await.expect("set");
@@ -399,6 +405,149 @@ fn a_backup_replaces_the_one_before_in_one_step_and_runs_alone() {
         let after = bytes(&control.crash(), Kind::Backup);
         let refused = parts(&after, Kind::Backup, &old);
         assert!(matches!(refused, Err(Unusable::Code)));
+    });
+    stopped(&driver, node);
+}
+
+async fn tenants(count: u32) {
+    assert_eq!(ask(pool()).await.0, Reply::Ok);
+    for id in 1..=count {
+        assert_eq!(ask(tenant(id, &[1])).await.0, Reply::Ok);
+    }
+}
+
+async fn begun(control: &SimDriver, least: usize) {
+    let next = Path::new(DIR).join("backup.next");
+    for _ in 0..10_000 {
+        let disk = control.disk();
+        if disk
+            .contents(&next)
+            .is_some_and(|bytes| bytes.len() >= least)
+        {
+            return;
+        }
+        sleep(Duration::from_micros(500)).await;
+    }
+    panic!("no backup began");
+}
+
+#[test]
+fn a_backup_without_the_keys_of_a_live_tenant_is_refused() {
+    let driver = created(105);
+    let (code, lock) = code();
+    let node = booted_with(&driver, config_with(7, &extra(DIR)), CORES, || Keeping);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let zone = dns_up().await;
+        set_recovery(Path::new(KEYS), &lock).await.expect("set");
+        assert_eq!(ask(pool()).await.0, Reply::Ok);
+        sender(&zone, 5, "example.org").await;
+        assert_eq!(ask(tenant(6, &[1])).await.0, Reply::Ok);
+        assert_eq!(ask(Request::Backup).await.0, Reply::Ok);
+    });
+    stopped(&driver, node);
+    let before = bytes(&driver.crash(), Kind::Backup);
+    assert_eq!(backup(&before, &code).keys.tenants.len(), 2);
+    Runtime::new(driver.clone()).block_on(async {
+        let mut vault = Vault::open(Path::new(KEYS)).await.expect("vault");
+        vault.delete(5, 1).await.expect("lost keys");
+    });
+    let node = booted_with(&driver, config_with(7, &extra(DIR)), CORES, || Keeping);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let (code, text) = ask(Request::Backup).await;
+        assert_eq!(code, Reply::Failed, "{text}");
+        assert!(text.contains("no keys for tenant 5"), "{text}");
+        assert_eq!(ask(TenantSuspend(5)).await.0, Reply::Ok);
+        let (code, text) = ask(delete(5, None)).await;
+        assert_eq!(code, Reply::Ok, "{text}");
+        assert_eq!(ask(Request::Backup).await.0, Reply::Ok);
+    });
+    let after = backup(&bytes(&driver.crash(), Kind::Backup), &code);
+    assert!(after.keys.tenants.keys().eq(&[6]));
+    stopped(&driver, node);
+}
+
+#[test]
+fn a_new_code_during_a_backup_keeps_the_file_before() {
+    let driver = created(106);
+    let control = Rc::clone(&driver);
+    let node = booted_with(&driver, config_with(7, &extra(DIR)), CORES, || Keeping);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let (old, lock) = code();
+        set_recovery(Path::new(KEYS), &lock).await.expect("set");
+        tenants(80).await;
+        assert_eq!(ask(Request::Backup).await.0, Reply::Ok);
+        let before = bytes(&control.crash(), Kind::Backup);
+        let running = spawn(ask(Request::Backup));
+        begun(&control, 0).await;
+        let (new, lock) = code();
+        set_recovery(Path::new(KEYS), &lock).await.expect("set");
+        let (reply, text) = running.await;
+        assert_eq!(reply, Reply::Refused, "{text}");
+        assert!(text.contains("recovery code changed"), "{text}");
+        assert_eq!(bytes(&control.crash(), Kind::Backup), before);
+        assert_eq!(backup(&before, &old).keys.tenants.len(), 80);
+        assert_eq!(ask(Request::Backup).await.0, Reply::Ok);
+        let after = backup(&bytes(&control.crash(), Kind::Backup), &new);
+        assert_eq!(after.keys.tenants.len(), 80);
+    });
+    stopped(&driver, node);
+}
+
+#[test]
+fn a_failed_backup_frees_its_space_and_keeps_the_file_before() {
+    let driver = created(107);
+    let control = Rc::clone(&driver);
+    let node = booted_with(&driver, config_with(7, &extra(DIR)), CORES, || Keeping);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let (_, lock) = code();
+        set_recovery(Path::new(KEYS), &lock).await.expect("set");
+        tenants(80).await;
+        assert_eq!(ask(Request::Backup).await.0, Reply::Ok);
+        let before = bytes(&control.crash(), Kind::Backup);
+        sleep(Duration::from_secs(5)).await;
+        let running = spawn(ask(Request::Backup));
+        begun(&control, 1).await;
+        control.fail_sync(control.syncs() + 1);
+        let (reply, text) = running.await;
+        assert_eq!(reply, Reply::Failed, "{text}");
+        let next = Path::new(DIR).join("backup.next");
+        let left = control.disk().contents(&next).map(<[u8]>::len);
+        assert_eq!(left.unwrap_or(0), 0);
+        assert_eq!(bytes(&control.crash(), Kind::Backup), before);
+        assert_eq!(ask(Request::Backup).await.0, Reply::Ok);
+        assert_ne!(bytes(&control.crash(), Kind::Backup), before);
+    });
+    stopped(&driver, node);
+}
+
+#[test]
+fn deletions_and_a_stop_during_a_backup_are_safe() {
+    let driver = created(108);
+    let control = Rc::clone(&driver);
+    let (code, lock) = code();
+    let node = booted_with(&driver, config_with(7, &extra(DIR)), CORES, || Keeping);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        set_recovery(Path::new(KEYS), &lock).await.expect("set");
+        tenants(80).await;
+        assert_eq!(ask(TenantSuspend(79)).await.0, Reply::Ok);
+        let running = spawn(ask(Request::Backup));
+        begun(&control, 0).await;
+        assert_eq!(ask(delete(79, None)).await.0, Reply::Ok);
+        let (reply, text) = running.await;
+        assert_eq!(reply, Reply::Ok, "{text}");
+        let made = backup(&bytes(&control.crash(), Kind::Backup), &code);
+        assert_eq!(made.objects.len(), 81);
+        let (_, records) = records(&bytes(&control.crash(), Kind::Records), &code);
+        assert!(records.deleted.keys().eq(&[79]));
+        drop(spawn(async {
+            let _ = admin::call(Path::new(ADMIN), UID, &Request::Backup, WAIT).await;
+        }));
+        begun(&control, 0).await;
     });
     stopped(&driver, node);
 }

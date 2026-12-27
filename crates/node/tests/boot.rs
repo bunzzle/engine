@@ -33,7 +33,7 @@ const SMTP: &str = "10.0.0.1:587";
 pub(crate) const API: &str = "127.0.0.1:8080";
 const METRICS: &str = "127.0.0.1:9464";
 pub(crate) const ADMIN: &str = "/run/admin.sock";
-const WAIT: Duration = Duration::from_secs(5);
+pub(crate) const WAIT: Duration = Duration::from_secs(5);
 const STOPS_IN: Duration = Duration::from_secs(30);
 const OPTIONS: Options = Options {
     journal_size: 8 * SLOT_SIZE,

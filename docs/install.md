@@ -150,7 +150,7 @@ The rest is your job. The engine does not know your copies, so it cannot do or c
 - Remove copies after at most 30 days. Until then, the recovery code opens the settings and suppressed addresses of tenants that you deleted later.
 - Look at `status`. It shows when both files were last written. `systemctl status bunzzle-backup` shows why a backup failed.
 
-When `tenant delete` or `key revoke` prints a warning about the recovery records, solve the problem it names and run `backup`.
+When `tenant delete` or `key revoke` prints a warning about the recovery records, solve the problem it names and run `backup`. Also run `backup` when one of them ends with a connection error: the change can be stored without being in the records.
 
 To replace the recovery code, run `bunzzle keys recovery` again and make a new backup at once. Older copies open only with the older code, so keep that code as long as you keep them. If somebody else has both a copy and its code, also replace the access keys, the webhook secrets and the domains' signing keys.
 
@@ -199,7 +199,7 @@ Deleted means unreadable, not erased:
   - the reason and time of a suppression
   - hashes of access keys, idempotency keys, API requests, recipient addresses and recipient domains
 - The tenant's entry in `tenant list`, the audit file of the key server and the service log are kept. The log can contain sender domains.
-- Copies of a backup from before the deletion hold the settings, signing keys and suppressed addresses of the tenant until you remove them. They hold no mail and cannot open it.
+- Backups from before the deletion hold the settings, signing keys and suppressed addresses of the tenant. The next `backup` run replaces the file on this server. Your copies keep them until you remove the copies. A backup holds no mail and cannot open it.
 - An old copy of `/var/lib/bunzzle-keys` can still open the old mail. Overwritten keys can also survive in file system snapshots and in unused blocks of an SSD.
 - If you go back to an old copy of both the data file and `/var/lib/bunzzle-keys`, the tenant returns and its old queue can be sent again.
 

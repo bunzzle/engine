@@ -18,6 +18,7 @@ pub struct Copied {
     pub access_next: u32,
     pub domain_next: u32,
     pub hook_next: u32,
+    pub lost: u64,
     pub objects: Vec<Object>,
 }
 
@@ -41,6 +42,7 @@ impl<T: Transport + 'static> Node<T> {
             access_next: writer.access_next(),
             domain_next: writer.domain_next(),
             hook_next: writer.hook_next(),
+            lost: writer.lost(),
             objects: table.objects(),
         })
     }

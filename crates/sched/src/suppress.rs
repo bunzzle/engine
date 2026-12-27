@@ -94,6 +94,13 @@ pub struct Raw {
     pub payload: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawPage {
+    pub entries: Vec<Raw>,
+    pub next: Option<Place>,
+    pub sequence: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Value {
     generation: u32,
@@ -198,7 +205,7 @@ enum Answer {
     Removed(Result<bool, Refusal>),
     Got(Result<Option<Suppression>, Refusal>),
     Listed(Result<Vec<(Hash, Listed)>, Refusal>),
-    Copied(Result<(Vec<Raw>, Option<Place>), Refusal>),
+    Copied(Result<RawPage, Refusal>),
 }
 
 pub struct Ask(Message);
@@ -483,7 +490,7 @@ impl Suppressions {
         core: u16,
         from: Option<Place>,
         limit: usize,
-    ) -> Result<(Vec<Raw>, Option<Place>), Refusal> {
+    ) -> Result<RawPage, Refusal> {
         let mut answer = self.send(core, Request::Copy { from, limit });
         match answer.recv().await {
             Some(Answer::Copied(result)) => result,
@@ -878,11 +885,7 @@ impl Suppressions {
         Ok(out)
     }
 
-    async fn copied(
-        &self,
-        from: Option<Place>,
-        limit: usize,
-    ) -> Result<(Vec<Raw>, Option<Place>), Refusal> {
+    async fn copied(&self, from: Option<Place>, limit: usize) -> Result<RawPage, Refusal> {
         const FIRST: Key = [0; 20];
         let parts = &self.inner.parts;
         let after = |shard: Option<u16>| {
@@ -890,7 +893,11 @@ impl Suppressions {
             later.min().map(|&s| (s, FIRST))
         };
         let Some((shard, at)) = from.or_else(|| after(None)) else {
-            return Ok((Vec::new(), None));
+            return Ok(RawPage {
+                entries: Vec::new(),
+                next: None,
+                sequence: parts.changes.watch().head(),
+            });
         };
         let page = parts
             .changes
@@ -901,7 +908,7 @@ impl Suppressions {
         let rest = last.and_then(|last| next(last.key)).map(|key| (shard, key));
         let now = parts.clock.now();
         let table = parts.table.borrow();
-        let raw = page
+        let entries = page
             .into_iter()
             .filter(|entry| {
                 let value = Value::decode(&entry.value).filter(|_| entry.op == Op::Put);
@@ -917,7 +924,11 @@ impl Suppressions {
                 payload: entry.payload,
             })
             .collect();
-        Ok((raw, rest.or_else(|| after(Some(shard)))))
+        Ok(RawPage {
+            entries,
+            next: rest.or_else(|| after(Some(shard))),
+            sequence: parts.changes.watch().head(),
+        })
     }
 }
 

@@ -158,6 +158,13 @@ impl<T: Transport + 'static> Ops<T> {
             Reply::new(Code::Failed, text)
         })?;
         let _ = writeln!(text, "records {}", http::rfc3339(records));
+        if written.lost > 0 {
+            let _ = writeln!(
+                text,
+                "warning: {} settings could not be read at the start and are not in the backup",
+                written.lost
+            );
+        }
         Ok(Reply::new(Code::Ok, text))
     }
 
@@ -166,9 +173,12 @@ impl<T: Transport + 'static> Ops<T> {
             && let Some(backup) = &self.backup
             && let Err(error) = backup.records(&self.node).await
         {
+            if !reply.text.ends_with('\n') {
+                reply.text.push('\n');
+            }
             let _ = writeln!(
                 reply.text,
-                "warning: the recovery records do not show this yet: {error}"
+                "warning: the recovery records were not written: {error}"
             );
         }
         reply
