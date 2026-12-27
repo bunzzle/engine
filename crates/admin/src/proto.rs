@@ -27,6 +27,7 @@ const DOMAIN_LIST: u8 = 19;
 const SUPPRESSION_LIST: u8 = 20;
 const SUPPRESSION_SHOW: u8 = 21;
 const SUPPRESSION_REMOVE: u8 = 22;
+const TENANT_DELETE: u8 = 23;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -70,6 +71,10 @@ pub enum Request {
     TenantList(u32),
     TenantSuspend(u32),
     TenantResume(u32),
+    TenantDelete {
+        tenant: u32,
+        domain: Option<String>,
+    },
     PoolSet(PoolSpec),
     PoolList(u32),
     QueueList {
@@ -155,6 +160,9 @@ impl Request {
                 body.push(TENANT_RESUME);
                 body.extend_from_slice(&id.to_be_bytes());
             }
+            Self::TenantDelete { tenant, domain } => {
+                encode_optional(&mut body, TENANT_DELETE, *tenant, domain.as_deref());
+            }
             Self::PoolSet(spec) => {
                 body.push(POOL_SET);
                 body.extend_from_slice(&spec.id.to_be_bytes());
@@ -217,15 +225,7 @@ impl Request {
                 encode_pair(&mut body, DOMAIN_LIST, *tenant, *from);
             }
             Self::SuppressionList { tenant, after } => {
-                body.push(SUPPRESSION_LIST);
-                body.extend_from_slice(&tenant.to_be_bytes());
-                match after {
-                    None => body.push(0),
-                    Some(address) => {
-                        body.push(1);
-                        push_name(&mut body, address);
-                    }
-                }
+                encode_optional(&mut body, SUPPRESSION_LIST, *tenant, after.as_deref());
             }
             Self::SuppressionShow { tenant, address } => {
                 encode_named(&mut body, SUPPRESSION_SHOW, *tenant, address);
@@ -249,6 +249,10 @@ impl Request {
             TENANT_LIST => Self::TenantList(fields.u32()?),
             TENANT_SUSPEND => Self::TenantSuspend(fields.u32()?),
             TENANT_RESUME => Self::TenantResume(fields.u32()?),
+            TENANT_DELETE => Self::TenantDelete {
+                tenant: fields.u32()?,
+                domain: fields.optional()?,
+            },
             POOL_SET => Self::PoolSet(fields.pool()?),
             POOL_LIST => Self::PoolList(fields.u32()?),
             QUEUE_LIST => Self::QueueList {
@@ -316,11 +320,7 @@ impl Request {
             },
             SUPPRESSION_LIST => Self::SuppressionList {
                 tenant: fields.u32()?,
-                after: match fields.u8()? {
-                    0 => None,
-                    1 => Some(fields.name()?),
-                    _ => return Err(Error::Body),
-                },
+                after: fields.optional()?,
             },
             SUPPRESSION_SHOW => Self::SuppressionShow {
                 tenant: fields.u32()?,
@@ -399,6 +399,14 @@ impl Fields<'_> {
         Ok(PoolSpec { id, addresses })
     }
 
+    fn optional(&mut self) -> Result<Option<String>, Error> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.name()?)),
+            _ => Err(Error::Body),
+        }
+    }
+
     fn name(&mut self) -> Result<String, Error> {
         let len = usize::from(self.u8()?);
         if len == 0 || self.0.len() < len {
@@ -452,6 +460,15 @@ fn encode_named(body: &mut Vec<u8>, command: u8, tenant: u32, name: &str) {
     body.push(command);
     body.extend_from_slice(&tenant.to_be_bytes());
     push_name(body, name);
+}
+
+fn encode_optional(body: &mut Vec<u8>, command: u8, tenant: u32, name: Option<&str>) {
+    body.push(command);
+    body.extend_from_slice(&tenant.to_be_bytes());
+    body.push(u8::from(name.is_some()));
+    if let Some(name) = name {
+        push_name(body, name);
+    }
 }
 
 fn encode_site(body: &mut Vec<u8>, command: u8, egress: &IpAddr, site: &str) {

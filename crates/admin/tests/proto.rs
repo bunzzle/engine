@@ -118,6 +118,14 @@ fn every_request_round_trips() {
         Request::KeyList { tenant: 5, from: 9 },
         Request::TenantSuspend(u32::MAX),
         Request::TenantResume(7),
+        Request::TenantDelete {
+            tenant: 7,
+            domain: None,
+        },
+        Request::TenantDelete {
+            tenant: 7,
+            domain: Some("a".repeat(255)),
+        },
         Request::TenantCreate(TenantSpec {
             id: 7,
             pools: vec![3, 1, 2],
@@ -225,6 +233,13 @@ fn operations_keep_their_numbers() {
             },
             22,
         ),
+        (
+            Request::TenantDelete {
+                tenant: 5,
+                domain: Some(name()),
+            },
+            23,
+        ),
     ] {
         assert_eq!(body(&request.encode())[..2], [VERSION, number]);
     }
@@ -241,9 +256,17 @@ fn refused_when_cut_or_long(request: &Request) {
 }
 
 #[test]
-fn short_long_or_odd_suppression_fields_are_refused() {
+fn short_long_or_odd_suppression_and_delete_fields_are_refused() {
     let address = || "bob@example.com".to_owned();
     for request in [
+        Request::TenantDelete {
+            tenant: 5,
+            domain: None,
+        },
+        Request::TenantDelete {
+            tenant: 5,
+            domain: Some("example.com".to_owned()),
+        },
         Request::SuppressionList {
             tenant: 5,
             after: None,
@@ -263,9 +286,11 @@ fn short_long_or_odd_suppression_fields_are_refused() {
     ] {
         refused_when_cut_or_long(&request);
     }
-    for after in [&[2][..], &[1, 0]] {
-        let list = [&[VERSION, 20, 0, 0, 0, 5], after].concat();
-        assert_eq!(Request::decode(&list), Err(Error::Body), "{after:?}");
+    for number in [20, 23] {
+        for name in [&[2][..], &[1, 0]] {
+            let odd = [&[VERSION, number, 0, 0, 0, 5], name].concat();
+            assert_eq!(Request::decode(&odd), Err(Error::Body), "{number} {name:?}");
+        }
     }
 }
 

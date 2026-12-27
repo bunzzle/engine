@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-use control::{State, Update};
+use control::{State, Table, Update};
 use rt::{Sender, sleep, spawn};
 
 use crate::error::Error;
@@ -68,16 +68,27 @@ pub(crate) async fn sweep_queues<T: Transport + 'static>(inner: &Weak<Inner<T>>,
 
 impl<T: Transport + 'static> Node<T> {
     pub async fn delete_tenant(&self, tenant: u32) -> Result<Update, Error> {
-        let generation = self
-            .table()
-            .tenant(tenant)
-            .map(|t| t.generation)
-            .ok_or(control::Error::Refused)?;
-        let update = self
-            .write_state(tenant, generation, State::Deleting)
-            .await?;
-        self.drive_delete(tenant, generation);
-        Ok(update)
+        self.delete_tenant_if(tenant, |_| Ok(())).await
+    }
+
+    pub async fn delete_tenant_if<E, F>(&self, tenant: u32, allow: F) -> Result<Update, E>
+    where
+        E: From<Error> + 'static,
+        F: FnOnce(&Table) -> Result<(), E> + 'static,
+    {
+        let node = self.clone();
+        spawn(async move {
+            let held = node.hold()?;
+            allow(&node.table())?;
+            let known = node.table().tenant(tenant).map(|t| t.generation);
+            let generation = known.ok_or(Error::Control(control::Error::Refused))?;
+            let update = node
+                .write_held(held, tenant, generation, State::Deleting)
+                .await?;
+            node.drive_delete(tenant, generation);
+            Ok(update)
+        })
+        .await
     }
 
     pub fn tenant_drops(&self) -> u64 {
