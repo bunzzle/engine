@@ -104,8 +104,9 @@ struct Slow {
 
 impl Transport for Slow {
     async fn send(&self, attempt: Attempt) -> Vec<Answered> {
-        let Ok(prepared) = attempt.outgoing.prepare().await else {
-            return Vec::new();
+        let prepared = match attempt.outgoing.prepare().await {
+            Ok(prepared) => prepared,
+            Err(fault) => return fault.answers(&attempt.recipients),
         };
         if attempt.destination.domain.starts_with("held") {
             sleep(self.held).await;
