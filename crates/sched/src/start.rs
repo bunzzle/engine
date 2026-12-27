@@ -849,7 +849,12 @@ async fn sweep_at_start(
     for removal in removed {
         broadcast(config, cores, &control::Note::Remove(removal));
     }
-    result?;
+    match result {
+        Err(control::Error::Store(store::Error::Full)) => {
+            eprintln!("records of deleted tenants wait for space");
+        }
+        result => result?,
+    }
     Ok(writer)
 }
 

@@ -58,6 +58,7 @@ struct Toy {
     unavailable: Cell<u32>,
     asked: Cell<u32>,
     shredded: Cell<u32>,
+    wait: Cell<Duration>,
 }
 
 impl Toy {
@@ -89,7 +90,12 @@ impl KeySource for Toy {
     }
 
     fn ready(&self, tenant: u32, generation: u32) -> Ready<'_> {
-        Box::pin(std::future::ready(self.answer(tenant, generation)))
+        Box::pin(async move {
+            if !self.wait.get().is_zero() {
+                rt::sleep(self.wait.get()).await;
+            }
+            self.answer(tenant, generation)
+        })
     }
 }
 
@@ -686,6 +692,39 @@ fn closed_sweep(seed: u64, wait: Duration) {
         assert!(matches!(again, Ok(Err(Error::Refused))), "{again:?}");
     });
     machine.block_on(0, node.stop());
+}
+
+fn closed_with_names_waiting(seed: u64, wait: Duration) {
+    let sealer = Rc::new(Toy::default());
+    sealer.shredded.set(1);
+    sealer.wait.set(Duration::from_millis(20));
+    let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+    let machine = machine(&driver, 1);
+    let node = Node::start(&machine, 1, &sealer).expect("start");
+    let queues = node.queues[0].clone();
+    machine.block_on(1, async move {
+        for pool in [1, 2, 3] {
+            let queues = queues.clone();
+            drop(rt::spawn(async move {
+                queues.name(&name(1, 1, pool, "example.org")).await
+            }));
+        }
+        rt::sleep(Duration::from_millis(5)).await;
+        let swept = queues.clone();
+        let sweep = rt::spawn(async move { swept.sweep(1, &first_gone).await });
+        rt::sleep(wait).await;
+        queues.close();
+        let ended = timeout(Duration::from_secs(5), sweep).await;
+        assert!(ended.is_ok(), "the sweep hangs after a close at {wait:?}");
+    });
+    machine.block_on(0, node.stop());
+}
+
+#[test]
+fn a_sweep_behind_waiting_names_ends_when_its_core_closes() {
+    for seed in 0..16 {
+        closed_with_names_waiting(300 + seed, Duration::from_micros(seed * 3000));
+    }
 }
 
 #[test]

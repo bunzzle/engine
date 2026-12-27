@@ -244,6 +244,7 @@ thread_local! {
     static RESTORED: RefCell<Option<Vec<Restore>>> = const { RefCell::new(None) };
     static TICKS: Cell<u32> = const { Cell::new(0) };
     static ANSWERS: RefCell<Option<Answers>> = const { RefCell::new(None) };
+    static NO_SPACE: RefCell<Option<Vec<store::Lease>>> = const { RefCell::new(None) };
     static HOOK_KEYS_DOWN: Cell<bool> = const { Cell::new(false) };
     static KEYS_DOWN_ON_GONE: Cell<bool> = const { Cell::new(false) };
     static UNWRAP_DOWN: Cell<bool> = const { Cell::new(false) };
@@ -616,6 +617,14 @@ fn try_started(
     )
 }
 
+async fn take_space(client: &Client) {
+    while NO_SPACE.with_borrow(Option::is_some)
+        && let Ok(lease) = client.allocate(store::Claim::Control).await
+    {
+        NO_SPACE.with_borrow_mut(|held| held.get_or_insert_default().push(lease));
+    }
+}
+
 fn try_started_with(
     driver: &Rc<SimDriver>,
     cores: u16,
@@ -649,6 +658,7 @@ fn try_started_with(
         let links = meshes.take(index).expect("links");
         let settings = settings.clone();
         let make_keys = make_keys.clone();
+        let client = booted.client.clone();
         tasks.push(machine.spawn_on(usize::from(index) + 1, async move {
             let mut core = timeout(Duration::from_secs(60), start.open())
                 .await
@@ -668,6 +678,7 @@ fn try_started_with(
                 transport: Idle,
                 clock: Clock::at(rt::wall_ms().saturating_sub(behind), rt::now()),
             };
+            take_space(&client).await;
             let started = Node::start(core, links, settings, parts);
             timeout(Duration::from_secs(60), started).await.ok()?.ok()
         }));
@@ -8754,6 +8765,74 @@ fn a_delete_cut_at_any_point_finishes_after_a_restart() {
         }
     }
     assert!(active > 0 && deleting > 10, "{active} {deleting}");
+}
+
+#[test]
+fn a_full_store_starts_and_finishes_a_delete_when_it_has_space() {
+    let driver = Rc::new(SimDriver::with_disk(68, Config::default(), created(68)));
+    let cluster = started_with_keys(&driver, 2);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        keys_listening().await;
+        ready(&nodes).await;
+        let control = control_of(&nodes);
+        for tenant in [1, 1, 2] {
+            control.access_new(tenant, SMTP, 0).await.expect("access");
+        }
+        control.delete_tenant(1).await.expect("delete");
+    });
+    drop(cluster);
+    NO_SPACE.set(Some(Vec::new()));
+    let driver = Rc::new(SimDriver::with_disk(69, Config::default(), driver.crash()));
+    let cluster = started_with_keys(&driver, 2);
+    let nodes = cluster.nodes.clone();
+    let client = cluster.client.clone();
+    cluster.run(async move {
+        keys_listening().await;
+        let control = control_of(&nodes);
+        sleep(Duration::from_secs(10)).await;
+        assert_eq!(state_on(control, 1), Some(State::Deleting));
+        nodes[1].draft(2, None).expect("tenant 2 untouched");
+        drop(NO_SPACE.take());
+        client.checkpoint().await.expect("checkpoint");
+        state_reached(control, 1, State::Deleted).await;
+        nothing_left(&nodes, 1);
+        assert_eq!(control.control_records(), Some(1));
+    });
+    cluster.stop();
+}
+
+#[test]
+fn a_late_drop_leaves_the_mail_of_a_new_generation() {
+    let driver = Rc::new(SimDriver::with_disk(70, Config::default(), created(70)));
+    let cluster = started_with_keys(&driver, 1);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        keys_listening().await;
+        ready(&nodes).await;
+        let node = &nodes[0];
+        let shard = owned_shard(node).await;
+        let slow = seal_for(node, 1, shard, 1).await;
+        for n in 0..1500_u32 {
+            seal_for(node, 2, shard, u8::try_from(n % 250).expect("small")).await;
+        }
+        node.spool().claim(slow.id, 0).expect("claim");
+        node.delete_tenant(1).await.expect("delete");
+        sleep(Duration::from_millis(600)).await;
+        node.delete_tenant(2).await.expect("delete");
+        sleep(Duration::from_millis(300)).await;
+        node.spool().release(slow.id, &[0]);
+        state_reached(node, 1, State::Deleted).await;
+        assert_eq!(state_on(node, 2), Some(State::Deleting));
+        configure(&nodes, vec![tenant(1, 2, State::Active)]).await;
+        wait_for(&nodes, 1, 2, State::Active).await;
+        let kept = seal_for(node, 1, shard, 9).await;
+        assert_eq!(state_on(node, 2), Some(State::Deleting));
+        state_reached(node, 2, State::Deleted).await;
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!(node.spool().messages_of(1), [kept.id]);
+    });
+    cluster.stop();
 }
 
 fn drops_of(nodes: &[Node<Idle>]) -> u64 {

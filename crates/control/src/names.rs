@@ -790,6 +790,9 @@ impl Queues {
     }
 
     fn serve(&self, name: Name, from: u16) -> bool {
+        if self.inner.closed.get() {
+            return false;
+        }
         let naming = self.inner.naming;
         let id = {
             let mut owned = self.inner.owned.borrow_mut();
@@ -861,6 +864,10 @@ impl Queues {
                 drop(spawn(async move { queues.allocate(ready).await }));
             }
             self.inner.work.wait().await;
+        }
+        let left = self.inner.ready.take();
+        for Ready { name, .. } in left {
+            self.release(&(name.tenant, name.domain));
         }
     }
 

@@ -104,6 +104,10 @@ impl<T: Transport + 'static> Node<T> {
     }
 
     pub(crate) async fn drop_tenant(&self, tenant: u32) {
+        let current = self.table().tenant(tenant).map(|t| t.state);
+        if !current.is_some_and(State::deleted) {
+            return;
+        }
         let spool = self.spool();
         for id in spool.messages_of(tenant) {
             if self.inner.ticker.stopped.get() {
