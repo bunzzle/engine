@@ -4,11 +4,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use aws_lc_rs::signature::{ED25519, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
-use crypto::{DkimAlg, Plain, Secret, seal_batch};
+use crypto::{Code, DkimAlg, Plain, Secret, seal_batch};
 use keys::proto::{Answer, Frames, Request};
 use keys::{
-    Audit, CatchUp, Client, Error, MAX_CACHE_AGE, MIN_GAP, Rate, Ring, RingSettings, Server,
-    Settings, Vault,
+    Audit, CatchUp, Client, Error, KeyExport, MAX_CACHE_AGE, MIN_GAP, Rate, Ring, RingSettings,
+    Server, Settings, Vault, set_recovery,
 };
 use rt::sim::{Config, SimDriver};
 use rt::{Buf, Instant, Runtime, TcpListener, TcpStream, UnixListener, sleep, spawn};
@@ -1622,6 +1622,51 @@ fn a_malformed_request_is_refused_and_the_connection_stays() {
         assert!(matches!(answers[0], (3, Answer::Refused(Error::Bad))));
         assert!(matches!(answers[1], (4, Answer::Done)));
     });
+}
+
+#[test]
+fn the_recovery_lock_and_export_need_a_code_and_follow_a_new_one() {
+    let driver = Rc::new(SimDriver::new(12, quiet()));
+    let (sealed, tenant) = run(&driver, async {
+        let _server = start(Settings::default()).await;
+        let ring = Ring::new(
+            Rc::new(|| Box::pin(async { Ok(Client::new(TcpStream::connect(addr()).await?)) })),
+            RingSettings::new(1),
+        );
+        let dir = Path::new(DIR);
+        ring.create(3, 1, 30).await.expect("create");
+        let [first, second] = [(); 2].map(|()| Code::random().expect("code"));
+        let [old, new] = [&first, &second].map(|code| code.lock().expect("lock"));
+        assert_eq!(ring.recovery().await.err(), Some(Error::Recovery));
+        assert_eq!(ring.export(&old, 0).await.err(), Some(Error::Recovery));
+
+        set_recovery(dir, &old).await.expect("set");
+        assert_eq!(ring.export(&new, 0).await.err(), Some(Error::Recovery));
+        let held = ring.recovery().await.expect("lock");
+        assert_eq!(held.public(), old.public());
+        assert_eq!(held.mac_key().expose(), old.mac_key().expose());
+        let (next, sealed) = ring.export(&held, 0).await.expect("export");
+        assert_eq!(next, 0);
+        let export = KeyExport::open(&first, &sealed).expect("opens");
+        assert!(export.tenants.keys().eq(&[3]));
+        assert!(KeyExport::open(&second, &sealed).is_err());
+
+        set_recovery(dir, &new).await.expect("replace");
+        assert!(ring.export(&old, 0).await.is_ok());
+        let held = ring.recovery().await.expect("lock");
+        assert_eq!(held.id(), new.id());
+        assert_eq!(ring.export(&old, 0).await.err(), Some(Error::Recovery));
+        let (_, after) = ring.export(&held, 0).await.expect("export");
+        assert!(KeyExport::open(&second, &after).is_ok());
+        assert!(KeyExport::open(&first, &after).is_err());
+        sleep(Duration::from_secs(2)).await;
+        (sealed, *export.tenants[&3].key.expose())
+    });
+    assert!(!sealed.windows(32).any(|window| window == tenant));
+    let disk = driver.crash();
+    let audit = disk.contents(&Path::new(DIR).join("audit")).expect("audit");
+    let text = String::from_utf8(audit.to_vec()).expect("text");
+    assert!(text.contains(&format!(" export 0 0 {DAY} ")), "{text}");
 }
 
 #[test]

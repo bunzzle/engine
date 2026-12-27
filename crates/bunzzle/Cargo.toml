@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 admin = { path = "../admin" }
+crypto = { path = "../crypto" }
 keys = { path = "../keys" }
 node = { path = "../node" }
 rt = { path = "../rt" }
@@ -15,7 +16,6 @@ sys = { path = "../sys" }
 
 [dev-dependencies]
 aws-lc-rs = "=1.19.0"
-crypto = { path = "../crypto" }
 dkim = { path = "../dkim" }
 
 [[test]]

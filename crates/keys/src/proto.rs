@@ -71,6 +71,11 @@ pub enum Request {
         hook: u32,
         version: u8,
     },
+    Recovery,
+    Export {
+        lock: [u8; 8],
+        after: u32,
+    },
 }
 
 pub enum Answer {
@@ -102,10 +107,18 @@ pub enum Answer {
         blob: Vec<u8>,
     },
     Signature(Vec<u8>),
+    Recovery {
+        public: [u8; 32],
+        mac: Secret<32>,
+    },
+    Export {
+        next: u32,
+        sealed: Vec<u8>,
+    },
     Refused(Error),
 }
 
-const REFUSALS: [Error; 11] = [
+const REFUSALS: [Error; 12] = [
     Error::Unknown,
     Error::Generation,
     Error::Pending,
@@ -117,6 +130,7 @@ const REFUSALS: [Error; 11] = [
     Error::Bad,
     Error::Unreadable,
     Error::Conflict,
+    Error::Recovery,
 ];
 
 fn refusal_code(error: Error) -> u8 {
@@ -301,6 +315,8 @@ impl Request {
                     &[*version],
                 ],
             ),
+            Self::Recovery => frame(out, 13, id, &[]),
+            Self::Export { lock, after } => frame(out, 14, id, &[lock, &after.to_le_bytes()]),
         }
     }
 
@@ -422,6 +438,11 @@ impl Request {
                 generation: r.u32()?,
                 days: r.u16()?,
             },
+            13 => Self::Recovery,
+            14 => Self::Export {
+                lock: r.array()?,
+                after: r.u32()?,
+            },
             _ => return Err(Error::Bad),
         };
         r.end()?;
@@ -508,6 +529,15 @@ impl Answer {
             Self::Signature(signature) => {
                 frame(out, 0x85, id, &[&length(signature), signature]);
             }
+            Self::Recovery { public, mac } => frame(out, 0x86, id, &[public, mac.expose()]),
+            Self::Export { next, sealed } => {
+                frame(
+                    out,
+                    0x87,
+                    id,
+                    &[&next.to_le_bytes(), &length(sealed), sealed],
+                );
+            }
             Self::Refused(error) => frame(out, 0xff, id, &[&[refusal_code(*error)]]),
         }
     }
@@ -574,6 +604,14 @@ impl Answer {
                 blob: r.bytes()?,
             },
             0x85 => Self::Signature(r.bytes()?),
+            0x86 => Self::Recovery {
+                public: r.array()?,
+                mac: r.secret()?,
+            },
+            0x87 => Self::Export {
+                next: r.u32()?,
+                sealed: r.bytes()?,
+            },
             0xff => Self::Refused(refusal(r.u8()?)),
             _ => return Err(Error::Bad),
         };
@@ -597,6 +635,8 @@ impl Answer {
             Self::Key(_) => 32,
             Self::Dkim { public, blob } => 4 + public.len() + blob.len(),
             Self::Signature(signature) => 2 + signature.len(),
+            Self::Recovery { .. } => 64,
+            Self::Export { sealed, .. } => 6 + sealed.len(),
             Self::Refused(_) => 1,
         }
     }
@@ -713,6 +753,11 @@ mod tests {
                 alg: DkimAlg::Ed25519Sha256,
                 digest: [8; 32],
             },
+            Request::Recovery,
+            Request::Export {
+                lock: [4; 8],
+                after: 5,
+            },
         ]
     }
 
@@ -786,8 +831,17 @@ mod tests {
                 blob: vec![2; 1_250],
             },
             Answer::Signature(vec![3; 256]),
+            Answer::Recovery {
+                public: [4; 32],
+                mac: Secret::new([5; 32]),
+            },
+            Answer::Export {
+                next: 6,
+                sealed: vec![7; 3_800],
+            },
             Answer::Refused(Error::Busy),
             Answer::Refused(Error::Conflict),
+            Answer::Refused(Error::Recovery),
         ];
         for answer in answers {
             let mut out = Plain::with_capacity(answer.size());

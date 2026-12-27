@@ -126,10 +126,6 @@ pub fn open(master: &Master, bytes: &[u8]) -> Result<Plain, Error> {
     Ok(Plain::new(clear))
 }
 
-pub fn sealed_len(bytes: &[u8]) -> Option<usize> {
-    Header::decode(bytes).map(|header| HEADER + header.length as usize)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{HEADER, Header, MASTER, Master, open, seal};

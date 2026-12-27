@@ -22,6 +22,11 @@ impl Plain {
     pub fn push(&mut self, byte: u8) {
         self.extend_from_slice(&[byte]);
     }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        sys::mem::wipe(&mut self.0[len..]);
+        self.0.truncate(len);
+    }
 }
 
 impl std::ops::Deref for Plain {

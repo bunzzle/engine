@@ -21,6 +21,7 @@ pub enum Error {
     Peer,
     Changed,
     Conflict,
+    Recovery,
     Crypto(crypto::Error),
 }
 
@@ -61,6 +62,10 @@ impl fmt::Display for Error {
             ),
             Self::Changed => write!(f, "keys serve another vault than before"),
             Self::Conflict => write!(f, "dkim key id holds another key"),
+            Self::Recovery => write!(
+                f,
+                "no recovery code yet, or it changed meanwhile; see `bunzzle keys recovery`"
+            ),
             Self::Crypto(error) => write!(f, "{error}"),
         }
     }

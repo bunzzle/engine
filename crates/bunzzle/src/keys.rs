@@ -1,22 +1,27 @@
 use std::fmt::Write;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use crypto::Code;
 use keys::{Audit, Listed, Server, Settings, Vault};
 use node::{clear_socket, notify_ready, socket_path, user_id};
 use rt::{Native, Runtime, UnixListener};
 
 const DAY_MS: u64 = 86_400_000;
 const SOCKET_MODE: u32 = 0o666;
+const TRIES: usize = 3;
 
 pub enum Command {
     Init {
         dir: PathBuf,
     },
     List {
+        dir: PathBuf,
+    },
+    Recovery {
         dir: PathBuf,
     },
     Run {
@@ -26,13 +31,14 @@ pub enum Command {
     },
 }
 
-pub const USAGE: &str = "usage: bunzzle keys init <dir>\n       bunzzle keys list <dir>\n       bunzzle keys run <dir> <socket> <engine user>";
+pub const USAGE: &str = "usage: bunzzle keys init <dir>\n       bunzzle keys list <dir>\n       bunzzle keys recovery <dir>\n       bunzzle keys run <dir> <socket> <engine user>";
 
 impl Command {
     pub fn parse(args: &[String]) -> Option<Self> {
         match args {
             [init, dir] if init == "init" => Some(Self::Init { dir: dir.into() }),
             [list, dir] if list == "list" => Some(Self::List { dir: dir.into() }),
+            [recovery, dir] if recovery == "recovery" => Some(Self::Recovery { dir: dir.into() }),
             [run, dir, socket, engine] if run == "run" => Some(Self::Run {
                 dir: dir.into(),
                 socket: socket.into(),
@@ -132,6 +138,16 @@ pub fn run(command: Command) -> Result<(), String> {
             print!("{}", listing(listed.0, &listed.1));
             Ok(())
         }
+        Command::Recovery { dir } => {
+            private_dir(&dir, uid)?;
+            if !dir.join("phase").exists() {
+                return Err(format!(
+                    "no key vault in {}; run `bunzzle keys init` first",
+                    dir.display()
+                ));
+            }
+            new_code(dir)
+        }
         Command::Run {
             dir,
             socket,
@@ -148,6 +164,63 @@ pub fn run(command: Command) -> Result<(), String> {
             runtime()?.block_on(serve(dir, socket, engine))
         }
     }
+}
+
+fn new_code(dir: PathBuf) -> Result<(), String> {
+    let runtime = runtime()?;
+    let vault = dir.clone();
+    let replaces = runtime.block_on(async move { keys::recovery(&vault).await.is_ok() });
+    let code = Code::random().map_err(|e| e.to_string())?;
+    show(&code, replaces, &mut io::stdout()).map_err(|e| format!("stdout: {e}"))?;
+    confirm(&code, &mut io::stdin().lock(), &mut io::stderr())?;
+    let lock = code.lock().map_err(|e| e.to_string())?;
+    runtime
+        .block_on(async move { keys::set_recovery(&dir, &lock).await })
+        .map_err(|e| e.to_string())?;
+    println!("The recovery code is set.");
+    Ok(())
+}
+
+fn show(code: &Code, replaces: bool, out: &mut impl io::Write) -> io::Result<()> {
+    out.write_all(b"Recovery code:\n\n    ")?;
+    out.write_all(&code.text())?;
+    out.write_all(
+        b"\n\nWrite it down and keep it in two safe places, not on this server.\n\
+        It is shown only now. Without it, a backup cannot be restored.\n",
+    )?;
+    if replaces {
+        out.write_all(
+            b"It replaces the code from before. Older backups open only with the old code:\n\
+            keep that code as long as you keep them, and make a new backup now.\n",
+        )?;
+    }
+    out.flush()
+}
+
+fn confirm(
+    code: &Code,
+    input: &mut impl BufRead,
+    prompt: &mut impl io::Write,
+) -> Result<(), String> {
+    for _ in 0..TRIES {
+        let _ = write!(prompt, "Type the code to confirm: ");
+        let _ = prompt.flush();
+        let mut line = String::new();
+        let read = input
+            .read_line(&mut line)
+            .map_err(|e| format!("stdin: {e}"))?;
+        let same = Code::parse(&line).is_some_and(|typed| typed.text()[..] == code.text()[..]);
+        let mut line = line.into_bytes();
+        sys::mem::wipe(&mut line);
+        if same {
+            return Ok(());
+        }
+        if read == 0 {
+            break;
+        }
+        let _ = writeln!(prompt, "That is not the code.");
+    }
+    Err("the code was not confirmed; nothing changed".into())
 }
 
 pub fn listing(day: u32, listed: &[Listed]) -> String {
@@ -194,7 +267,11 @@ mod tests {
 
     use keys::Listed;
 
-    use super::{Command, bind, clear_socket, listing, lock, private_dir, socket_path};
+    use crypto::Code;
+
+    use super::{
+        Command, bind, clear_socket, confirm, listing, lock, private_dir, show, socket_path,
+    };
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("bunzzle-keys-{}-{name}", std::process::id()));
@@ -222,8 +299,54 @@ mod tests {
             Command::parse(&args(&["list", "/k"])),
             Some(Command::List { .. })
         ));
+        assert!(matches!(
+            Command::parse(&args(&["recovery", "/k"])),
+            Some(Command::Recovery { .. })
+        ));
+        assert!(Command::parse(&args(&["recovery"])).is_none());
         assert!(Command::parse(&args(&["run", "/k"])).is_none());
         assert!(Command::parse(&args(&[])).is_none());
+    }
+
+    #[test]
+    fn a_recovery_code_counts_only_when_typed_back() {
+        let code = Code::random().expect("code");
+        let other = Code::random().expect("code");
+        let text = |code: &Code| String::from_utf8(code.text().to_vec()).expect("text");
+        let typed = |input: String| confirm(&code, &mut input.as_bytes(), &mut Vec::new());
+        assert!(typed(text(&code)).is_ok());
+        assert!(
+            typed(format!(
+                "{}\n",
+                text(&code).to_lowercase().replace('-', " ")
+            ))
+            .is_ok()
+        );
+        assert!(typed(format!("\n{}\n{}\n", text(&other), text(&code))).is_ok());
+        for wrong in [
+            String::new(),
+            "\n".into(),
+            format!("{}\n", text(&other)),
+            format!("{}\n", &text(&code)[1..]),
+            format!("\n\n\n{}\n", text(&code)),
+        ] {
+            assert!(typed(wrong).is_err());
+        }
+    }
+
+    #[test]
+    fn a_replaced_recovery_code_keeps_older_backups_in_mind() {
+        let code = Code::random().expect("code");
+        let shown = |replaces| {
+            let mut out = Vec::new();
+            show(&code, replaces, &mut out).expect("show");
+            String::from_utf8(out).expect("text")
+        };
+        let text = String::from_utf8(code.text().to_vec()).expect("text");
+        assert_eq!(shown(false).matches(&text).count(), 1);
+        assert!(!shown(false).contains("old code"));
+        assert_eq!(shown(true).matches(&text).count(), 1);
+        assert!(shown(true).contains("Older backups open only with the old code"));
     }
 
     #[test]
