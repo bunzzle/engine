@@ -725,6 +725,7 @@ fn a_sweep_behind_waiting_names_ends_when_its_core_closes() {
     for seed in 0..16 {
         closed_with_names_waiting(300 + seed, Duration::from_micros(seed * 3000));
     }
+    closed_with_names_waiting(300, Duration::from_millis(15));
 }
 
 #[test]
