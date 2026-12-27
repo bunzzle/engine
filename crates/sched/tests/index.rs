@@ -8835,6 +8835,29 @@ fn a_late_drop_leaves_the_mail_of_a_new_generation() {
     cluster.stop();
 }
 
+#[test]
+fn a_delete_goes_on_without_its_caller() {
+    let driver = Rc::new(SimDriver::with_disk(67, Config::default(), created(67)));
+    let cluster = started_with_keys(&driver, 2);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        keys_listening().await;
+        ready(&nodes).await;
+        filled(&nodes, &[1], 3).await;
+        let control = control_of(&nodes);
+        let mut asked = Box::pin(control.delete_tenant(1));
+        poll_fn(|cx| {
+            assert!(asked.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(asked);
+        state_reached(control, 1, State::Deleted).await;
+        nothing_left(&nodes, 1);
+    });
+    cluster.stop();
+}
+
 fn drops_of(nodes: &[Node<Idle>]) -> u64 {
     nodes.iter().map(Node::tenant_drops).sum()
 }

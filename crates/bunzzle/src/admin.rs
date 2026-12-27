@@ -13,6 +13,8 @@ pub const USAGE: &str = "usage: bunzzle admin <config> status
        bunzzle admin <config> tenant create <id> <pool>[,<pool>...] [rate=<n>] [burst=<n>] [connections=<n>] [queued=<n>]
        bunzzle admin <config> tenant suspend <id>
        bunzzle admin <config> tenant resume <id>
+       bunzzle admin <config> tenant delete <id> domain <domain>
+       bunzzle admin <config> tenant delete <id> without-domains
        bunzzle admin <config> pool list [from <id>]
        bunzzle admin <config> pool set <id> <ip>=<weight>[,<ip>=<weight>...]
        bunzzle admin <config> queue list <tenant> [from <id>]
@@ -40,8 +42,7 @@ pub fn parse(args: &[String]) -> Option<(&str, Request)> {
     let words: Vec<&str> = rest.iter().map(String::as_str).collect();
     let request = match words.as_slice() {
         ["status"] => Request::Status,
-        ["tenant", "list"] => Request::TenantList(0),
-        ["tenant", "list", "from", id] => Request::TenantList(id.parse().ok()?),
+        ["tenant", words @ ..] => tenant(words)?,
         ["pool", "list"] => Request::PoolList(0),
         ["pool", "list", "from", id] => Request::PoolList(id.parse().ok()?),
         ["queue", "list", tenant] => Request::QueueList {
@@ -121,11 +122,6 @@ pub fn parse(args: &[String]) -> Option<(&str, Request)> {
             tenant: tenant.parse().ok()?,
             address: short(address)?,
         },
-        ["tenant", "suspend", id] => Request::TenantSuspend(id.parse().ok()?),
-        ["tenant", "resume", id] => Request::TenantResume(id.parse().ok()?),
-        ["tenant", "create", id, pools, options @ ..] => {
-            Request::TenantCreate(tenant(id, pools, options)?)
-        }
         ["pool", "set", id, addresses] => Request::PoolSet(PoolSpec {
             id: id.parse().ok()?,
             addresses: list(addresses, |item| {
@@ -138,7 +134,28 @@ pub fn parse(args: &[String]) -> Option<(&str, Request)> {
     Some((config, request))
 }
 
-fn tenant(id: &str, pools: &str, options: &[&str]) -> Option<TenantSpec> {
+fn tenant(words: &[&str]) -> Option<Request> {
+    Some(match words {
+        ["list"] => Request::TenantList(0),
+        ["list", "from", id] => Request::TenantList(id.parse().ok()?),
+        ["create", id, pools, options @ ..] => {
+            Request::TenantCreate(tenant_spec(id, pools, options)?)
+        }
+        ["suspend", id] => Request::TenantSuspend(id.parse().ok()?),
+        ["resume", id] => Request::TenantResume(id.parse().ok()?),
+        ["delete", id, "domain", name] => Request::TenantDelete {
+            tenant: id.parse().ok()?,
+            domain: Some(short(name)?),
+        },
+        ["delete", id, "without-domains"] => Request::TenantDelete {
+            tenant: id.parse().ok()?,
+            domain: None,
+        },
+        _ => return None,
+    })
+}
+
+fn tenant_spec(id: &str, pools: &str, options: &[&str]) -> Option<TenantSpec> {
     let mut spec = TenantSpec {
         id: id.parse().ok()?,
         pools: list(pools, |pool| pool.parse().ok())?,
@@ -454,6 +471,34 @@ mod tests {
             parsed(&["domain", "list", "5", "from", "9"]),
             Some(Request::DomainList { tenant: 5, from: 9 })
         );
+    }
+
+    #[test]
+    fn parses_tenant_deletions() {
+        assert_eq!(
+            parsed(&["tenant", "delete", "7", "domain", "example.org"]),
+            Some(Request::TenantDelete {
+                tenant: 7,
+                domain: Some("example.org".to_owned()),
+            })
+        );
+        assert_eq!(
+            parsed(&["tenant", "delete", "7", "without-domains"]),
+            Some(Request::TenantDelete {
+                tenant: 7,
+                domain: None,
+            })
+        );
+        for incomplete in [
+            &["tenant", "delete", "7"][..],
+            &["tenant", "delete", "7", "domain"],
+            &["tenant", "delete", "7", "domain", ""],
+            &["tenant", "delete", "7", "example.org"],
+            &["tenant", "delete", "7", "without-domains", "example.org"],
+            &["tenant", "delete", "x", "without-domains"],
+        ] {
+            assert_eq!(parsed(incomplete), None, "{incomplete:?}");
+        }
     }
 
     #[test]

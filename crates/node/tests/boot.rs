@@ -76,6 +76,17 @@ impl Transport for Refusing {
     }
 }
 
+struct Keeping;
+
+impl Transport for Keeping {
+    async fn send(&self, attempt: Attempt) -> Vec<Answered> {
+        if attempt.destination.domain.as_ref() == "example.com" {
+            return Refusing.send(attempt).await;
+        }
+        Vec::new()
+    }
+}
+
 fn recipient(tenant: u32, n: u32) -> String {
     match n {
         0 => SHARED.to_owned(),
@@ -1665,6 +1676,161 @@ fn admin_lists_shows_and_removes_suppressions_of_one_tenant() {
         }
     });
     stopped(&driver, node);
+}
+
+fn delete(tenant: u32, domain: Option<&str>) -> admin::Request {
+    admin::Request::TenantDelete {
+        tenant,
+        domain: domain.map(str::to_owned),
+    }
+}
+
+async fn tenant_is(id: u32, state: &str) {
+    let line = format!("tenant {id} {state} ");
+    for _ in 0..600 {
+        let (_, tenants) = ask(admin::Request::TenantList(id)).await;
+        if tenants.starts_with(&line) {
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("tenant {id} never {state}");
+}
+
+async fn belongings(tenant: u32) -> Vec<String> {
+    use admin::Request::{DomainList, KeyList, QueueList, SuppressionList, TenantList};
+    let mut found = Vec::new();
+    for request in [
+        TenantList(tenant),
+        QueueList { tenant, from: 0 },
+        KeyList { tenant, from: 0 },
+        DomainList { tenant, from: 0 },
+        SuppressionList {
+            tenant,
+            after: None,
+        },
+    ] {
+        let (code, text) = ask(request).await;
+        assert_eq!(code, admin::Code::Ok, "{text}");
+        found.push(text.lines().next().expect("a line").to_owned());
+    }
+    found
+}
+
+async fn refused_deletes() {
+    use admin::Code::{NotFound, Ok, Refused};
+    for domain in [Some("example.org"), None] {
+        let missing = (NotFound, "tenant 9 not found".to_owned());
+        assert_eq!(ask(delete(9, domain)).await, missing);
+        let active = (Refused, "tenant 5 is active, suspend it first".to_owned());
+        assert_eq!(ask(delete(5, domain)).await, active);
+    }
+    assert_eq!(ask(admin::Request::TenantSuspend(5)).await.0, Ok);
+    for name in ["example.net", "example.edu", "org", "a..b"] {
+        let unknown = format!("domain {name:?} of tenant 5 not found");
+        assert_eq!(ask(delete(5, Some(name))).await, (NotFound, unknown));
+    }
+    let named = (Refused, "tenant 5 has domains, name one of them".to_owned());
+    assert_eq!(ask(delete(5, None)).await, named);
+    tenant_is(5, "suspended").await;
+}
+
+async fn deleted_for_good(id: u32) {
+    use admin::Code::{NotFound, Ok, Refused};
+    use admin::Request::{DomainList, KeyList, TenantResume, TenantSuspend};
+    for domain in [Some("example.org"), Some("example.net"), None] {
+        let already = format!("tenant {id} already deleted");
+        assert_eq!(ask(delete(id, domain)).await, (Ok, already));
+    }
+    for request in [TenantResume(id), TenantSuspend(id)] {
+        let deleted = format!("tenant {id} is deleted");
+        assert_eq!(ask(request).await, (Refused, deleted));
+    }
+    let used = format!("tenant {id} is deleted, its id cannot be used again");
+    assert_eq!(ask(tenant(id, &[1])).await, (Refused, used));
+    let missing = format!("tenant {id} not found");
+    for request in [
+        KeyList {
+            tenant: id,
+            from: 0,
+        },
+        DomainList {
+            tenant: id,
+            from: 0,
+        },
+    ] {
+        assert_eq!(ask(request).await, (NotFound, missing.clone()));
+    }
+}
+
+#[test]
+fn admin_deletes_a_suspended_tenant_and_nothing_of_another() {
+    use admin::Code::{NotFound, Ok};
+    use admin::Request::{PoolSet, TenantSuspend};
+    let driver = created(45);
+    let extra = format!("[admin]\nsocket = \"{ADMIN}\"\n");
+    let node = booted_with(&driver, config_with(7, &extra), CORES, || Keeping);
+    let kept = node.machine.block_on(0, async move {
+        drop(serving().await);
+        let zone = dns_up().await;
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        assert_eq!(ask(PoolSet(pool)).await.0, Ok);
+        let first = sender(&zone, 5, "example.org").await;
+        let second = sender(&zone, 6, "example.net").await;
+        let to = |tenant| [recipient(tenant, 0), "bob@later.example".to_owned()];
+        for (tenant, secret, from) in [
+            (5, &first, "ann@example.org"),
+            (6, &second, "ann@example.net"),
+        ] {
+            let sent = post(secret, from, &to(tenant)).await;
+            assert!(sent.starts_with("HTTP/1.1 200 "), "{sent}");
+            settled(tenant, 1).await;
+        }
+        let kept = belongings(6).await;
+        belongings(5).await;
+
+        refused_deletes().await;
+        let (code, text) = ask(delete(5, Some("Example.ORG"))).await;
+        assert_eq!(code, Ok);
+        assert!(text.starts_with("tenant 5 deleting, version "), "{text}");
+        tenant_is(5, "deleted").await;
+        deleted_for_good(5).await;
+        let denied = post(&first, "ann@example.org", &to(5)).await;
+        assert!(denied.starts_with("HTTP/1.1 401 "), "{denied}");
+        assert_eq!(belongings(6).await, kept);
+
+        assert_eq!(ask(tenant(7, &[1])).await.0, Ok);
+        assert_eq!(ask(TenantSuspend(7)).await.0, Ok);
+        assert_eq!(ask(delete(7, Some("example.net"))).await.0, NotFound);
+        assert_eq!(ask(delete(7, None)).await.0, Ok);
+        tenant_is(7, "deleted").await;
+        deleted_for_good(7).await;
+        assert_eq!(belongings(6).await, kept);
+        kept
+    });
+    stopped(&driver, node);
+
+    let node = booted_with(&driver, config_with(7, &extra), CORES, || Keeping);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        for id in [5, 7] {
+            deleted_for_good(id).await;
+        }
+        assert_eq!(belongings(6).await, kept);
+        assert_eq!(ask(TenantSuspend(6)).await.0, Ok);
+        assert_eq!(ask(admin::Request::TenantResume(6)).await.0, Ok);
+    });
+    stopped(&driver, node);
+
+    let machine = Machine::new(Rc::clone(&driver), 1, Stalls::default());
+    machine.block_on(0, async {
+        let vault = Vault::open(Path::new(KEYS)).await.expect("vault");
+        let tenants: Vec<u32> = vault.listed().iter().map(|l| l.tenant).collect();
+        assert_eq!(tenants, [6]);
+    });
 }
 
 #[test]

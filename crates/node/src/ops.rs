@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use admin::{Admin, Code, Handler, PoolSpec, Reply, Request, TenantSpec};
 use control::{
-    Domain, Limits, Object, Pool, Scopes, SiteHealth, State, Table, Tenant, Verification,
+    Domain, Limits, Object, Pool, Scopes, SiteHealth, State, Table, Tenant, Update, Verification,
 };
 use crypto::Secret;
 use dns::Resolver;
@@ -20,6 +20,12 @@ const SUPPRESSIONS: usize = 100;
 enum Stop {
     Reply(Reply),
     Error(sched::Error),
+}
+
+impl From<Reply> for Stop {
+    fn from(reply: Reply) -> Self {
+        Self::Reply(reply)
+    }
 }
 
 impl From<sched::Error> for Stop {
@@ -52,6 +58,7 @@ impl<T: Transport + 'static> Handler for Ops<T> {
             Request::TenantCreate(spec) => self.create(spec).await,
             Request::TenantSuspend(id) => self.switch(id, State::Active, State::Suspended).await,
             Request::TenantResume(id) => self.switch(id, State::Suspended, State::Active).await,
+            Request::TenantDelete { tenant, domain } => self.delete(tenant, domain).await,
             Request::PoolSet(spec) => self.pool(spec).await,
             Request::QueueList { tenant, from } => self.queues(tenant, from).await,
             Request::QueueRetry { tenant, queue } => {
@@ -349,10 +356,7 @@ impl<T: Transport + 'static> Ops<T> {
         }
         let found = domains::find(&self.node.table(), tenant, name).cloned();
         let Some(domain) = found else {
-            return Reply::new(
-                Code::NotFound,
-                format!("domain {name:?} of tenant {tenant} not found"),
-            );
+            return domain_not_found(tenant, name);
         };
         let Ok(seed) = Secret::<32>::random() else {
             return Reply::new(Code::Failed, "no random bytes");
@@ -477,7 +481,11 @@ impl<T: Transport + 'static> Ops<T> {
         let command = format!("tenant create {id}");
         self.write(command, format!("tenant {id} created"), move |table| {
             if let Some(current) = table.tenant(id) {
-                let reply = if *current == wanted {
+                let reply = if current.state.deleted() {
+                    let state = state(current.state);
+                    let text = format!("tenant {id} is {state}, its id cannot be used again");
+                    Reply::new(Code::Refused, text)
+                } else if *current == wanted {
                     Reply::new(Code::Ok, format!("tenant {id} exists with this spec"))
                 } else {
                     Reply::new(Code::Refused, format!("tenant {id} exists"))
@@ -528,6 +536,16 @@ impl<T: Transport + 'static> Ops<T> {
         .await
     }
 
+    async fn delete(&self, id: u32, domain: Option<String>) -> Reply {
+        let command = match &domain {
+            Some(name) => format!("tenant delete {id} domain {name:?}"),
+            None => format!("tenant delete {id} without-domains"),
+        };
+        let allow = move |table: &Table| deletable(table, id, domain.as_deref());
+        let result = self.node.delete_tenant_if(id, allow).await;
+        written(&command, &format!("tenant {id} deleting"), result)
+    }
+
     async fn pool(&self, spec: PoolSpec) -> Reply {
         let id = spec.id;
         let addresses: Vec<(IpAddr, u16)> = spec
@@ -558,24 +576,51 @@ impl<T: Transport + 'static> Ops<T> {
     where
         F: FnOnce(&Table) -> Result<Object, Stop> + 'static,
     {
-        let reply = match self.node.write_with(build).await {
-            Ok(update) => Reply::new(Code::Ok, format!("{done}, version {}\n", update.version)),
-            Err(Stop::Reply(reply)) => reply,
-            Err(Stop::Error(sched::Error::Control(control::Error::Busy))) => {
-                Reply::new(Code::Busy, "another change is being written")
-            }
-            Err(Stop::Error(sched::Error::Control(
-                error @ (control::Error::Invalid(_) | control::Error::Refused),
-            ))) => Reply::new(Code::Refused, error.to_string()),
-            Err(Stop::Error(error)) => Reply::new(Code::Failed, error.to_string()),
-        };
-        eprintln!(
-            "admin {command}: {:?} {}",
-            reply.code,
-            reply.text.trim_end()
-        );
-        reply
+        written(&command, &done, self.node.write_with(build).await)
     }
+}
+
+fn written(command: &str, done: &str, result: Result<Update, Stop>) -> Reply {
+    let reply = match result {
+        Ok(update) => Reply::new(Code::Ok, format!("{done}, version {}\n", update.version)),
+        Err(Stop::Reply(reply)) => reply,
+        Err(Stop::Error(sched::Error::Control(control::Error::Busy))) => {
+            Reply::new(Code::Busy, "another change is being written")
+        }
+        Err(Stop::Error(sched::Error::Control(
+            error @ (control::Error::Invalid(_) | control::Error::Refused),
+        ))) => Reply::new(Code::Refused, error.to_string()),
+        Err(Stop::Error(error)) => Reply::new(Code::Failed, error.to_string()),
+    };
+    logged(command, &reply);
+    reply
+}
+
+fn deletable(table: &Table, id: u32, domain: Option<&str>) -> Result<(), Stop> {
+    let tenant = table.tenant(id).ok_or_else(|| tenant_not_found(id))?;
+    match tenant.state {
+        State::Suspended => {}
+        State::Active => {
+            let text = format!("tenant {id} is active, suspend it first");
+            return Err(Reply::new(Code::Refused, text).into());
+        }
+        State::Deleting | State::Deleted => {
+            let text = format!("tenant {id} already {}", state(tenant.state));
+            return Err(Reply::new(Code::Ok, text).into());
+        }
+    }
+    let Some(name) = domain else {
+        let mut domains = table.domains(id);
+        if domains.any(|d| d.generation == tenant.generation) {
+            let text = format!("tenant {id} has domains, name one of them");
+            return Err(Reply::new(Code::Refused, text).into());
+        }
+        return Ok(());
+    };
+    if domains::find(table, id, name).is_none() {
+        return Err(domain_not_found(id, name).into());
+    }
+    Ok(())
 }
 
 fn domain_line(domain: &Domain) -> String {
@@ -652,6 +697,13 @@ fn logged_line(command: &str, reply: &Reply) {
 
 fn tenant_not_found(tenant: u32) -> Reply {
     Reply::new(Code::NotFound, format!("tenant {tenant} not found"))
+}
+
+fn domain_not_found(tenant: u32, name: &str) -> Reply {
+    Reply::new(
+        Code::NotFound,
+        format!("domain {name:?} of tenant {tenant} not found"),
+    )
 }
 
 fn key_not_found(tenant: u32, id: u32) -> Reply {

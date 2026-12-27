@@ -60,8 +60,12 @@ fn install() {
     place.send(&token);
     delivered(&place, &["by json", "by raw", "by smtp"], &records);
     suppressions(&place, &token, &mut records);
-    stopping(&place, &token, &records, &mut running);
+    let mut subjects = stopping(&place, &token, &records, &mut running);
+    deleting(&place, &token, &mut records, &mut running, &mut subjects);
     running.finish();
+    let vault = bunzzle(KEYS, &["keys", "list", &place.path("keys")]);
+    let left: Vec<&str> = vault.lines().skip(2).collect();
+    assert!(left.len() == 1 && left[0].starts_with("5 1 "), "{vault}");
 }
 
 fn delivered(place: &Place, subjects: &[&str], records: &[(String, String)]) {
@@ -124,7 +128,12 @@ fn suppressions(place: &Place, token: &str, records: &mut Vec<(String, String)>)
     delivered(place, &subjects, records);
 }
 
-fn stopping(place: &Place, token: &str, records: &[(String, String)], running: &mut Running) {
+fn stopping(
+    place: &Place,
+    token: &str,
+    records: &[(String, String)],
+    running: &mut Running,
+) -> Vec<&'static str> {
     let before = place.mail().len();
     let mark = |name: &str| place.dir.join("mail").join(name);
     let send = |subject| {
@@ -182,7 +191,7 @@ fn stopping(place: &Place, token: &str, records: &[(String, String)], running: &
     running.serve(place);
     send("after the stop");
     until("the waiting mail", || place.mail().len() >= before + 3);
-    let subjects = [
+    let subjects = vec![
         "by json",
         "by raw",
         "by smtp",
@@ -193,6 +202,123 @@ fn stopping(place: &Place, token: &str, records: &[(String, String)], running: &
         "after the stop",
     ];
     delivered(place, &subjects, records);
+    subjects
+}
+
+fn hold(place: &Place, tenant: &str, domain: &str, token: &str) {
+    let mark = |name: &str| place.dir.join("mail").join(name);
+    let _ = fs::remove_file(mark("held"));
+    fs::write(mark("hold"), "").expect("hold");
+    let from = format!("ann@{domain}");
+    place
+        .json(token, &from, "bob@example.com", "never sent")
+        .expect("accepted");
+    until("the held delivery", || mark("held").exists());
+    place
+        .admin(&["tenant", "suspend", tenant])
+        .expect("suspend");
+}
+
+fn release(place: &Place) {
+    fs::remove_file(place.dir.join("mail/hold")).expect("hold");
+}
+
+fn deleting(
+    place: &Place,
+    token: &str,
+    records: &mut Vec<(String, String)>,
+    running: &mut Running,
+    subjects: &mut Vec<&'static str>,
+) {
+    let delete = |args: &[&str]| place.admin(&[&["tenant", "delete"], args].concat());
+    let is = |id: &str, state: &str| {
+        let tenants = place.admin(&["tenant", "list", "from", id]).expect("list");
+        tenants.starts_with(&format!("tenant {id} {state} "))
+    };
+    let refused = |reply: Result<String, String>, text: &str| {
+        let error = reply.expect_err("refused");
+        assert!(error.contains(text), "{error}");
+    };
+    let owned =
+        |tenant| ["key", "domain"].map(|what| place.admin(&[what, "list", tenant]).expect("list"));
+    let use_key = |token: &str, domain: &str| {
+        let from = format!("ann@{domain}");
+        let sent = place.json(token, &from, "bob@example.com", "never sent");
+        sent.map(|()| String::new())
+    };
+    let kept = owned("5");
+
+    refused(delete(&["6", "domain", "example.net"]), "suspend it first");
+    let token6 = place.key("6");
+    hold(place, "6", "example.net", &token6);
+    refused(delete(&["6", "without-domains"]), "has domains");
+    refused(delete(&["6", "domain", "example.org"]), "not found");
+    assert!(is("6", "suspended"));
+    let reply = delete(&["6", "domain", "example.net"]).expect("delete");
+    assert!(reply.starts_with("tenant 6 deleting, version "), "{reply}");
+    until("the key deletion", || {
+        let audit = fs::read_to_string(place.dir.join("keys/audit")).expect("audit");
+        audit.contains(" delete 6 1 ")
+    });
+    assert!(is("6", "deleting"));
+    let again = delete(&["6", "domain", "example.net"]);
+    assert_eq!(
+        again.as_deref().map(str::trim),
+        Ok("tenant 6 already deleting")
+    );
+    refused(
+        place.admin(&["tenant", "resume", "6"]),
+        "tenant 6 is deleting",
+    );
+    release(place);
+    until("the deleted tenant", || is("6", "deleted"));
+    refused(use_key(&token6, "example.net"), "401");
+    assert_eq!(place.mail().len(), subjects.len());
+    println!("tenant 6: deleted while a delivery was open");
+
+    for (id, domain, signal) in [
+        ("7", "example.edu", "-TERM"),
+        ("8", "example.info", "-KILL"),
+    ] {
+        let token = place.sender(id, domain, records);
+        hold(place, id, domain, &token);
+        delete(&[id, "domain", domain]).expect("delete");
+        assert!(is(id, "deleting"));
+        let (status, waited) = running.end(signal);
+        assert_eq!(status.success(), signal == "-TERM", "{status}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+        running.serve(place);
+        until("the resumed deletion", || is(id, "deleted"));
+        release(place);
+        refused(use_key(&token, domain), "401");
+        println!("tenant {id}: deleted after {signal} during the deletion");
+    }
+
+    place
+        .admin(&["tenant", "create", "9", "1"])
+        .expect("create");
+    place.admin(&["tenant", "suspend", "9"]).expect("suspend");
+    refused(delete(&["9", "domain", "example.org"]), "not found");
+    delete(&["9", "without-domains"]).expect("delete");
+    until("the tenant without domains", || is("9", "deleted"));
+    refused(
+        place.admin(&["tenant", "create", "9", "1"]),
+        "cannot be used again",
+    );
+
+    assert_eq!(owned("5"), kept);
+    place
+        .json(
+            token,
+            "ann@example.org",
+            "bob@example.com",
+            "after the deletions",
+        )
+        .expect("accepted");
+    subjects.push("after the deletions");
+    delivered(place, subjects, records);
+    sleep(SLOW);
+    delivered(place, subjects, records);
 }
 
 fn record(line: &str) -> (String, String) {
@@ -288,9 +414,13 @@ impl Running {
     }
 
     fn stop(&mut self) -> (ExitStatus, Duration) {
+        self.end("-TERM")
+    }
+
+    fn end(&mut self, signal: &str) -> (ExitStatus, Duration) {
         let mut child = self.0.pop().expect("child");
         let start = Instant::now();
-        tool("kill", &["-TERM", &child.id().to_string()]);
+        tool("kill", &[signal, &child.id().to_string()]);
         (child.wait().expect("exit"), start.elapsed())
     }
 
@@ -454,7 +584,7 @@ impl Place {
     fn sender(&self, tenant: &str, domain: &str, records: &mut Vec<(String, String)>) -> String {
         let admin = |args: &[&str]| self.admin(args).expect("admin command");
         admin(&["tenant", "create", tenant, "1"]);
-        let made = admin(&["key", "create", tenant, "smtp,api"]);
+        let token = self.key(tenant);
         let added = admin(&["domain", "add", tenant, domain]);
         let new: Vec<(String, String)> = added.lines().skip(1).map(record).collect();
         assert_eq!(new.len(), 2, "{added}");
@@ -466,7 +596,13 @@ impl Place {
             verified.ends_with(&format!(" {domain} verified\n")),
             "{verified}"
         );
-        made.split_whitespace()
+        token
+    }
+
+    fn key(&self, tenant: &str) -> String {
+        let made = self.admin(&["key", "create", tenant, "smtp,api"]);
+        made.expect("key")
+            .split_whitespace()
             .max_by_key(|word| word.len())
             .expect("token")
             .to_owned()
@@ -671,10 +807,13 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
     let mut output = stream.try_clone().expect("stream");
     let mut input = BufReader::new(stream);
     let mut say = |line: &str| output.write_all(format!("{line}\r\n").as_bytes()).is_ok();
-    while dir.join("hold").exists() {
-        fs::write(dir.join("held"), "").expect("held");
-        sleep(Duration::from_millis(100));
-    }
+    let hold = || {
+        while dir.join("hold").exists() {
+            fs::write(dir.join("held"), "").expect("held");
+            sleep(Duration::from_millis(100));
+        }
+    };
+    hold();
     say("220 mail.example.com ESMTP");
     let gone = |line: &str| {
         fs::read_to_string(dir.join("gone")).is_ok_and(|address| line.contains(&address))
@@ -689,9 +828,15 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
             .to_uppercase();
         let reply = match word.as_str() {
             "EHLO" => "250-mail.example.com\r\n250 8BITMIME",
+            "MAIL" => {
+                hold();
+                "250 2.0.0 ok"
+            }
             "DATA" => {
                 say("354 go on");
-                let message = data(&mut input);
+                let Some(message) = data(&mut input) else {
+                    return;
+                };
                 let file = dir.join(format!("{connection}-{count}"));
                 count += 1;
                 fs::write(&file, message).expect("message");
@@ -712,14 +857,16 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
     }
 }
 
-fn data(input: &mut impl BufRead) -> Vec<u8> {
+fn data(input: &mut impl BufRead) -> Option<Vec<u8>> {
     let mut message = Vec::new();
     loop {
         let mut line = Vec::new();
         let size = input.read_until(b'\n', &mut line).expect("message line");
-        assert!(size > 0, "the message was cut");
+        if size == 0 {
+            return None;
+        }
         if line == b".\r\n" {
-            return message;
+            return Some(message);
         }
         message.extend(line.strip_prefix(b".").unwrap_or(&line));
     }

@@ -125,6 +125,46 @@ Install the new files as in step 3, then load them without a restart:
 sudo systemctl reload bunzzle
 ```
 
+## Delete a tenant
+
+Suspend the tenant, then delete it. Name one of its domains. A wrong tenant number is then refused, unless that tenant has the same domain:
+
+```sh
+sudo bunzzle admin /etc/bunzzle/bunzzle.toml tenant suspend 1
+sudo bunzzle admin /etc/bunzzle/bunzzle.toml tenant delete 1 domain example.org
+```
+
+For a tenant without domains, use `tenant delete 1 without-domains`.
+
+A deletion cannot be undone:
+
+- Queued mail is dropped without a bounce or a webhook call.
+- A message whose end was not sent yet is cut, so the receiver discards it. A message or webhook call that was sent completely cannot be taken back.
+- The access keys, domains and webhooks of the tenant are removed.
+- The tenant number can never be used again.
+
+`tenant list` shows the state:
+
+| State | Meaning |
+|---|---|
+| `deleting` | The deletion runs, also after a restart. A CPU core can still open mail of the tenant or finish a delivery. |
+| `deleted` | The keys are destroyed, the queue is empty, and the engine cannot open mail of the tenant any more. |
+
+When a deletion takes long, `journalctl -u bunzzle` shows what it waits for.
+
+Deleted means unreadable, not erased:
+
+- The encrypted mail stays in the data file until its space is used again. There is no time limit for that.
+- Some data next to the mail is not encrypted:
+  - tenant, queue and message numbers, and the limits and settings of the tenant
+  - message sizes, recipient counts, times, delivery attempts and the result of each delivery
+  - how far each webhook has read the events, and how many events it lost
+  - the reason and time of a suppression
+  - hashes of access keys, idempotency keys, API requests, recipient addresses and recipient domains
+- The tenant's entry in `tenant list`, the audit file of the key server and the service log are kept. The log can contain sender domains.
+- An old copy of `/var/lib/bunzzle-keys` can still open the old mail. Overwritten keys can also survive in file system snapshots and in unused blocks of an SSD.
+- If you go back to an old copy of both the data file and `/var/lib/bunzzle-keys`, the tenant returns and its old queue can be sent again.
+
 ## Permissions
 
 | Service | User | Allowed |

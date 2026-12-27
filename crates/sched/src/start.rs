@@ -461,29 +461,39 @@ impl<T: Transport + 'static> Node<T> {
     ) -> Result<Update, Error> {
         let node = self.clone();
         spawn(async move {
-            let mut held = node.hold()?;
-            let current = node
-                .table()
-                .tenant(tenant)
-                .filter(|t| t.generation == generation)
-                .cloned()
-                .ok_or(control::Error::Refused)?;
-            let allowed = match state {
-                State::Deleting => !current.state.deleted(),
-                State::Deleted => current.state == State::Deleting,
-                State::Active | State::Suspended => false,
-            };
-            if !allowed {
-                return Err(control::Error::Refused.into());
-            }
-            let object = Object::Tenant(control::Tenant { state, ..current });
-            let update = held.writer().write(object).await?;
-            node.apply(&update);
-            drop(held);
-            node.broadcast(&update);
-            Ok(update)
+            let held = node.hold()?;
+            node.write_held(held, tenant, generation, state).await
         })
         .await
+    }
+
+    pub(crate) async fn write_held(
+        &self,
+        mut held: Held<'_>,
+        tenant: u32,
+        generation: u32,
+        state: State,
+    ) -> Result<Update, Error> {
+        let current = self
+            .table()
+            .tenant(tenant)
+            .filter(|t| t.generation == generation)
+            .cloned()
+            .ok_or(control::Error::Refused)?;
+        let allowed = match state {
+            State::Deleting => !current.state.deleted(),
+            State::Deleted => current.state == State::Deleting,
+            State::Active | State::Suspended => false,
+        };
+        if !allowed {
+            return Err(control::Error::Refused.into());
+        }
+        let object = Object::Tenant(control::Tenant { state, ..current });
+        let update = held.writer().write(object).await?;
+        self.apply(&update);
+        drop(held);
+        self.broadcast(&update);
+        Ok(update)
     }
 
     pub(crate) fn apply(&self, update: &Update) {
