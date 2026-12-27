@@ -157,7 +157,8 @@ Deleted means unreadable, not erased:
 - The encrypted mail stays in the data file until its space is used again. There is no time limit for that.
 - Some data next to the mail is not encrypted:
   - tenant, queue and message numbers, and the limits and settings of the tenant
-  - message sizes, recipient counts, times and the result of each delivery
+  - message sizes, recipient counts, times, delivery attempts and the result of each delivery
+  - how far each webhook has read the events, and how many events it lost
   - the reason and time of a suppression
   - hashes of access keys, idempotency keys, API requests, recipient addresses and recipient domains
 - The tenant's entry in `tenant list`, the audit file of the key server and the service log are kept. The log can contain sender domains.
