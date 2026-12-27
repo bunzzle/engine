@@ -284,7 +284,8 @@ fn deleting(
         hold(place, id, domain, &token);
         delete(&[id, "domain", domain]).expect("delete");
         assert!(is(id, "deleting"));
-        let (_, waited) = running.end(signal);
+        let (status, waited) = running.end(signal);
+        assert_eq!(status.success(), signal == "-TERM", "{status}");
         assert!(waited < Duration::from_secs(5), "{waited:?}");
         running.serve(place);
         until("the resumed deletion", || is(id, "deleted"));
