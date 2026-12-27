@@ -504,6 +504,7 @@ impl Queues {
         let shards = self.inner.naming.shards;
         let mut removed = 0;
         loop {
+            self.open()?;
             let busy: Vec<Lock> = self
                 .inner
                 .owned
@@ -515,6 +516,7 @@ impl Queues {
                 .collect();
             for lock in busy {
                 drop(self.lock(lock).await);
+                self.open()?;
             }
             let found: Vec<(u32, Option<Lock>)> = {
                 let owned = self.inner.owned.borrow();
@@ -534,6 +536,7 @@ impl Queues {
                 break;
             }
             for (id, lock) in found {
+                self.open()?;
                 let held = match lock {
                     Some(lock) => Some(self.lock(lock).await),
                     None => None,
@@ -567,12 +570,35 @@ impl Queues {
         Ok(removed)
     }
 
+    pub fn left(&self, tenant: u32, gone: &dyn Fn(u32, u32) -> bool) -> usize {
+        let owned = self.inner.owned.borrow();
+        let queues = owned
+            .queues
+            .values()
+            .map(|q| (q.name.tenant, q.name.generation));
+        let leftovers = owned.leftovers.values().map(|l| (l.tenant, l.generation));
+        let records = queues
+            .chain(leftovers)
+            .filter(|&(owner, generation)| owner == tenant && gone(owner, generation));
+        records.count() + owned.busy.keys().filter(|lock| lock.0 == tenant).count()
+    }
+
+    fn open(&self) -> Result<(), Error> {
+        if self.inner.closed.get() {
+            return Err(Error::Refused);
+        }
+        Ok(())
+    }
+
     pub fn leftovers(&self) -> usize {
         self.inner.owned.borrow().leftovers.len()
     }
 
     fn forget_everywhere(&self, call: impl Fn(u64) -> Call) -> rt::Receiver<()> {
         let (reply, answer) = channel();
+        if self.inner.closed.get() {
+            return answer;
+        }
         let ticket = self.inner.tickets.get();
         self.inner.tickets.set(ticket + 1);
         self.inner
@@ -764,6 +790,9 @@ impl Queues {
     }
 
     fn serve(&self, name: Name, from: u16) -> bool {
+        if self.inner.closed.get() {
+            return false;
+        }
         let naming = self.inner.naming;
         let id = {
             let mut owned = self.inner.owned.borrow_mut();
@@ -835,6 +864,10 @@ impl Queues {
                 drop(spawn(async move { queues.allocate(ready).await }));
             }
             self.inner.work.wait().await;
+        }
+        let left = self.inner.ready.take();
+        for Ready { name, .. } in left {
+            self.release(&(name.tenant, name.domain));
         }
     }
 

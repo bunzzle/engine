@@ -187,8 +187,10 @@ async fn run<T: Transport + 'static>(
                     Rc::clone(&shared),
                     Rc::clone(&held.call),
                 );
+                let work = node.inner.holds.work(stream.tenant);
                 drop(spawn(async move {
                     let outcome = deliver.deliver(call).await;
+                    drop(work);
                     shared.done.borrow_mut().push((hook, ticket, outcome));
                     shared.wake.notify();
                 }));

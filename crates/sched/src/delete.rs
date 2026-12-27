@@ -1,11 +1,50 @@
-use std::rc::Weak;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use control::{State, Update};
-use rt::{sleep, spawn};
+use rt::{Sender, sleep, spawn};
 
 use crate::error::Error;
 use crate::start::{Inner, Node};
+use crate::transport::Transport;
+
+const RETRY: Duration = Duration::from_millis(100);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+const NAP: Duration = Duration::from_secs(1);
+
+pub(crate) struct Drops {
+    sender: RefCell<Option<Sender<(u32, bool)>>>,
+    queued: RefCell<BTreeSet<u32>>,
+    dropped: Cell<u64>,
+}
+
+impl Drops {
+    pub(crate) fn new(sender: Sender<(u32, bool)>) -> Self {
+        Self {
+            sender: RefCell::new(Some(sender)),
+            queued: RefCell::default(),
+            dropped: Cell::new(0),
+        }
+    }
+
+    fn again(&self, tenant: u32) {
+        if self.queued.borrow_mut().insert(tenant)
+            && let Some(sender) = &*self.sender.borrow()
+        {
+            let _ = sender.send((tenant, true));
+        }
+    }
+
+    pub(crate) fn begin(&self, tenant: u32) {
+        self.queued.borrow_mut().remove(&tenant);
+    }
+
+    pub(crate) fn close(&self) {
+        self.sender.borrow_mut().take();
+    }
+}
 
 pub(crate) async fn sweep_queues<T: Transport + 'static>(inner: &Weak<Inner<T>>, tenant: u32) {
     let mut pause = RETRY;
@@ -14,10 +53,10 @@ pub(crate) async fn sweep_queues<T: Transport + 'static>(inner: &Weak<Inner<T>>,
             return;
         };
         let queues = node.queues().clone();
-        let table = std::rc::Rc::clone(&node.inner.table);
+        let table = Rc::clone(&node.inner.table);
         drop(node);
-        let swept = |tenant, generation| table.borrow().swept(tenant, generation);
-        if queues.sweep(tenant, &swept).await.is_ok() {
+        let gone = |tenant, generation| table.borrow().gone(tenant, generation);
+        if queues.sweep(tenant, &gone).await.is_ok() {
             return;
         }
         if !nap(inner, pause).await {
@@ -26,11 +65,6 @@ pub(crate) async fn sweep_queues<T: Transport + 'static>(inner: &Weak<Inner<T>>,
         pause = (pause * 2).min(RETRY_MAX);
     }
 }
-use crate::transport::Transport;
-
-const RETRY: Duration = Duration::from_millis(100);
-const RETRY_MAX: Duration = Duration::from_secs(30);
-const NAP: Duration = Duration::from_secs(1);
 
 impl<T: Transport + 'static> Node<T> {
     pub async fn delete_tenant(&self, tenant: u32) -> Result<Update, Error> {
@@ -47,7 +81,7 @@ impl<T: Transport + 'static> Node<T> {
     }
 
     pub fn tenant_drops(&self) -> u64 {
-        self.inner.dropped.get()
+        self.inner.drops.dropped.get()
     }
 
     pub fn delete_retries(&self) -> u64 {
@@ -70,61 +104,92 @@ impl<T: Transport + 'static> Node<T> {
     }
 
     pub(crate) async fn drop_tenant(&self, tenant: u32) {
+        let current = self.table().tenant(tenant).map(|t| t.state);
+        if !current.is_some_and(State::deleted) {
+            return;
+        }
         let spool = self.spool();
         for id in spool.messages_of(tenant) {
-            if spool.cancel(id).await.is_ok() {
-                self.inner.sched.forget_signed(id);
-                self.inner.dropped.set(self.inner.dropped.get() + 1);
+            if self.inner.ticker.stopped.get() {
+                return;
+            }
+            if spool.ending(id) {
+                continue;
+            }
+            let (inner, waits) = (Rc::downgrade(&self.inner), spool.clone());
+            let cancel = async move {
+                if waits.cancel(id).await.is_ok()
+                    && let Some(inner) = inner.upgrade()
+                {
+                    inner.sched.forget_signed(id);
+                    let dropped = &inner.drops.dropped;
+                    dropped.set(dropped.get() + 1);
+                }
+            };
+            if spool.claimed(id) {
+                drop(spawn(cancel));
+            } else {
+                cancel.await;
             }
         }
     }
 
+    pub(crate) fn left_of(&self, tenant: u32, generation: u32) -> Option<u64> {
+        let inner = &self.inner;
+        let gone = |tenant, generation| inner.table.borrow().gone(tenant, generation);
+        if !gone(tenant, generation) {
+            return None;
+        }
+        let stored = inner.spool.messages_of(tenant).len() + inner.queues.left(tenant, &gone);
+        if stored > 0 {
+            inner.drops.again(tenant);
+        }
+        Some(stored as u64 + inner.holds.working(tenant))
+    }
+
     fn drive_delete(&self, tenant: u32, generation: u32) {
-        let inner = std::rc::Rc::downgrade(&self.inner);
+        let inner = Rc::downgrade(&self.inner);
         drop(spawn(async move {
-            let mut pause = RETRY;
-            loop {
-                let Some(node) = live(&inner) else {
-                    return;
-                };
-                if node.keys().delete(tenant, generation).await.is_ok() {
-                    break;
-                }
-                node.inner
-                    .delete_retries
-                    .set(node.inner.delete_retries.get() + 1);
-                drop(node);
-                if !nap(&inner, pause).await {
-                    return;
-                }
-                pause = (pause * 2).min(RETRY_MAX);
-            }
-            loop {
-                let Some(node) = live(&inner) else {
-                    return;
-                };
-                match node.write_state(tenant, generation, State::Deleted).await {
-                    Ok(_) | Err(Error::Control(control::Error::Refused)) => break,
-                    Err(_) => {}
-                }
-                drop(node);
-                if !nap(&inner, RETRY).await {
-                    return;
-                }
-            }
-            let mut pause = RETRY;
-            loop {
-                let Some(node) = live(&inner) else {
-                    return;
-                };
-                if node.sweep_control().await.is_ok() {
-                    return;
-                }
-                drop(node);
-                if !nap(&inner, pause).await {
-                    return;
-                }
-                pause = (pause * 2).min(RETRY_MAX);
+            let log = |what: &str| eprintln!("tenant {tenant} deletion waits for {what}");
+            let done = until(
+                &inner,
+                || log("the key server"),
+                async |node| {
+                    let deleted = node.keys().delete(tenant, generation).await.is_ok();
+                    if !deleted {
+                        let retries = &node.inner.delete_retries;
+                        retries.set(retries.get() + 1);
+                    }
+                    deleted
+                },
+            )
+            .await
+                && until(
+                    &inner,
+                    || log("every core"),
+                    async |node| node.cleared(tenant, generation).await,
+                )
+                .await
+                && until(
+                    &inner,
+                    || log("its records"),
+                    async |node| node.sweep_control().await.is_ok(),
+                )
+                .await
+                && until(
+                    &inner,
+                    || log("the store"),
+                    async |node| {
+                        let written = node.write_state(tenant, generation, State::Deleted).await;
+                        matches!(
+                            written,
+                            Ok(_) | Err(Error::Control(control::Error::Refused))
+                        )
+                    },
+                )
+                .await;
+            if done {
+                eprintln!("tenant {tenant} deleted");
             }
         }));
     }
@@ -133,10 +198,10 @@ impl<T: Transport + 'static> Node<T> {
         let node = self.clone();
         spawn(async move {
             let mut held = node.hold()?;
-            let table = std::rc::Rc::clone(&node.inner.table);
-            let swept = |tenant, generation| table.borrow().swept(tenant, generation);
+            let table = Rc::clone(&node.inner.table);
+            let gone = |tenant, generation| table.borrow().gone(tenant, generation);
             let mut removed = Vec::new();
-            let result = held.writer().sweep(&swept, &mut removed).await;
+            let result = held.writer().sweep(&gone, &mut removed).await;
             for &removal in &removed {
                 node.note(control::Note::Remove(removal));
             }
@@ -148,6 +213,30 @@ impl<T: Transport + 'static> Node<T> {
             Ok(removed.len())
         })
         .await
+    }
+}
+
+async fn until<T: Transport + 'static>(
+    inner: &Weak<Inner<T>>,
+    late: impl Fn(),
+    step: impl AsyncFn(&Node<T>) -> bool,
+) -> bool {
+    let mut pause = RETRY;
+    loop {
+        let Some(node) = live(inner) else {
+            return false;
+        };
+        if step(&node).await {
+            return true;
+        }
+        drop(node);
+        if !nap(inner, pause).await {
+            return false;
+        }
+        if pause < RETRY_MAX && pause * 2 >= RETRY_MAX {
+            late();
+        }
+        pause = (pause * 2).min(RETRY_MAX);
     }
 }
 

@@ -69,6 +69,7 @@ pub struct Message<'a> {
     pub body: &'a mut Body,
     pub size: u64,
     pub begin: &'a dyn Fn() -> bool,
+    pub gone: &'a dyn Fn() -> bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1407,6 +1408,7 @@ impl<D: Dns, L: Local> Transport for Deliver<D, L> {
             body: &mut body,
             size,
             begin: &|| prepared.begin(),
+            gone: &|| prepared.forgotten(),
         };
         let outcomes = self.deliver(&destination, message).await;
         let forgotten = prepared.forgotten();
@@ -1618,6 +1620,9 @@ async fn body(conn: &mut Conn, message: &mut Message<'_>, limit: Duration) -> Re
         }
     }
     dots.finish(&mut out);
+    if (message.gone)() {
+        return Err(Lost::Store);
+    }
     conn.write(&out, limit).await
 }
 

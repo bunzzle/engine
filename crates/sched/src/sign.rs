@@ -89,7 +89,7 @@ impl Prepared {
     }
 
     pub fn begin(&self) -> bool {
-        self.pause.begin()
+        !self.forgotten() && self.pause.begin()
     }
 }
 

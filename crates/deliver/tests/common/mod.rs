@@ -95,6 +95,7 @@ pub struct Script {
     pub mail: Rc<RefCell<&'static str>>,
     pub rcpt: Rc<dyn Fn(&str) -> String>,
     pub done: &'static str,
+    pub go_wait: Duration,
     pub before_done: Rc<dyn Fn()>,
     pub done_wait: Duration,
     pub before_ehlo: Rc<dyn Fn()>,
@@ -118,6 +119,7 @@ impl Script {
             mail: Rc::new(RefCell::new("250 2.1.0 ok")),
             rcpt: Rc::new(|_| "250 2.1.5 ok".to_owned()),
             done: "250 2.0.0 queued",
+            go_wait: Duration::ZERO,
             before_done: Rc::new(|| {}),
             done_wait: Duration::ZERO,
             before_ehlo: Rc::new(|| {}),
@@ -255,6 +257,12 @@ fn line(buf: &mut Vec<u8>) -> Option<String> {
     Some(line)
 }
 
+async fn pause(wait: Duration) {
+    if wait > Duration::ZERO {
+        sleep(wait).await;
+    }
+}
+
 async fn session(io: TcpStream, script: Script, seen: Rc<RefCell<Seen>>, acceptor: Rc<Acceptor>) {
     let mut io = Io::Plain(io);
     io.write(script.banner).await;
@@ -276,9 +284,7 @@ async fn session(io: TcpStream, script: Script, seen: Rc<RefCell<Seen>>, accepto
         match verb {
             "EHLO" => {
                 (script.before_ehlo)();
-                if script.ehlo_wait > Duration::ZERO {
-                    sleep(script.ehlo_wait).await;
-                }
+                pause(script.ehlo_wait).await;
                 io.write(&script.ehlo).await;
             }
             "HELO" => io.write("250 mx.example.com").await,
@@ -317,6 +323,7 @@ async fn session(io: TcpStream, script: Script, seen: Rc<RefCell<Seen>>, accepto
                     io.write("554 5.5.1 No valid recipients").await;
                     continue;
                 }
+                pause(script.go_wait).await;
                 io.write("354 go").await;
                 let body = loop {
                     if let Some(at) = buf.windows(5).position(|w| w == b"\r\n.\r\n") {
@@ -339,9 +346,7 @@ async fn session(io: TcpStream, script: Script, seen: Rc<RefCell<Seen>>, accepto
                     return;
                 }
                 (script.before_done)();
-                if script.done_wait > Duration::ZERO {
-                    sleep(script.done_wait).await;
-                }
+                pause(script.done_wait).await;
                 io.write(script.done).await;
             }
             "RSET" => io.write("250 2.0.0 ok").await,

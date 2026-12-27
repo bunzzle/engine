@@ -42,12 +42,17 @@ enum Request {
         from: Option<(Box<str>, IpAddr)>,
         limit: usize,
     },
+    Left {
+        tenant: u32,
+        generation: u32,
+    },
 }
 
 enum Answer {
     Listed(Vec<Row>),
     Done(Result<Done, QueueRefusal>),
     Sites(Vec<SiteRow>),
+    Left(Option<u64>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +197,7 @@ impl<T: Transport + 'static> Desks<T> {
                 pool,
             } => Answer::Done(rebound(&node, tenant, queue, pool).await),
             Request::Sites { from, limit } => Answer::Sites(sited(&node, from.as_ref(), limit)),
+            Request::Left { tenant, generation } => Answer::Left(node.left_of(tenant, generation)),
         }
     }
 }
@@ -309,6 +315,18 @@ async fn rebound<T: Transport + 'static>(
 }
 
 impl<T: Transport + 'static> Node<T> {
+    pub(crate) async fn cleared(&self, tenant: u32, generation: u32) -> bool {
+        let desks = &self.inner.desks;
+        let asked: Vec<_> = (0..desks.cores)
+            .map(|core| desks.send(core, Request::Left { tenant, generation }))
+            .collect();
+        let mut cleared = true;
+        for asked in asked {
+            cleared &= matches!(desks.answer(asked).await, Some(Answer::Left(Some(0))));
+        }
+        cleared
+    }
+
     pub async fn queue_list(&self, tenant: u32, from: u32) -> Result<QueuePage, QueueRefusal> {
         let desks = &self.inner.desks;
         let asked: Vec<_> = (0..desks.cores)
