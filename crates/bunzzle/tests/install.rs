@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -53,11 +54,15 @@ fn install() {
     let token = place.sender("5", "example.org", &mut records);
     place.send(&token);
     delivered(&place, &["by json", "by raw", "by smtp"], &records);
-    suppressions(&place, &token, &mut records);
-    let mut subjects = stopping(&place, &token, &records, &mut running);
+    let mut subjects = suppressions(&place, &token, &mut records);
+    let returns = bouncing(&place, &token, &records, &mut running, &mut subjects);
+    stopping(&place, &token, &records, &mut running, &mut subjects);
     let code = backing_up(&place);
     deleting(&place, &token, &mut records, &mut running, &mut subjects);
+    let gone = place.report(&returns[1], &bounce("bob@example.com", "5.1.1"));
+    refused(gone, "550");
     losing(&place, &token, &code, &records, &mut running, &mut subjects);
+    returning(&place, &returns[0]);
     running.finish();
     let vault = bunzzle(KEYS, &["keys", "list", &place.path("keys")]);
     let left: Vec<&str> = vault.lines().skip(2).collect();
@@ -75,11 +80,18 @@ fn delivered(place: &Place, subjects: &[&str], records: &[(String, String)]) {
             .find(|message| String::from_utf8_lossy(message).contains(&line))
             .unwrap_or_else(|| panic!("no message sent {subject}"));
         assert_eq!(signatures(found, records), 2, "{subject}");
-        println!("{subject}: delivered with 2 valid DKIM signatures");
     }
+    println!(
+        "{} messages delivered, each with 2 valid DKIM signatures",
+        subjects.len()
+    );
 }
 
-fn suppressions(place: &Place, token: &str, records: &mut Vec<(String, String)>) {
+fn suppressions(
+    place: &Place,
+    token: &str,
+    records: &mut Vec<(String, String)>,
+) -> Vec<&'static str> {
     let to = "gone@example.com";
     let list = |tenant| place.admin(&["suppression", "list", tenant]).expect("list");
     let send = |subject| place.json(token, "ann@example.org", to, subject);
@@ -122,6 +134,263 @@ fn suppressions(place: &Place, token: &str, records: &mut Vec<(String, String)>)
     send("after removal").expect("accepted");
     subjects.push("after removal");
     delivered(place, &subjects, records);
+    subjects
+}
+
+fn refused(reply: Result<String, String>, text: &str) {
+    let error = reply.expect_err("refused");
+    assert!(error.contains(text), "{error}");
+}
+
+fn report(kind: &str, part: &str, fields: &str) -> String {
+    format!(
+        "From: reports@example.com\r\nSubject: report\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/report; report-type={kind}; boundary=\"line\"\r\n\r\n\
+         --line\r\nContent-Type: text/plain\r\n\r\nThis is a report.\r\n\
+         --line\r\nContent-Type: message/{part}\r\n\r\n{fields}\r\n--line--\r\n"
+    )
+}
+
+fn bounce(address: &str, status: &str) -> String {
+    let fields = format!(
+        "Reporting-MTA: dns; mail.example.com\r\n\r\n\
+         Final-Recipient: rfc822; {address}\r\nAction: failed\r\nStatus: {status}\r\n\
+         Diagnostic-Code: smtp; 550 {status} no\r\n"
+    );
+    report("delivery-status", "delivery-status", &fields)
+}
+
+fn complaint(address: &str) -> String {
+    let fields = format!(
+        "Feedback-Type: abuse\r\nUser-Agent: reports/1\r\nVersion: 1\r\n\
+         Original-Rcpt-To: <{address}>\r\n"
+    );
+    report("feedback-report", "feedback-report", &fields)
+}
+
+fn swapped(address: &str, at: usize) -> String {
+    let mut bytes = address.as_bytes().to_vec();
+    bytes[at] = if bytes[at] == b'a' { b'b' } else { b'a' };
+    String::from_utf8(bytes).expect("address")
+}
+
+struct Senders<'a> {
+    place: &'a Place,
+    records: &'a [(String, String)],
+    subjects: &'a mut Vec<&'static str>,
+    first: &'a str,
+    second: String,
+}
+
+impl Senders<'_> {
+    fn send(&mut self, tenant: &str, to: &str, subject: &'static str) -> String {
+        let (key, from) = match tenant {
+            "5" => (self.first, "ann@example.org"),
+            _ => (&*self.second, "ann@example.net"),
+        };
+        let accepted = self.place.json(key, from, to, subject);
+        accepted.expect("accepted");
+        self.arrived(subject)
+    }
+
+    fn arrived(&mut self, subject: &'static str) -> String {
+        self.subjects.push(subject);
+        delivered(self.place, self.subjects, self.records);
+        self.place.return_path(subject)
+    }
+
+    fn turn(&self, tenant: &str, domain: &str, state: &str) -> Result<String, String> {
+        self.place
+            .admin(&["domain", "bounces", tenant, domain, state])
+    }
+
+    fn report(&self, to: &str, body: &str) {
+        self.place.report(to, body).expect("accepted");
+    }
+
+    fn blocked(&self, tenant: &str) -> Vec<(String, String)> {
+        let list = self.place.admin(&["suppression", "list", tenant]);
+        let list = list.expect("suppressions");
+        let row = |line: &str| {
+            let words: Vec<&str> = line.split(' ').collect();
+            (words[2].to_owned(), words[words.len() - 1].to_owned())
+        };
+        let mut rows: Vec<_> = list.lines().map(row).collect();
+        rows.sort();
+        rows
+    }
+
+    fn seen(&self, tenant: &str, address: &str) -> [usize; 2] {
+        let key = if tenant == "5" {
+            self.first
+        } else {
+            &self.second
+        };
+        let events = self.place.events(key, address);
+        ["bounced", "complained"].map(|kind| {
+            let kind = format!("\"type\":\"{kind}\"");
+            events.matches(&kind).count()
+        })
+    }
+}
+
+fn row(reason: &str, address: &str) -> (String, String) {
+    (reason.to_owned(), address.to_owned())
+}
+
+fn bouncing(
+    place: &Place,
+    token: &str,
+    records: &[(String, String)],
+    running: &mut Running,
+    subjects: &mut Vec<&'static str>,
+) -> [String; 2] {
+    let mut senders = Senders {
+        place,
+        records,
+        subjects,
+        first: token,
+        second: place.key("6"),
+    };
+    turning_on(&mut senders);
+    doubting(&mut senders);
+    blocking(&mut senders);
+    turning_off(&mut senders, running)
+}
+
+fn turning_on(senders: &mut Senders) {
+    let error = senders.turn("5", "example.org", "on").expect_err("records");
+    for part in [
+        "bounce.example.org is not a CNAME of mx1.example.net",
+        "\nbounce.example.org. IN CNAME mx1.example.net.\n",
+        "\nmx1.example.net. IN MX 10 mx1.example.net.\n",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    let denied = senders.turn("6", "example.org", "on");
+    refused(denied, "of tenant 6 not found");
+    let from = senders.send("5", "bob@example.com", "bounces are off");
+    assert_eq!(from, "ann@example.org");
+    let place = senders.place;
+    for domain in ["example.org", "example.net"] {
+        let line = format!("bounce.{domain} CNAME mx1.example.net\n");
+        place.zone.borrow_mut().push_str(&line);
+    }
+    place.publish(senders.records);
+    for (tenant, domain) in [("5", "example.org"), ("6", "example.net")] {
+        let on = senders.turn(tenant, domain, "on").expect("on");
+        let end = format!(" {domain} verified bounces on\n");
+        assert!(on.ends_with(&end), "{on}");
+        assert_eq!(place.admin(&["domain", "list", tenant]), Ok(on));
+    }
+}
+
+fn doubting(senders: &mut Senders) {
+    let (kept, another) = ("kept@example.com", "bob@example.com");
+    let good = senders.send("5", kept, "never bounced");
+    let size = good.strip_suffix("@bounce.example.org").map(str::len);
+    assert_eq!(size, Some(56), "{good}");
+    for address in [
+        swapped(&good, 1),
+        swapped(&good, 6),
+        swapped(&good, 30),
+        swapped(&good, 50),
+        good.replace("example.org", "example.net"),
+        good.replace("bounce.", ""),
+        "ann@example.org".to_owned(),
+        "postmaster@bounce.example.org".to_owned(),
+    ] {
+        refused(
+            senders.place.report(&address, &bounce(kept, "5.1.1")),
+            "550",
+        );
+    }
+    let text = format!("Subject: 5.1.1\r\n\r\nFinal-Recipient: rfc822; {kept}\r\n");
+    for (subject, body) in [
+        ("bounce of another address", bounce(another, "5.1.1")),
+        ("bounce with another reason", bounce(kept, "5.7.1")),
+        ("only a delay", bounce(kept, "4.4.7")),
+        ("complaint of another address", complaint(another)),
+        ("complaint without address", complaint("")),
+        ("not a report", text),
+    ] {
+        let to = senders.send("5", kept, subject);
+        senders.report(&to, &body);
+    }
+    for tenant in ["5", "6"] {
+        assert_eq!(senders.blocked(tenant), [], "tenant {tenant}");
+    }
+    assert_eq!(senders.seen("5", kept), [2, 2]);
+    assert_eq!(senders.seen("5", another), [0, 0]);
+    println!("no address is blocked by 8 forged and 6 doubtful reports");
+}
+
+fn blocking(senders: &mut Senders) {
+    let (late, angry) = ("late@example.com", "angry@example.com");
+    let bounced = senders.send("5", late, "bounced later");
+    let spam = senders.send("5", angry, "marked as spam");
+    let other = senders.send("6", late, "of another tenant");
+    assert!(other.ends_with("@bounce.example.net"), "{other}");
+    for _ in 0..2 {
+        senders.report(&bounced, &bounce(late, "5.1.1"));
+        senders.report(&spam, &complaint(angry));
+    }
+    let expected = [row("bounce", late), row("complaint", angry)];
+    assert_eq!(senders.blocked("5"), expected);
+    assert_eq!(senders.blocked("6"), []);
+    assert_eq!(senders.seen("5", late), [1, 0]);
+    assert_eq!(senders.seen("5", angry), [0, 1]);
+    assert_eq!(senders.seen("6", late), [0, 0]);
+    for to in [late, angry] {
+        let again = (senders.place).json(senders.first, "ann@example.org", to, "never sent");
+        refused(again, "\"suppressed\"");
+    }
+    senders.send("6", late, "still allowed");
+    senders.report(&other, &bounce(late, "5.2.1"));
+    assert_eq!(senders.blocked("6"), [row("bounce", late)]);
+    assert_eq!(senders.blocked("5"), expected);
+    assert_eq!(senders.seen("5", late), [1, 0]);
+    println!("a bounce and a complaint block the address for their own tenant only");
+}
+
+fn turning_off(senders: &mut Senders, running: &mut Running) -> [String; 2] {
+    let bob = "bob@example.com";
+    let before = senders.send("5", bob, "sent before off");
+    let other = senders.send("6", bob, "of a tenant deleted later");
+    let off = senders.turn("5", "example.org", "off").expect("off");
+    assert!(off.ends_with(" example.org verified\n"), "{off}");
+    let (status, _) = running.stop();
+    assert!(status.success(), "{status}");
+    running.serve(senders.place);
+    let from = senders.send("5", bob, "sent after off");
+    assert_eq!(from, "ann@example.org");
+    senders.report(&before, &bounce(bob, "5.1.1"));
+    let blocked = senders.blocked("5");
+    assert!(blocked.contains(&row("bounce", bob)), "{blocked:?}");
+    assert_eq!(blocked.len(), 3);
+    for (_, address) in blocked {
+        let removed = (senders.place).admin(&["suppression", "remove", "5", &address]);
+        removed.expect("removed");
+    }
+    senders.turn("5", "example.org", "on").expect("on again");
+    let subject = "smtp keeps its sender";
+    senders.place.smtp(senders.first, subject);
+    assert_eq!(senders.arrived(subject), "ann@example.org");
+    println!("a late bounce still counts after off and a restart");
+    [before, other]
+}
+
+fn returning(place: &Place, old: &str) {
+    let list = |what: &str| place.admin(&[what, "list", "5"]).expect("list");
+    let blocked = list("suppression");
+    assert!(!list("domain").contains("bounces"), "{}", list("domain"));
+    assert_eq!(place.return_path("after the loss"), "ann@example.org");
+    let late = bounce("bob@example.com", "5.1.1");
+    place.report(old, &late).expect("accepted and dropped");
+    assert_eq!(list("suppression"), blocked);
+    let on = place.admin(&["domain", "bounces", "5", "example.org", "on"]);
+    assert!(on.expect("on").ends_with(" verified bounces on\n"));
+    println!("restored with bounces off, and a report from before the loss is dropped");
 }
 
 fn stopping(
@@ -129,7 +398,8 @@ fn stopping(
     token: &str,
     records: &[(String, String)],
     running: &mut Running,
-) -> Vec<&'static str> {
+    subjects: &mut Vec<&'static str>,
+) {
     let before = place.mail().len();
     let mark = |name: &str| place.dir.join("mail").join(name);
     let send = |subject| {
@@ -187,18 +457,8 @@ fn stopping(
     running.serve(place);
     send("after the stop");
     until("the waiting mail", || place.mail().len() >= before + 3);
-    let subjects = vec![
-        "by json",
-        "by raw",
-        "by smtp",
-        "by another tenant",
-        "after removal",
-        "while stopping",
-        "not yet sent",
-        "after the stop",
-    ];
-    delivered(place, &subjects, records);
-    subjects
+    subjects.extend(["while stopping", "not yet sent", "after the stop"]);
+    delivered(place, subjects, records);
 }
 
 fn backing_up(place: &Place) -> String {
@@ -279,16 +539,11 @@ fn deleting(
         let tenants = place.admin(&["tenant", "list", "from", id]).expect("list");
         tenants.starts_with(&format!("tenant {id} {state} "))
     };
-    let refused = |reply: Result<String, String>, text: &str| {
-        let error = reply.expect_err("refused");
-        assert!(error.contains(text), "{error}");
-    };
     let owned =
         |tenant| ["key", "domain"].map(|what| place.admin(&[what, "list", tenant]).expect("list"));
     let use_key = |token: &str, domain: &str| {
         let from = format!("ann@{domain}");
-        let sent = place.json(token, &from, "bob@example.com", "never sent");
-        sent.map(|()| String::new())
+        place.json(token, &from, "bob@example.com", "never sent")
     };
     let kept = owned("5");
 
@@ -412,8 +667,12 @@ fn losing(
     let output = child.wait_with_output().expect("exit");
     let report = String::from_utf8(output.stdout).expect("text");
     assert!(output.status.success(), "{report}");
-    let expected = "suspended, domains 1, webhooks 0, suppressed addresses 1";
-    assert!(report.contains(expected), "{report}");
+    for expected in [
+        "suspended, domains 1, webhooks 0, suppressed addresses 1\n",
+        "domain example.org of tenant 5 -> bounces off\n",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
 
     running.keys(place);
     running.serve(place);
@@ -574,6 +833,7 @@ struct Place {
     dir: PathBuf,
     near: String,
     far: String,
+    zone: RefCell<String>,
 }
 
 impl Drop for Place {
@@ -601,6 +861,7 @@ impl Place {
             dir,
             near: format!("bz-near-{id}"),
             far: format!("bz-far-{id}"),
+            zone: RefCell::default(),
         }
     }
 
@@ -669,6 +930,7 @@ impl Place {
              [tls]\nchain = \"{dir}/tls.pem\"\nkey = \"{dir}/tls.key\"\n\
              [dns]\nservers = [\"{FAR}\"]\n\
              [[listen]]\naddress = \"127.0.0.1:587\"\n\
+             [[listen]]\naddress = \"{NEAR}:25\"\nmx = true\n\
              [admin]\nsocket = \"{dir}/data/admin.sock\"\n\
              [backup]\ndir = \"{dir}/backup\"\n\
              [api]\nplain = [\"127.0.0.1:8080\"]\n"
@@ -677,7 +939,12 @@ impl Place {
     }
 
     fn publish(&self, records: &[(String, String)]) {
-        let mut zone = format!("example.com MX mail.example.com\nmail.example.com A {FAR}\n");
+        let mut zone = format!(
+            "example.com MX mail.example.com\nmail.example.com A {FAR}\n\
+             mx1.example.net MX mx1.example.net\nmx1.example.net A {NEAR}\n\
+             mx1.example.net TXT v=spf1 ip4:{NEAR} -all\n{}",
+            self.zone.borrow()
+        );
         for (name, text) in records {
             writeln!(zone, "{name} TXT {text}").expect("zone");
         }
@@ -754,6 +1021,32 @@ impl Place {
         code
     }
 
+    fn return_path(&self, subject: &str) -> String {
+        let line = format!("\r\nSubject: {subject}\r\n");
+        let files = fs::read_dir(self.dir.join("mail")).expect("mail");
+        let mut paths = files.map(|file| file.expect("file").path());
+        let found = paths.find(|path| {
+            path.extension().is_some_and(|e| e == "eml")
+                && String::from_utf8_lossy(&fs::read(path).expect("message")).contains(&line)
+        });
+        let from = found.expect("message").with_extension("from");
+        fs::read_to_string(from).expect("sender")
+    }
+
+    fn report(&self, to: &str, body: &str) -> Result<String, String> {
+        let file = self.path("report.txt");
+        fs::write(&file, body).expect("report");
+        let server = format!("smtp://{NEAR}:25");
+        let args = ["--mail-rcpt", to, "--upload-file", &file, &server];
+        curl(&self.far, &args)
+    }
+
+    fn events(&self, token: &str, recipient: &str) -> String {
+        let header = format!("Authorization: Bearer {token}");
+        let url = format!("http://127.0.0.1:8080/v1/search?recipient={recipient}&limit=100");
+        curl(&self.near, &["--header", &header, &url]).expect("events")
+    }
+
     fn mail(&self) -> Vec<Vec<u8>> {
         let files = fs::read_dir(self.dir.join("mail")).expect("mail");
         files
@@ -793,29 +1086,10 @@ impl Place {
         self.logged(command, name)
     }
 
-    fn curl(&self, args: &[&str]) -> Result<(), String> {
-        let mut command = inside(&self.near, ENGINE, "curl");
-        command.args([
-            "--silent",
-            "--show-error",
-            "--fail-with-body",
-            "--max-time",
-            "30",
-        ]);
-        let output = command.args(args).output().expect("curl");
-        let text = String::from_utf8_lossy(&output.stdout);
-        let error = String::from_utf8_lossy(&output.stderr);
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!("curl: {text} {error}"))
-        }
-    }
-
-    fn json(&self, token: &str, from: &str, to: &str, subject: &str) -> Result<(), String> {
+    fn json(&self, token: &str, from: &str, to: &str, subject: &str) -> Result<String, String> {
         let body =
             format!(r#"{{"from":"{from}","to":"{to}","subject":"{subject}","text":"Hello"}}"#);
-        self.curl(&[
+        let args = [
             "--header",
             &format!("Authorization: Bearer {token}"),
             "--header",
@@ -823,18 +1097,20 @@ impl Place {
             "--data-binary",
             &body,
             "http://127.0.0.1:8080/v1/messages",
-        ])
+        ];
+        curl(&self.near, &args)
+    }
+
+    fn text(subject: &str) -> String {
+        format!(
+            "From: ann@example.org\r\nTo: bob@example.com\r\nSubject: {subject}\r\n\r\nHello\r\n"
+        )
     }
 
     fn send(&self, token: &str) {
         self.json(token, "ann@example.org", "bob@example.com", "by json")
             .expect("by json");
-        let mail = |subject| {
-            format!(
-                "From: ann@example.org\r\nTo: bob@example.com\r\nSubject: {subject}\r\n\r\nHello\r\n"
-            )
-        };
-        self.curl(&[
+        let args = [
             "--header",
             &format!("Authorization: Bearer {token}"),
             "--header",
@@ -844,13 +1120,17 @@ impl Place {
             "--header",
             "Envelope-To: bob@example.com",
             "--data-binary",
-            &mail("by raw"),
+            &Self::text("by raw"),
             "http://127.0.0.1:8080/v1/messages/raw",
-        ])
-        .expect("by raw");
+        ];
+        curl(&self.near, &args).expect("by raw");
+        self.smtp(token, "by smtp");
+    }
+
+    fn smtp(&self, token: &str, subject: &str) {
         let file = self.path("mail.txt");
-        fs::write(&file, mail("by smtp")).expect("mail");
-        self.curl(&[
+        fs::write(&file, Self::text(subject)).expect("mail");
+        let args = [
             "--ssl-reqd",
             "--insecure",
             "--user",
@@ -862,8 +1142,27 @@ impl Place {
             "--upload-file",
             &file,
             "smtp://127.0.0.1:587",
-        ])
-        .expect("by smtp");
+        ];
+        curl(&self.near, &args).expect(subject);
+    }
+}
+
+fn curl(network: &str, args: &[&str]) -> Result<String, String> {
+    let mut command = inside(network, ENGINE, "curl");
+    command.args([
+        "--silent",
+        "--show-error",
+        "--fail-with-body",
+        "--max-time",
+        "30",
+    ]);
+    let output = command.args(args).output().expect("curl");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let error = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() {
+        Ok(text.into_owned())
+    } else {
+        Err(format!("curl: {text} {error}"))
     }
 }
 
@@ -902,42 +1201,44 @@ fn answer(query: &[u8], zone: &str) -> Option<Vec<u8>> {
         [0, 16] => "TXT",
         _ => "",
     };
-    let mut known = false;
-    let mut found = Vec::new();
-    for line in zone.lines() {
-        let mut parts = line.splitn(3, ' ');
-        if parts.next()? != name {
-            continue;
-        }
-        known = true;
-        if parts.next()? != kind {
-            continue;
-        }
-        let value = parts.next()?;
-        found.push(match kind {
+    let values = |name: &str, kind: &str| -> Vec<&str> {
+        let start = format!("{name} {kind} ");
+        zone.lines()
+            .filter_map(|l| l.strip_prefix(&start))
+            .collect()
+    };
+    let alias = values(&name, "CNAME").pop();
+    let owner = alias.unwrap_or(&name);
+    let mut found: Vec<(&str, [u8; 2], Vec<u8>)> = Vec::new();
+    found.extend(alias.map(|target| (&*name, [0, 5], wire(target))));
+    for value in values(owner, kind) {
+        let data = match kind {
             "A" => value.split('.').filter_map(|n| n.parse().ok()).collect(),
-            "MX" => [
-                &[0, 10][..],
-                &pieces(value.split('.').map(str::as_bytes)),
-                &[0],
-            ]
-            .concat(),
+            "MX" => [&[0, 10][..], &wire(value)].concat(),
             _ => pieces(value.as_bytes().chunks(255)),
-        });
+        };
+        found.push((owner, [query[at + 1], query[at + 2]], data));
     }
+    let known = zone.lines().any(|l| l.split(' ').next() == Some(owner));
     let rcode = if known { 0 } else { 3 };
     let count = u8::try_from(found.len()).ok()?;
     let mut reply = query[..2].to_vec();
     reply.extend([0x85, 0x80 | rcode, 0, 1, 0, count, 0, 0, 0, 0]);
     reply.extend(query.get(12..at + 5)?);
-    for data in found {
-        reply.extend([0xc0, 12]);
-        reply.extend(&query[at + 1..at + 5]);
-        reply.extend([0, 0, 0, 60]);
+    for (owner, kind, data) in found {
+        reply.extend(wire(owner));
+        reply.extend(kind);
+        reply.extend([0, 1, 0, 0, 0, 60]);
         reply.extend(u16::try_from(data.len()).ok()?.to_be_bytes());
         reply.extend(data);
     }
     Some(reply)
+}
+
+fn wire(name: &str) -> Vec<u8> {
+    let mut out = pieces(name.split('.').map(str::as_bytes));
+    out.push(0);
+    out
 }
 
 fn pieces<'a>(parts: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
@@ -965,6 +1266,7 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
         fs::read_to_string(dir.join("gone")).is_ok_and(|address| line.contains(&address))
     };
     let mut count = 0;
+    let mut from = String::new();
     let mut line = String::new();
     while input.read_line(&mut line).is_ok_and(|size| size > 0) {
         let word = line
@@ -975,6 +1277,8 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
         let reply = match word.as_str() {
             "EHLO" => "250-mail.example.com\r\n250 8BITMIME",
             "MAIL" => {
+                let path = line.split(['<', '>']).nth(1);
+                path.unwrap_or_default().clone_into(&mut from);
                 hold();
                 "250 2.0.0 ok"
             }
@@ -986,6 +1290,7 @@ fn receive(stream: TcpStream, dir: &Path, connection: usize) {
                 let file = dir.join(format!("{connection}-{count}"));
                 count += 1;
                 fs::write(&file, message).expect("message");
+                fs::write(file.with_extension("from"), &from).expect("sender");
                 fs::rename(&file, file.with_extension("eml")).expect("message");
                 while dir.join("slow").exists() {
                     sleep(Duration::from_millis(100));

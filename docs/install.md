@@ -156,6 +156,65 @@ When `tenant delete` or `key revoke` prints a warning about the recovery records
 
 To replace the recovery code, run `bunzzle keys recovery` again and make a new backup at once. Older copies open only with the older code, so keep that code as long as you keep them. If somebody else has both a copy and its code, [replace every key](#replace-every-key).
 
+## Receive bounces and complaints
+
+This part is optional. Some servers accept a message first and send a bounce later, or send a complaint when a person marks the message as spam. Without this part, bounces go to the sender's own address and the engine does not see them.
+
+When bounces are on for a domain, each message gets its own return address below `bounce.<domain>`. The engine reads the reports that arrive there, finds the tenant and the recipient, and stores a `bounced` or `complained` event. `GET /v1/events` and webhooks show the event.
+
+You need inbound port 25, and no other mail server on that port.
+
+**Once for the server.** Publish these two records. Replace `mx1.example.net` with the `name` in `[node]`, and list every address that `pool list` shows:
+
+```
+mx1.example.net. IN MX 10 mx1.example.net.
+mx1.example.net. IN TXT "v=spf1 ip4:203.0.113.10 -all"
+```
+
+The name must have no other MX record and no second SPF record. The engine does not compare the SPF record with your addresses. When one is missing, receivers can refuse the mail.
+
+Add a second listener to `/etc/bunzzle/bunzzle.toml`, then run `sudo systemctl restart bunzzle`:
+
+```toml
+[[listen]]
+address = "0.0.0.0:25"
+mx = true
+```
+
+This listener accepts only return addresses that the engine made. It refuses all other mail, so do not use the server's name for normal mailboxes.
+
+**For each domain.** Publish one record, then turn bounces on:
+
+```
+bounce.example.org. IN CNAME mx1.example.net.
+```
+
+```sh
+sudo bunzzle admin /etc/bunzzle/bunzzle.toml domain bounces 1 example.org on
+```
+
+The command refuses a domain that is not verified and a server without the listener. It checks the DNS records and prints what is missing. The engine does not check them again later. `domain list 1` shows `bounces on`.
+
+To stop, use `off`. New deliveries then use the sender's own address again. Bounces for mail that was already sent still count, so keep the records and the listener for 7 more days.
+
+| Report | Event | Address blocked |
+|---|---|---|
+| Bounce with status 5.1.1, 5.1.6, 5.1.10 or 5.2.1 | `bounced` | Yes |
+| Bounce with another 5.x.x status | `bounced` | No |
+| Complaint that names the recipient | `complained` | Yes |
+| Complaint that does not name the recipient | `complained` | No |
+| Bounce or complaint that names another address, for example a member of a mailing list | `bounced` or `complained` | No |
+| Delay, automatic reply or plain text | None | No |
+
+An address is blocked only for the tenant that sent the message. `suppression list 1` shows it, and `suppression remove` allows it again.
+
+Limits:
+
+- **Mail sent with SMTP keeps its own sender address.** Later bounces go to that address, not to the engine. The engine sends no bounce message either: when it gives up on a message, only the event and the webhook show it.
+- **Most complaints do not arrive.** Many mailbox providers send them only to one fixed address that you register with them. The engine has no such address yet. It counts only the complaints that a provider sends to the return address, and many of these do not name the recipient.
+- **Several recipients in one delivery:** when one message goes to several recipients of the same mail server at once, reports give events but block no address. Send one message per recipient to avoid this.
+- **About 7 days:** the engine drops reports for older deliveries.
+
 ## Restore after a loss
 
 When the data file or `/var/lib/bunzzle-keys` is lost or damaged, build both again from the backup. One cannot be repaired without the other. A restore never changes an existing data file or existing keys.
@@ -169,6 +228,7 @@ If only the server is lost and both can still be read, do not restore. Copy both
 | Access keys | Disabled, make new ones |
 | Webhooks | Paused, with a new `id` and without a secret |
 | Pools, domains and signing keys | As in the backup, so the DNS records stay valid |
+| Bounces and complaints | Off for every domain until you turn them on again |
 | Suppressed addresses | Blocked as in the backup |
 | Waiting mail, events, search and idempotency keys | Lost |
 | Every setting changed after the backup | Lost |
@@ -205,8 +265,9 @@ On a server with other addresses, change `[[listen]]` before the start. Start th
 2. If the sending addresses changed, run `pool set` with the new ones, and update reverse DNS and SPF.
 3. For each tenant that the report shows as `active`, run `tenant resume` and make new access keys with `key create`. Leave out the tenants that you suspended after the time of `backup`.
 4. Ask each tenant to set up its webhooks again. `GET /v1/webhooks` shows the new `id`, and `POST /v1/webhooks/{id}/rotate` gives a new secret. When the receiver knows this secret, `PATCH /v1/webhooks/{id}` with `{"enabled":true}` turns the webhook on. The engine never uses an earlier secret again.
-5. Run `backup` and start the timer as in step 8.
-6. Destroy the old data file and the old keys when you do not need them any more. Together they still open the old mail.
+5. For each domain that the report shows with `bounces off`, run [`domain bounces`](#receive-bounces-and-complaints) with `on`. This checks the listener and the DNS records of this server. Late reports for mail from before the loss are dropped.
+6. Run `backup` and start the timer as in step 8.
+7. Destroy the old data file and the old keys when you do not need them any more. Together they still open the old mail.
 
 **Without `records`.** The restore refuses to start when `records` is missing, damaged or older than `backup`. Look for a newer copy first. If there is none, add `without-records` at the end of both commands. A tenant that was deleted after the backup then comes back suspended, with its settings and signing keys, so delete it again.
 
