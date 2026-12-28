@@ -33,7 +33,7 @@ pub(crate) fn code() -> (Code, Lock) {
     (code, lock)
 }
 
-fn pool() -> Request {
+pub(crate) fn pool() -> Request {
     PoolSet(PoolSpec {
         id: 1,
         addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],

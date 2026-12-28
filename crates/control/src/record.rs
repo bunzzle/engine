@@ -429,7 +429,9 @@ impl Object {
                 if h.events == 0 {
                     return Err(Error::Invalid("events"));
                 }
-                if h.version == 0 || (h.previous_until != 0 && h.version == 1) {
+                if (h.version == 0 && h.state != HookState::Paused)
+                    || (h.previous_until != 0 && h.version < 2)
+                {
                     return Err(Error::Invalid("secret version"));
                 }
                 if !hook_url_ok(&h.url) {

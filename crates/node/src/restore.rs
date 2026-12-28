@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use control::{HookState, NextIds, Object, State, Tenant, Writer, naming_check};
+use control::{Hook, HookState, NextIds, Object, State, Tenant, Writer, naming_check};
 use crypto::{Code, TenantKeys};
 use keys::{KeyExport, TenantKey};
 use rt::spawn;
@@ -169,12 +169,7 @@ pub struct Settled {
     alive: BTreeMap<u32, u32>,
 }
 
-pub fn settle<R>(
-    contents: &Contents<R>,
-    records: Option<&(u64, Records)>,
-    keep_access: bool,
-    now: u64,
-) -> Settled {
+pub fn settle<R>(contents: &Contents<R>, records: Option<&(u64, Records)>, now: u64) -> Settled {
     let written = records.map_or(0, |(time, _)| *time);
     let mut settled = Settled {
         report: String::new(),
@@ -199,7 +194,7 @@ pub fn settle<R>(
     };
     let _ = writeln!(report, "clock of this server {}", http::rfc3339(now));
     settled.tenants(contents, records);
-    settled.owned(contents, records.filter(|_| keep_access), records);
+    settled.owned(contents, records);
     settled
 }
 
@@ -288,12 +283,7 @@ impl Settled {
         }
     }
 
-    fn owned<R>(
-        &mut self,
-        contents: &Contents<R>,
-        kept: Option<&Records>,
-        records: Option<&Records>,
-    ) {
+    fn owned<R>(&mut self, contents: &Contents<R>, records: Option<&Records>) {
         for object in &contents.objects {
             let alive = object
                 .owner()
@@ -306,9 +296,6 @@ impl Settled {
                     let known = |r: &Records| r.access.get(&access.id) == Some(&access.hash);
                     let fate = if records.is_some_and(|r| !known(r)) {
                         "revoked in the recovery records"
-                    } else if kept.is_some_and(known) {
-                        self.objects.push(object.clone());
-                        "kept"
                     } else {
                         "disabled"
                     };
@@ -324,12 +311,15 @@ impl Settled {
                 Object::Hook(hook) => {
                     let _ = writeln!(
                         self.report,
-                        "webhook {} of tenant {} -> paused",
+                        "webhook {} of tenant {} -> paused, with a new id and without a secret",
                         hook.id, hook.tenant
                     );
-                    let mut hook = hook.clone();
-                    hook.state = HookState::Paused;
-                    self.objects.push(Object::Hook(hook));
+                    self.objects.push(Object::Hook(Hook {
+                        state: HookState::Paused,
+                        version: 0,
+                        previous_until: 0,
+                        ..hook.clone()
+                    }));
                 }
                 object => self.objects.push(object.clone()),
             }
@@ -383,7 +373,8 @@ pub async fn build<R: Read + Seek>(
     let used = "the numbers in the backup are used up";
     let now = rt::wall_ms();
     let origin = origin(now, &contents.numbers).ok_or(used)?;
-    let next = next_ids(now, &contents.numbers).ok_or(used)?;
+    let mut next = next_ids(now, &contents.numbers).ok_or(used)?;
+    let objects = renumbered(&settled.objects, &mut next.hook).ok_or(used)?;
     let setup = Setup {
         cores: 1,
         credits: CREDITS,
@@ -407,11 +398,11 @@ pub async fn build<R: Read + Seek>(
     let filled = match loaded {
         Ok((loaded, _)) => {
             let mut writer = loaded.writer(changes.clone());
-            let settings = settings(&mut writer, contents, settled, next).await;
+            let settings = settings(&mut writer, contents, &objects, next).await;
             match settings.map_err(|e| e.to_string()) {
                 Ok(()) => {
                     let shards = u16::try_from(options.shards).unwrap_or(u16::MAX);
-                    positions(&changes, shards, settled).await.map_err(fail)
+                    positions(&changes, shards, &objects).await.map_err(fail)
                 }
                 failed => failed,
             }
@@ -433,16 +424,27 @@ pub async fn build<R: Read + Seek>(
     Ok(bytes)
 }
 
+fn renumbered(objects: &[Object], next: &mut u32) -> Option<Vec<Object>> {
+    let mut objects = objects.to_vec();
+    for object in &mut objects {
+        if let Object::Hook(hook) = object {
+            hook.id = *next;
+            *next = next.checked_add(1)?;
+        }
+    }
+    Some(objects)
+}
+
 async fn settings<R>(
     writer: &mut Writer,
     contents: &Contents<R>,
-    settled: &Settled,
+    objects: &[Object],
     next: NextIds,
 ) -> Result<(), control::Error> {
     writer.set_naming_check(contents.head.installation).await?;
     writer.set_node_id(contents.head.node.into()).await?;
     writer.raise_ids(next).await?;
-    for object in &settled.objects {
+    for object in objects {
         let sealing = object.sealed().and_then(|label| {
             let kept = contents.keys.tenants.get(&label.tenant)?;
             let root = crypto::Tenant::new(&kept.key);
@@ -462,8 +464,8 @@ async fn settings<R>(
     Ok(())
 }
 
-async fn positions(changes: &Changes, shards: u16, settled: &Settled) -> Result<(), store::Error> {
-    for object in &settled.objects {
+async fn positions(changes: &Changes, shards: u16, objects: &[Object]) -> Result<(), store::Error> {
+    for object in objects {
         let Object::Hook(hook) = object else {
             continue;
         };

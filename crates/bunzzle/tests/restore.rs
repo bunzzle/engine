@@ -265,6 +265,13 @@ impl Node {
         self.call(token, "GET", "/v1/webhooks", "")
     }
 
+    fn rotated(&self, token: &str, id: &str) -> String {
+        let path = format!("/v1/webhooks/{id}/rotate");
+        let (code, reply) = self.call(token, "POST", &path, "");
+        assert_eq!(code, 200, "{reply}");
+        field(&reply, "secret")
+    }
+
     fn recovery(&self) -> String {
         let mut child = self
             .by(KEYS, &["keys", "recovery", &self.path("keys")])
@@ -299,6 +306,13 @@ impl Node {
     }
 }
 
+fn field(reply: &str, name: &str) -> String {
+    let start = format!("\"{name}\":\"");
+    let rest = reply.split(&start).nth(1);
+    let rest = rest.unwrap_or_else(|| panic!("no {name} in {reply}"));
+    rest.split('"').next().expect("value").to_owned()
+}
+
 struct Made {
     took: Duration,
     code: String,
@@ -307,6 +321,8 @@ struct Made {
     kept: (u32, String),
     revoked: (u32, String),
     other: (u32, String),
+    webhook: String,
+    secrets: Vec<String>,
 }
 
 fn filled(scratch: &Scratch) -> Made {
@@ -328,13 +344,22 @@ fn filled(scratch: &Scratch) -> Made {
     }
     let (kept, revoked, other) = (node.key("5"), node.key("5"), node.key("6"));
     let body = format!(r#"{{"url":"{HOOK}"}}"#);
-    for key in [&kept, &other] {
-        assert_eq!(node.call(&key.1, "POST", "/v1/webhooks", &body).0, 201);
-    }
+    let [webhook, _] = [&kept, &other].map(|key| {
+        let (code, reply) = node.call(&key.1, "POST", "/v1/webhooks", &body);
+        assert_eq!(code, 201, "{reply}");
+        reply
+    });
+    let mut secrets = vec![field(&webhook, "secret")];
+    let webhook = field(&webhook, "id");
     let delete = |tenant: &str| {
         node.told(&["tenant", "suspend", tenant]);
         let reply = node.told(&["tenant", "delete", tenant, "without-domains"]);
         assert!(!reply.contains("warning"), "{reply}");
+        let start = Instant::now();
+        while state(&node, tenant) != "deleted" {
+            assert!(start.elapsed() < WAIT, "{tenant} is not deleted");
+            sleep(Duration::from_millis(5));
+        }
     };
     delete("7");
     node.told(&["backup"]);
@@ -342,6 +367,7 @@ fn filled(scratch: &Scratch) -> Made {
     let both = [(&*live, "backup"), (&*live, "records")];
     let stale = scratch.copies("stale", &both);
     sleep(Duration::from_millis(5));
+    secrets.extend((0..2).map(|_| node.rotated(&kept.1, &webhook)));
     let id = revoked.0.to_string();
     assert!(node.admin(&["key", "revoke", "6", &id]).is_err());
     node.told(&["key", "revoke", "5", &id]);
@@ -363,6 +389,8 @@ fn filled(scratch: &Scratch) -> Made {
         kept,
         revoked,
         other,
+        webhook,
+        secrets,
     }
 }
 
@@ -406,7 +434,7 @@ fn previews(scratch: &Scratch, made: &Made) {
             "tenant 6 active -> deleted (deleted in the recovery records)",
             &key_line(&made.kept, 5, "disabled"),
             &key_line(&made.revoked, 5, "revoked in the recovery records"),
-            "webhook 1 of tenant 5 -> paused",
+            "webhook 1 of tenant 5 -> paused, with a new id and without a secret",
             "access keys made after the backup: 1, not restored",
         ],
     );
@@ -416,16 +444,8 @@ fn previews(scratch: &Scratch, made: &Made) {
     for secret in [&made.code, &made.kept.1, &made.revoked.1] {
         assert!(!report.contains(secret.as_str()));
     }
-    let report = preview(&made.fresh, &["keep-access-keys"], &made.code).expect("preview");
-    has(&report, &[&key_line(&made.kept, 5, "kept")]);
-    has(
-        &report,
-        &[&key_line(
-            &made.revoked,
-            5,
-            "revoked in the recovery records",
-        )],
-    );
+    let kept = preview(&made.fresh, &["keep-access-keys"], &made.code);
+    assert!(kept.expect_err("no such option").contains("usage: "));
 
     let old = preview(&made.stale, &[], &made.code).expect("preview");
     has(&old, &[&suspended(5), &suspended(6)]);
@@ -448,12 +468,7 @@ fn refusals(scratch: &Scratch, made: &Made) {
     };
     let missing = scratch.copies("missing", &[(&made.fresh, "backup")]);
     refused(&missing, &[], &answer, "recovery records cannot be used");
-    refused(
-        &missing,
-        &["keep-access-keys"],
-        &answer,
-        "recovery records cannot be used",
-    );
+    refused(&made.fresh, &["keep-access-keys"], &answer, "usage: ");
     refused(&made.fresh, &["without-records"], &answer, "leave out");
     let half = scratch.copies("half", &[(&made.fresh, "records")]);
     refused(&half, &[], &answer, "backup: No such file");
@@ -473,12 +488,6 @@ fn refusals(scratch: &Scratch, made: &Made) {
         let input = format!("{code}\n{input}");
         refused(&made.fresh, &[], &input, "not confirmed");
     }
-    let kept = &["keep-access-keys"][..];
-    refused(&made.fresh, kept, &answer, "not confirmed");
-    let report = preview(&made.stale, &[], code).expect("preview");
-    let words = format!("nothing changed after {}", time(&report, "records "));
-    let input = format!("{code}\n{words}\n");
-    refused(&made.fresh, kept, &input, "not confirmed");
     node.configure(2);
     refused(&made.fresh, &[], &answer, "node 1");
     node.configure(1);
@@ -547,7 +556,36 @@ fn state(node: &Node, tenant: &str) -> String {
     words.next().expect("state").to_owned()
 }
 
-fn quiet(scratch: &Scratch, made: &Made) -> Duration {
+fn webhook(node: &Node, token: &str, made: &mut Made) {
+    let enable = r#"{"enabled":true}"#;
+    let old = format!("/v1/webhooks/{}", made.webhook);
+    assert_eq!(node.call(token, "PATCH", &old, enable).0, 404);
+    let (code, shown) = node.hooks(token);
+    assert_eq!(code, 200, "{shown}");
+    assert!(shown.contains(HOOK), "{shown}");
+    assert!(
+        shown.contains(r#""state":"paused","version":0,"#),
+        "{shown}"
+    );
+    let id = field(&shown, "id");
+    let new = format!("/v1/webhooks/{id}");
+    for (method, path) in [("PATCH", new.clone()), ("GET", format!("{new}/secret"))] {
+        let (code, reply) = node.call(token, method, &path, enable);
+        assert!(code == 422 && reply.contains("webhook_secret"), "{reply}");
+    }
+    for _ in 0..3 {
+        let secret = node.rotated(token, &id);
+        assert!(!made.secrets.contains(&secret), "an old webhook secret");
+        made.secrets.push(secret);
+    }
+    let (code, reply) = node.call(token, "PATCH", &new, enable);
+    assert!(
+        code == 200 && reply.contains(r#""state":"active""#),
+        "{reply}"
+    );
+}
+
+fn quiet(scratch: &Scratch, made: &mut Made) -> Duration {
     let mut node = Node::new(scratch, "quiet");
     let answer = format!("{}\nrestore\n", made.code);
     let start = Instant::now();
@@ -579,9 +617,7 @@ fn quiet(scratch: &Scratch, made: &Made) -> Duration {
     assert_eq!(node.told(&["key", "list", "5"]), "");
     let new = node.key("5");
     assert!(new.0 > made.other.0 + 1000);
-    let (code, reply) = node.hooks(&new.1);
-    assert_eq!(code, 200);
-    assert!(reply.contains(HOOK) && reply.contains("paused"), "{reply}");
+    webhook(&node, &new.1, made);
     assert!(node.told(&["status"]).contains("backup never"));
     node.told(&["backup"]);
     let live = node.dir.join("backup");
@@ -633,30 +669,11 @@ fn only_with_its_own_keys_and_id(node: &mut Node) {
     fs::rename(&away, &keys).expect("move back");
 }
 
-fn kept(scratch: &Scratch, made: &Made) {
-    let mut node = Node::new(scratch, "kept");
-    let choice = &["keep-access-keys"][..];
-    let report = preview(&made.fresh, choice, &made.code).expect("preview");
-    let words = format!("nothing changed after {}", time(&report, "records "));
-    let input = format!("{}\n{words}\n", made.code);
-    node.restore(&made.fresh, choice, &input).expect("restored");
-    node.up();
-    assert_eq!(state(&node, "5"), "suspended");
-    assert_ne!(node.hooks(&made.kept.1).0, 200);
-    node.told(&["tenant", "resume", "5"]);
-    let (code, reply) = node.hooks(&made.kept.1);
-    assert!(code == 200 && reply.contains("paused"), "{reply}");
-    for key in [&made.revoked, &made.other] {
-        assert_eq!(node.hooks(&key.1).0, 401);
-    }
-    node.down();
-}
-
-fn old_copies(scratch: &Scratch, made: &Made) {
+fn old_copies(scratch: &Scratch, made: &mut Made) {
     let answer = format!("{}\nrestore\n", made.code);
     let missing = scratch.0.join("missing");
     for (name, from, choice) in [
-        ("stale-run", &made.stale, &[][..]),
+        ("stale-run", &made.stale.clone(), &[][..]),
         ("missing-run", &missing, &["without-records"][..]),
     ] {
         let mut node = Node::new(scratch, name);
@@ -676,6 +693,8 @@ fn old_copies(scratch: &Scratch, made: &Made) {
         let (_, token) = node.key("6");
         let (code, reply) = node.hooks(&token);
         assert!(code == 200 && reply.contains("paused"), "{reply}");
+        let (_, token) = node.key("5");
+        webhook(&node, &token, made);
         node.down();
     }
 }
@@ -789,11 +808,9 @@ fn main() {
     println!("previews: ok");
     refusals(&scratch, &made);
     println!("refusals: ok");
-    made.took = quiet(&scratch, &made);
+    made.took = quiet(&scratch, &mut made);
     println!("quiet: ok");
-    kept(&scratch, &made);
-    println!("kept: ok");
-    old_copies(&scratch, &made);
+    old_copies(&scratch, &mut made);
     println!("old copies: ok");
     interrupted(&scratch, &made);
     println!("interrupted: ok");

@@ -6,11 +6,13 @@ use crate::{Error, MAX_RETENTION};
 
 const FORMAT_V2: u8 = 2;
 const FORMAT_V3: u8 = 3;
-const FORMAT: u8 = 4;
+const FORMAT_V4: u8 = 4;
+const FORMAT: u8 = 5;
 const FIXED_V3: usize = 1 + 4 + 16 + 32 + 4;
 const FIXED: usize = FIXED_V3 + 4 + 8;
 const ENTRY_V2: usize = 4 + 4 + 2 + 4 + 32 + 32;
-const ENTRY: usize = ENTRY_V2 + 2 + 4;
+const ENTRY_V3: usize = ENTRY_V2 + 2 + 4;
+const ENTRY: usize = ENTRY_V3 + 32;
 pub(crate) const LOWERING_DELAY_DAYS: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +43,7 @@ pub struct Entry {
     pub oldest: u32,
     pub key: Secret<32>,
     pub ratchet: Secret<32>,
+    pub hooks: Secret<32>,
 }
 
 pub struct State {
@@ -77,6 +80,7 @@ impl State {
                 .map_or((0, 0), |pending| (pending.days, pending.effective_day));
             out.extend_from_slice(&days.to_le_bytes());
             out.extend_from_slice(&effective_day.to_le_bytes());
+            out.extend_from_slice(entry.hooks.expose());
         }
         out
     }
@@ -88,7 +92,8 @@ impl State {
             .ok_or(Error::Corrupt("state format"))?;
         let (header_len, entry_len) = match format {
             FORMAT_V2 => (FIXED_V3, ENTRY_V2),
-            FORMAT_V3 => (FIXED_V3, ENTRY),
+            FORMAT_V3 => (FIXED_V3, ENTRY_V3),
+            FORMAT_V4 => (FIXED, ENTRY_V3),
             FORMAT => (FIXED, ENTRY),
             _ => return Err(Error::Corrupt("state format")),
         };
@@ -102,7 +107,7 @@ impl State {
         if count.checked_mul(entry_len) != Some(bytes.len() - header_len) {
             return Err(Error::Corrupt("state length"));
         }
-        let catch_up = if format == FORMAT {
+        let catch_up = if format >= FORMAT_V4 {
             let from_day = u32_at(FIXED_V3);
             let wall_ms =
                 u64::from_le_bytes(bytes[FIXED_V3 + 4..FIXED].try_into().expect("8 bytes"));
@@ -123,7 +128,7 @@ impl State {
             }
             last = Some(tenant);
             let retention = u16_at(at + 8);
-            let pending_retention = if matches!(format, FORMAT_V3 | FORMAT) {
+            let pending_retention = if format >= FORMAT_V3 {
                 match (u16_at(at + ENTRY_V2), u32_at(at + ENTRY_V2 + 2)) {
                     (0, 0) => None,
                     (days, effective_day)
@@ -145,6 +150,11 @@ impl State {
             } else {
                 None
             };
+            let hooks = if format == FORMAT {
+                at + ENTRY_V3
+            } else {
+                at + 14
+            };
             let entry = Entry {
                 generation: u32_at(at + 4),
                 retention,
@@ -152,6 +162,7 @@ impl State {
                 oldest: u32_at(at + 10),
                 key: Secret::from_slice(&bytes[at + 14..at + 46])?,
                 ratchet: Secret::from_slice(&bytes[at + 46..at + 78])?,
+                hooks: Secret::from_slice(&bytes[hooks..hooks + 32])?,
             };
             tenants.insert(tenant, entry);
         }
@@ -186,6 +197,7 @@ mod tests {
                     oldest: 100 + tenant,
                     key: Secret::new([u8::try_from(tenant).expect("small"); 32]),
                     ratchet: Secret::new([7; 32]),
+                    hooks: Secret::new([8; 32]),
                 },
             );
         }
@@ -212,6 +224,7 @@ mod tests {
             (10, 30, 109)
         );
         assert!(entry.key == Secret::new([9; 32]));
+        assert!(entry.hooks == Secret::new([8; 32]));
         assert_eq!(back.encode()[..], bytes[..]);
     }
 

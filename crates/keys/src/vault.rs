@@ -214,6 +214,7 @@ impl Vault {
                 oldest: day,
                 key: kept.key,
                 ratchet: Secret::random()?,
+                hooks: Secret::random()?,
             };
             tenants.insert(tenant, entry);
         }
@@ -289,8 +290,10 @@ impl Vault {
             sys::mem::wipe(&mut buf);
         }
         let mut best: Option<(u64, usize, usize, State)> = None;
+        let mut unsaved = false;
         for (i, file) in slots.iter().enumerate() {
             let bytes = read_durable(&dir.join(SLOTS[i]), file).await?;
+            unsaved |= bytes.is_empty();
             let Some(header) = file::Header::decode(&bytes) else {
                 continue;
             };
@@ -330,7 +333,7 @@ impl Vault {
             state,
             pending: BTreeSet::new(),
             chains: RefCell::new(BTreeMap::new()),
-            dirty: false,
+            dirty: unsaved,
             failed: false,
         })
     }
@@ -429,6 +432,7 @@ impl Vault {
             oldest: self.state.day,
             key: Secret::random()?,
             ratchet: Secret::random()?,
+            hooks: Secret::random()?,
         };
         self.state.tenants.insert(tenant, entry);
         self.pending.insert(tenant);
@@ -509,7 +513,7 @@ impl Vault {
         version: u8,
     ) -> Result<Secret<32>, Error> {
         let entry = self.durable(tenant, generation)?;
-        Ok(Tenant::new(&entry.key).hook_secret(generation, hook, version))
+        Ok(Tenant::new(&entry.hooks).hook_secret(generation, hook, version))
     }
 
     pub fn active(&self, tenant: u32, generation: u32) -> Result<(), Error> {

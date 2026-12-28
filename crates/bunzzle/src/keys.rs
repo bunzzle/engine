@@ -244,7 +244,8 @@ fn wall_ms() -> u64 {
 }
 
 async fn serve(dir: PathBuf, socket: PathBuf, engine: u32) -> Result<(), String> {
-    let vault = Vault::open(&dir).await.map_err(|e| e.to_string())?;
+    let mut vault = Vault::open(&dir).await.map_err(|e| e.to_string())?;
+    vault.flush().await.map_err(|e| e.to_string())?;
     let audit = Audit::open(&dir).await.map_err(|e| e.to_string())?;
     let listener = bind(&socket).await?;
     let signers = std::thread::available_parallelism().map_or(1, usize::from);

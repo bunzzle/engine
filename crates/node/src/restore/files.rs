@@ -399,7 +399,7 @@ mod tests {
         }
 
         fn restore(&self, steps: &'static [Step]) -> Result<u64, String> {
-            self.with(settle(&self.contents(), None, false, 1_000), steps)
+            self.with(settle(&self.contents(), None, 1_000), steps)
         }
 
         fn with(&self, settled: Settled, steps: &'static [Step]) -> Result<u64, String> {
@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn a_clock_behind_the_backup_stops_the_restore() {
         let place = Place::new("clock");
-        let mut settled = settle(&place.contents(), None, false, 5);
+        let mut settled = settle(&place.contents(), None, 5);
         assert!(settled.report.contains("clock of this server 1970-01-01T"));
         let early = settled.clock(999).expect_err("early");
         assert!(early.contains("set the clock"), "{early}");

@@ -18,7 +18,7 @@ use rt::{Runtime, sleep};
 use sched::{Answer, Answered, Attempt, EventBody, EventKind, Raw, Transport};
 use store::{LAST_BOOT, Options, Setup};
 
-use crate::backup::{DIR, backup, bytes, code, extra, filled, key};
+use crate::backup::{DIR, backup, bytes, code, extra, filled, key, pool};
 use crate::boot::{
     API, CORES, KEYS, Keeping, OPTIONS, PATH, UID, ask, booted_with, config_with, created, delete,
     dns_up, exchange, post, recipient, scrape, serving, settled, stopped, tenant, tenant_is,
@@ -83,14 +83,13 @@ async fn restored(
     backup: Vec<u8>,
     records: Option<Vec<u8>>,
     code: &Code,
-    keep: bool,
 ) -> Result<String, String> {
     let mut contents = contents(&backup, code).map_err(|e| e.to_string())?;
     let records = match records {
         Some(records) => Some(found(&records, code, contents.head())?),
         None => None,
     };
-    let settled = settle(&contents, records.as_ref(), keep, rt::wall_ms());
+    let settled = settle(&contents, records.as_ref(), rt::wall_ms());
     let keys = living_keys(&contents, &settled);
     let day = u32::try_from(rt::wall_ms() / 86_400_000).expect("day");
     let vault = Vault::restore(Path::new(KEYS), day, keys)
@@ -164,6 +163,13 @@ async fn hook(secret: &str, method: &str, path: &str, body: &str) -> String {
     exchange(API, &request).await
 }
 
+fn field(reply: &str, name: &str) -> String {
+    let start = format!("\"{name}\":\"");
+    let rest = reply.split(&start).nth(1);
+    let rest = rest.unwrap_or_else(|| panic!("no {name} in {reply}"));
+    rest.split('"').next().expect("value").to_owned()
+}
+
 async fn retried() -> u64 {
     let request = "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     let metrics = scrape(request).await;
@@ -182,12 +188,12 @@ fn a_restored_node_is_quiet_and_goes_on_with_new_numbers() {
     let (from, records) = (lost.backup.clone(), lost.records.clone());
     let code = Rc::clone(&lost.code);
     let report = Runtime::new(driver.clone())
-        .block_on(async move { restored(from, Some(records), &code, false).await })
+        .block_on(async move { restored(from, Some(records), &code).await })
         .expect("restored");
     for line in [
         "tenant 5 active -> suspended, domains 1, webhooks 1, suppressed addresses 60",
         "tenant 6 active -> deleted (deleted in the recovery records)",
-        "webhook 1 of tenant 5 -> paused",
+        "webhook 1 of tenant 5 -> paused, with a new id and without a secret",
     ] {
         assert!(report.lines().any(|l| l == line), "{line} in {report}");
     }
@@ -228,8 +234,9 @@ fn a_restored_node_is_quiet_and_goes_on_with_new_numbers() {
         assert!(sent.starts_with("HTTP/1.1 200 "), "{sent}");
         sleep(Duration::from_secs(5)).await;
         assert_eq!(retried().await, 0);
-        let id = shown.split("\"id\":\"").nth(1).expect("id");
-        let path = format!("/{}", id.split('"').next().expect("id"));
+        let path = format!("/{}", field(&shown, "id"));
+        let rotated = hook(&owner, "POST", &format!("{path}/rotate"), "").await;
+        assert!(rotated.starts_with("HTTP/1.1 200 "), "{rotated}");
         let active = hook(&owner, "PATCH", &path, r#"{"enabled":true}"#).await;
         assert!(active.starts_with("HTTP/1.1 200 "), "{active}");
         let mut waited = 0;
@@ -263,6 +270,133 @@ fn a_restored_node_is_quiet_and_goes_on_with_new_numbers() {
     stopped(&driver, node);
 }
 
+async fn webhook_after_a_restore(old: &str, owner: &str) -> (String, Vec<String>) {
+    let status = |reply: &str| reply[9..12].to_owned();
+    for (method, path, body) in [
+        ("GET", format!("/{old}"), ""),
+        ("GET", format!("/{old}/secret"), ""),
+        ("POST", format!("/{old}/rotate"), ""),
+        ("PATCH", format!("/{old}"), r#"{"enabled":true}"#),
+    ] {
+        let reply = hook(owner, method, &path, body).await;
+        assert_eq!(status(&reply), "404", "{method} {path}: {reply}");
+    }
+    let shown = hook(owner, "GET", "", "").await;
+    let id = field(&shown, "id");
+    assert_eq!(shown.matches("\"id\":").count(), 1, "{shown}");
+    for part in [
+        r#""url":"https://hooks.example.org/in""#,
+        r#""state":"paused","version":0,"#,
+    ] {
+        assert!(shown.contains(part), "{shown}");
+    }
+    let (one, secret) = (format!("/{id}"), format!("/{id}/secret"));
+    let rotate = format!("/{id}/rotate");
+    let moved = r#"{"url":"https://new.example.org/in"}"#;
+    let changed = hook(owner, "PATCH", &one, moved).await;
+    assert_eq!(status(&changed), "200", "{changed}");
+    assert!(changed.contains(r#""state":"paused","version":0,"#));
+    for (method, path, body) in [
+        ("GET", &secret, ""),
+        ("PATCH", &one, r#"{"enabled":true}"#),
+        (
+            "PATCH",
+            &one,
+            r#"{"url":"https://new.example.org/","enabled":true}"#,
+        ),
+    ] {
+        let reply = hook(owner, method, path, body).await;
+        assert_eq!(status(&reply), "422", "{method} {path}: {reply}");
+        assert!(reply.contains("webhook_secret"), "{reply}");
+    }
+    let first = hook(owner, "POST", &rotate, "").await;
+    assert_eq!(status(&first), "200", "{first}");
+    assert!(
+        first.contains(r#""state":"paused","version":1,"#),
+        "{first}"
+    );
+    let first = field(&first, "secret");
+    assert_eq!(
+        field(&hook(owner, "GET", &secret, "").await, "secret"),
+        first
+    );
+    let active = hook(owner, "PATCH", &one, r#"{"enabled":true}"#).await;
+    assert!(
+        active.contains(r#""state":"active","version":1,"#),
+        "{active}"
+    );
+    let mut secrets = vec![first];
+    for _ in 0..3 {
+        secrets.push(field(&hook(owner, "POST", &rotate, "").await, "secret"));
+    }
+    (id, secrets)
+}
+
+#[test]
+fn a_webhook_comes_back_paused_and_only_with_a_secret_never_used_before() {
+    const HOOK: &str = r#"{"url":"https://hooks.example.org/in"}"#;
+    let driver = created(211);
+    let (code, lock) = code();
+    let kept = Rc::new(RefCell::new(None));
+    let (control, out) = (Rc::clone(&driver), Rc::clone(&kept));
+    let node = booted_with(&driver, config_with(7, &extra(DIR)), CORES, || Keeping);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        set_recovery(Path::new(KEYS), &lock).await.expect("set");
+        assert_eq!(ask(pool()).await.0, Reply::Ok);
+        assert_eq!(ask(tenant(5, &[1])).await.0, Reply::Ok);
+        let (_, owner) = key(5, true).await;
+        let made = hook(&owner, "POST", "", HOOK).await;
+        let (id, mut used) = (field(&made, "id"), vec![field(&made, "secret")]);
+        let rotate = format!("/{id}/rotate");
+        used.push(field(&hook(&owner, "POST", &rotate, "").await, "secret"));
+        assert_eq!(ask(Request::Backup).await.0, Reply::Ok);
+        let backup = bytes(&control.crash(), Kind::Backup);
+        for _ in 0..3 {
+            used.push(field(&hook(&owner, "POST", &rotate, "").await, "secret"));
+        }
+        *out.borrow_mut() = Some((backup, id, used));
+    });
+    stopped(&driver, node);
+    let (mut backup, old, mut used) = kept.take().expect("filled");
+    let code = Rc::new(code);
+    let mut ids = Vec::new();
+    for turn in 0..4 {
+        let driver = empty(212);
+        let (from, with) = (backup.clone(), Rc::clone(&code));
+        let report = Runtime::new(driver.clone())
+            .block_on(async move { restored(from, None, &with).await })
+            .expect("restored");
+        assert!(report.contains(" of tenant 5 -> paused, with a new id"));
+        let driver = running(driver.crash(), 213);
+        let control = Rc::clone(&driver);
+        let node = booted_with(&driver, config_with(7, &extra(DIR)), CORES, || Keeping);
+        let (kept, old) = (Rc::new(RefCell::new(None)), old.clone());
+        let out = Rc::clone(&kept);
+        node.machine.block_on(0, async move {
+            drop(serving().await);
+            assert_eq!(ask(Request::Backup).await.0, Reply::Ok);
+            let untouched = bytes(&control.crash(), Kind::Backup);
+            assert_eq!(ask(TenantResume(5)).await.0, Reply::Ok);
+            let (_, owner) = key(5, true).await;
+            let (id, secrets) = webhook_after_a_restore(&old, &owner).await;
+            *out.borrow_mut() = Some((untouched, id, secrets));
+        });
+        stopped(&driver, node);
+        let (untouched, id, secrets) = kept.take().expect("restored");
+        ids.push(id);
+        for secret in secrets {
+            assert!(!used.contains(&secret), "turn {turn}: an old secret");
+            used.push(secret);
+        }
+        if turn == 2 {
+            backup = untouched;
+        }
+    }
+    assert_eq!(ids[0], ids[1]);
+    assert_ne!(ids[2], ids[3]);
+}
+
 #[test]
 fn a_restore_with_a_failed_sync_is_never_reported_as_done() {
     let lost = lost(204);
@@ -273,7 +407,7 @@ fn a_restore_with_a_failed_sync_is_never_reported_as_done() {
         let (from, records) = (lost.backup.clone(), lost.records.clone());
         let code = Rc::clone(&lost.code);
         let result = Runtime::new(driver.clone())
-            .block_on(async move { restored(from, Some(records), &code, false).await });
+            .block_on(async move { restored(from, Some(records), &code).await });
         if result.is_err() {
             refused += 1;
             let opened = Runtime::new(running(driver.crash(), 1))
@@ -424,20 +558,18 @@ fn the_records_decide_what_comes_back() {
         ),
     ];
     let gone = "revoked in the recovery records";
-    for (keep, fate) in [(false, "disabled"), (true, "kept")] {
-        let settled = settle(&contents, Some(&later), keep, 2_000);
-        let keys = [
-            ("access key 11 of tenant 1", fate),
-            ("access key 12 of tenant 1", gone),
-            ("access key 13 of tenant 1", gone),
-        ];
-        assert_eq!(fates(&settled.report), [&tenants[..], &keys].concat());
-        let made = "access keys made after the backup: 1, not restored";
-        assert!(settled.report.contains(made), "{}", settled.report);
-        assert!(living_keys(&contents, &settled).tenants.keys().eq(&[1, 3]));
-    }
+    let settled = settle(&contents, Some(&later), 2_000);
+    let keys = [
+        ("access key 11 of tenant 1", "disabled"),
+        ("access key 12 of tenant 1", gone),
+        ("access key 13 of tenant 1", gone),
+    ];
+    assert_eq!(fates(&settled.report), [&tenants[..], &keys].concat());
+    let made = "access keys made after the backup: 1, not restored";
+    assert!(settled.report.contains(made), "{}", settled.report);
+    assert!(living_keys(&contents, &settled).tenants.keys().eq(&[1, 3]));
 
-    let settled = settle(&contents, None, true, 2_000);
+    let settled = settle(&contents, None, 2_000);
     let fates = fates(&settled.report);
     assert_eq!(fates[1], ("tenant 2 suspended", "suspended"));
     let keys: Vec<_> = fates
@@ -520,7 +652,7 @@ fn numbers_never_go_back_when_the_clock_does() {
 }
 
 #[test]
-fn ids_go_on_from_the_clock_so_a_second_restore_repeats_none() {
+fn ids_go_on_from_the_clock() {
     let first = next_ids(1_800_000_000_000, &NUMBERS).expect("first");
     let second = next_ids(1_800_000_060_000, &NUMBERS).expect("second");
     assert_eq!((first.hook, second.hook), (1_800_000_000, 1_800_000_060));
@@ -583,7 +715,7 @@ fn a_backup_that_changes_between_the_two_readings_is_refused() {
                 later: Some(later),
             };
             let mut contents = Contents::read(read, len, &code).expect("contents");
-            let settled = settle(&contents, None, false, 2_000);
+            let settled = settle(&contents, None, 2_000);
             let from = (&mut contents, &*code);
             build(Path::new(PATH), &OPTIONS, SETUP, from, &settled).await
         });
@@ -621,7 +753,7 @@ fn many_webhooks_share_their_disk_syncs() {
             ..OPTIONS
         };
         let mut contents = contents(&bytes, &code).expect("contents");
-        let settled = settle(&contents, None, false, 2_000);
+        let settled = settle(&contents, None, 2_000);
         let from = (&mut contents, &code);
         let built = build(Path::new(PATH), &options, SETUP, from, &settled).await;
         built.expect("built");

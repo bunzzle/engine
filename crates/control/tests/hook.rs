@@ -103,6 +103,34 @@ fn hook_records_round_trip_sealed_and_are_checked() {
 }
 
 #[test]
+fn a_hook_without_a_secret_can_only_be_paused() {
+    let paused = Hook {
+        state: HookState::Paused,
+        version: 0,
+        ..hook(8, 2)
+    };
+    let update = Update {
+        version: 9,
+        object: Object::Hook(paused.clone()),
+    };
+    let (clear, secret) = (update.encode(), update.secret());
+    assert_eq!(Update::decode_sealed(&clear, &secret), Some(update));
+    let states = [HookState::Active, HookState::Gone, HookState::Failing];
+    let bad = states.map(|state| Hook {
+        state,
+        ..paused.clone()
+    });
+    let previous = Hook {
+        previous_until: 5,
+        ..paused
+    };
+    for hook in bad.into_iter().chain([previous]) {
+        let checked = Object::Hook(hook).check();
+        assert!(matches!(checked, Err(Error::Invalid("secret version"))));
+    }
+}
+
+#[test]
 fn hook_urls_are_https_with_a_host_name() {
     for url in [
         "https://hooks.example.org",
