@@ -11,9 +11,17 @@ pub enum Refused {
     Spf,
 }
 
+#[derive(Debug)]
+pub enum Unready {
+    Unverified,
+    Dns(Refused),
+    Error(Error),
+}
+
 pub async fn check(resolver: &Resolver, name: &str, hosts: &[Name]) -> Result<(), Refused> {
+    let long = !sched::returnable(name);
     let name = Name::parse(name).map_err(|_| Refused::Name)?;
-    if name.is_root() {
+    if long || name.is_root() {
         return Err(Refused::Name);
     }
     let name = name.prefixed(RETURN_PREFIX).map_err(|_| Refused::Name)?;
@@ -21,17 +29,20 @@ pub async fn check(resolver: &Resolver, name: &str, hosts: &[Name]) -> Result<()
         .lookup(&name, Type::Mx)
         .await
         .map_err(|_| Refused::Dns)?;
+    if mx.name == name || !hosts.contains(&mx.name) {
+        return Err(Refused::Cname);
+    }
     let Found::Records(records) = &mx.found else {
         return Err(Refused::Mx);
     };
-    if !records
-        .iter()
-        .any(|record| matches!(record, Record::Mx { exchange, .. } if !exchange.is_root()))
+    let mut exchanges = records.iter().filter_map(|record| match record {
+        Record::Mx { exchange, .. } => Some(exchange),
+        _ => None,
+    });
+    if !exchanges.next().is_some_and(|first| hosts.contains(first))
+        || !exchanges.all(|exchange| hosts.contains(exchange))
     {
         return Err(Refused::Mx);
-    }
-    if mx.name == name || !hosts.contains(&mx.name) {
-        return Err(Refused::Cname);
     }
     let txt = resolver
         .lookup(&name, Type::Txt)
@@ -65,19 +76,21 @@ pub async fn enable<T: Transport + 'static>(
     hosts: &[Name],
     tenant: u32,
     id: u32,
-) -> Result<Domain, Error> {
-    let domain = read_domain(node, tenant, id)?;
+) -> Result<Domain, Unready> {
+    let domain = read_domain(node, tenant, id).map_err(Unready::Error)?;
     if domain.state != Verification::Verified {
-        return Err(control::Error::Invalid("return path").into());
+        return Err(Unready::Unverified);
     }
     check(resolver, &domain.name, hosts)
         .await
-        .map_err(|_| control::Error::Invalid("return path"))?;
-    let current = read_domain(node, tenant, id)?;
+        .map_err(Unready::Dns)?;
+    let current = read_domain(node, tenant, id).map_err(Unready::Error)?;
     if current.name != domain.name || current.generation != domain.generation {
-        return Err(control::Error::Refused.into());
+        return Err(Unready::Error(control::Error::Refused.into()));
     }
-    node.return_path_set(tenant, id, true).await
+    node.return_path_set(tenant, id, true)
+        .await
+        .map_err(Unready::Error)
 }
 
 pub async fn disable<T: Transport + 'static>(

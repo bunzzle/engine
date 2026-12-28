@@ -29,6 +29,7 @@ const SUPPRESSION_SHOW: u8 = 21;
 const SUPPRESSION_REMOVE: u8 = 22;
 const TENANT_DELETE: u8 = 23;
 const BACKUP: u8 = 24;
+const DOMAIN_BOUNCES: u8 = 25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -129,6 +130,11 @@ pub enum Request {
         tenant: u32,
         from: u32,
     },
+    DomainBounces {
+        tenant: u32,
+        on: bool,
+        name: String,
+    },
     SuppressionList {
         tenant: u32,
         after: Option<String>,
@@ -226,6 +232,12 @@ impl Request {
             Self::DomainList { tenant, from } => {
                 encode_pair(&mut body, DOMAIN_LIST, *tenant, *from);
             }
+            Self::DomainBounces { tenant, on, name } => {
+                body.push(DOMAIN_BOUNCES);
+                body.extend_from_slice(&tenant.to_be_bytes());
+                body.push(u8::from(*on));
+                push_name(&mut body, name);
+            }
             Self::SuppressionList { tenant, after } => {
                 encode_optional(&mut body, SUPPRESSION_LIST, *tenant, after.as_deref());
             }
@@ -271,20 +283,7 @@ impl Request {
                 queue: fields.u32()?,
                 pool: fields.u32()?,
             },
-            KEY_CREATE => {
-                let tenant = fields.u32()?;
-                let scopes = fields.u8()?;
-                if scopes & !7 != 0 {
-                    return Err(Error::Body);
-                }
-                Self::KeyCreate {
-                    tenant,
-                    smtp: scopes & 1 != 0,
-                    api: scopes & 2 != 0,
-                    hooks: scopes & 4 != 0,
-                    pool: fields.u32()?,
-                }
-            }
+            KEY_CREATE => fields.key()?,
             KEY_REVOKE => Self::KeyRevoke {
                 tenant: fields.u32()?,
                 id: fields.u32()?,
@@ -321,6 +320,11 @@ impl Request {
                 tenant: fields.u32()?,
                 from: fields.u32()?,
             },
+            DOMAIN_BOUNCES => Self::DomainBounces {
+                tenant: fields.u32()?,
+                on: fields.flag()?,
+                name: fields.name()?,
+            },
             SUPPRESSION_LIST => Self::SuppressionList {
                 tenant: fields.u32()?,
                 after: fields.optional()?,
@@ -354,6 +358,14 @@ impl Fields<'_> {
 
     fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.take::<1>()?[0])
+    }
+
+    fn flag(&mut self) -> Result<bool, Error> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::Body),
+        }
     }
 
     fn u16(&mut self) -> Result<u16, Error> {
@@ -391,6 +403,21 @@ impl Fields<'_> {
             burst,
             connections,
             queued,
+        })
+    }
+
+    fn key(&mut self) -> Result<Request, Error> {
+        let tenant = self.u32()?;
+        let scopes = self.u8()?;
+        if scopes & !7 != 0 {
+            return Err(Error::Body);
+        }
+        Ok(Request::KeyCreate {
+            tenant,
+            smtp: scopes & 1 != 0,
+            api: scopes & 2 != 0,
+            hooks: scopes & 4 != 0,
+            pool: self.u32()?,
         })
     }
 

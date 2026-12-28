@@ -4,9 +4,12 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use admin::Request::{KeyList, KeyRevoke, TenantResume, TenantSuspend};
+use admin::Request::{DomainList, KeyList, KeyRevoke, TenantResume, TenantSuspend};
 use admin::{Code as Reply, Request};
-use control::{ALL_EVENTS, Access, Hook, HookState, Limits, Object, Scopes, State, Tenant};
+use control::{
+    ALL_EVENTS, Access, Domain, Hook, HookState, Limits, Object, Scopes, State, Tenant,
+    Verification,
+};
 use crypto::Code;
 use keys::{Vault, set_recovery};
 use node::backup::{
@@ -579,6 +582,67 @@ fn the_records_decide_what_comes_back() {
     assert_eq!(keys.len(), 4);
     assert!(keys.iter().all(|(_, fate)| *fate == "disabled"), "{keys:?}");
     assert!(settled.report.contains("records not used"));
+}
+
+#[test]
+fn a_restore_turns_bounces_off_and_says_so() {
+    let domain = |id, tenant, name: &str, return_path| {
+        Object::Domain(Domain {
+            id,
+            tenant,
+            generation: 1,
+            state: Verification::Verified,
+            return_path,
+            rsa: 0,
+            ed25519: 0,
+            name: name.into(),
+        })
+    };
+    let (code, _) = code();
+    let (bytes, _) = made(
+        &code,
+        vec![
+            account(1, 1, State::Active),
+            account(2, 1, State::Active),
+            account(3, 1, State::Deleted),
+            domain(21, 1, "example.com", true),
+            domain(22, 1, "example.net", false),
+            domain(23, 2, "example.com", true),
+            domain(24, 3, "example.com", true),
+        ],
+        &[],
+    );
+    let driver = empty(403);
+    let report = Runtime::new(driver.clone())
+        .block_on(async move { restored(bytes, None, &code).await })
+        .expect("restored");
+    let domains: Vec<&str> = (report.lines())
+        .filter(|line| line.starts_with("domain "))
+        .collect();
+    let said = [
+        "domain example.com of tenant 1 -> bounces off",
+        "domain example.com of tenant 2 -> bounces off",
+    ];
+    assert_eq!(domains, said);
+
+    let driver = running(driver.crash(), 404);
+    let mx = "[[listen]]\naddress = \"127.0.0.1:25\"\nmx = true\n";
+    let config = config_with(7, &format!("{mx}{}", extra(DIR)));
+    let node = booted_with(&driver, config, CORES, || Keeping);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        for (tenant, verified) in [
+            (
+                1,
+                "domain 21 example.com verified\ndomain 22 example.net verified\n",
+            ),
+            (2, "domain 23 example.com verified\n"),
+        ] {
+            let listed = ask(DomainList { tenant, from: 0 }).await;
+            assert_eq!(listed, (Reply::Ok, verified.to_owned()));
+        }
+    });
+    stopped(&driver, node);
 }
 
 #[test]

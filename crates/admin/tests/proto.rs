@@ -194,6 +194,19 @@ fn every_request_round_trips() {
 }
 
 #[test]
+fn both_states_of_bounces_round_trip() {
+    for on in [true, false] {
+        let name = "a".repeat(255);
+        let request = Request::DomainBounces {
+            tenant: 5,
+            on,
+            name,
+        };
+        assert_eq!(Request::decode(&body(&request.encode())), Ok(request));
+    }
+}
+
+#[test]
 fn operations_keep_their_numbers() {
     let name = || "example.com".to_owned();
     let address = || "bob@example.com".to_owned();
@@ -242,6 +255,14 @@ fn operations_keep_their_numbers() {
             23,
         ),
         (Request::Backup, 24),
+        (
+            Request::DomainBounces {
+                tenant: 5,
+                on: true,
+                name: name(),
+            },
+            25,
+        ),
     ] {
         assert_eq!(body(&request.encode())[..2], [VERSION, number]);
     }
@@ -366,9 +387,16 @@ fn short_long_or_odd_fields_are_refused() {
             name: "example.com".to_owned(),
         },
         Request::DomainList { tenant: 5, from: 9 },
+        Request::DomainBounces {
+            tenant: 5,
+            on: true,
+            name: "example.com".to_owned(),
+        },
     ] {
         refused_when_cut_or_long(&request);
     }
+    let odd = [VERSION, 25, 0, 0, 0, 5, 2, 1, b'a'];
+    assert_eq!(Request::decode(&odd), Err(Error::Body));
     assert_eq!(Request::decode(&[VERSION, 14, 2]), Err(Error::Body));
     assert_eq!(Request::decode(&[VERSION, 14, 1, 0]), Err(Error::Body));
     assert_eq!(

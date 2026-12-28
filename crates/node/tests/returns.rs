@@ -9,7 +9,7 @@ use control::{
 use crypto::{DkimAlg, Secret, TenantKeys, Wrap};
 use dns::{Name, Resolver, Type};
 use node::domains::{self, Unverified};
-use node::returns::{Refused, check, disable, enable};
+use node::returns::{Refused, Unready, check, disable, enable};
 use rt::{Buf, JoinHandle, Runtime, UdpSocket, spawn, timeout};
 use sched::{
     Answered, Attempt, Batched, Clock, Keys, Made, Meshes, Node, Parts, Transport, Unsealable,
@@ -46,7 +46,11 @@ fn host() -> Name {
 }
 
 fn mx(owner: &str) -> packets::Rr {
-    packets::rr(owner, Type::Mx.code(), 300, packets::mx(10, HOST))
+    mx_to(owner, HOST)
+}
+
+fn mx_to(owner: &str, exchange: &str) -> packets::Rr {
+    packets::rr(owner, Type::Mx.code(), 300, packets::mx(10, exchange))
 }
 
 fn cname(target: &str) -> packets::Rr {
@@ -114,6 +118,28 @@ fn cname_to_another_host_is_refused() {
 #[test]
 fn cname_without_mx_is_refused() {
     refused(vec![cname(HOST)], None, Refused::Mx);
+}
+
+#[test]
+fn an_mx_record_that_names_another_server_is_refused() {
+    let other = || mx_to(HOST, "other.example.net");
+    refused(vec![cname(HOST), other()], None, Refused::Mx);
+    refused(vec![cname(HOST), mx(HOST), other()], None, Refused::Mx);
+}
+
+#[test]
+fn a_name_too_long_for_a_bounce_address_is_refused_before_dns() {
+    sim(async {
+        let resolver = resolver();
+        let name = |last: usize| {
+            let label = "a".repeat(62);
+            format!("{label}.{label}.{}.b", "a".repeat(last))
+        };
+        assert!(sched::returnable(&name(62)));
+        let long = name(63);
+        assert_eq!(check(&resolver, &long, &[host()]).await, Err(Refused::Name));
+        assert_eq!(resolver.sent(), 0);
+    });
 }
 
 #[test]
@@ -296,9 +322,7 @@ fn only_verified_domains_can_enable_and_disable_needs_no_dns() {
         let dns = resolver();
         assert!(matches!(
             enable(&node, &dns, &[host()], 1, id).await,
-            Err(sched::Error::Control(control::Error::Invalid(
-                "return path"
-            )))
+            Err(Unready::Unverified)
         ));
         assert_eq!(dns.sent(), 0);
         assert!(matches!(

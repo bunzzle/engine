@@ -10,7 +10,7 @@ use api::Forward;
 use control::Naming;
 use crypto::Secret;
 use deliver::Hooks;
-use dns::Resolver;
+use dns::{Name, Resolver};
 use intake::{Ask, Guard, LOADS, Listener, Reports, Watch, listen, watch};
 use keys::{BatchSettings, Client, Connect, Group, Ring, RingSettings};
 use rt::{
@@ -315,12 +315,15 @@ fn administer<T: Transport + 'static>(
         .backup
         .as_ref()
         .map(|b| Backup::new(b.dir.clone(), plan.engine, plan.private, Rc::clone(keys)));
+    let mx = config.listen.iter().any(|listen| listen.mx);
+    let host = mx.then(|| Name::parse(&config.session.name).ok()).flatten();
     Some(ops::serve(
         listener,
         node,
         (config.cores, plan.engine),
         &config.dns,
         backup,
+        host,
     ))
 }
 
