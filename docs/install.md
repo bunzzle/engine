@@ -20,6 +20,8 @@ cargo build --release --locked -p bunzzle
 sudo install -m 0755 target/release/bunzzle /usr/local/bin/bunzzle
 ```
 
+On a server that already runs the engine, [never install an older version](#never-go-back-to-an-older-version).
+
 ## 2. Users and directories
 
 The engine and its key server run as two different users, so neither can read the other's files.
@@ -219,6 +221,10 @@ Do this when somebody else may have `/var/lib/bunzzle-keys`, an old disk of the 
 - **Access keys:** make new ones with `key create`, then run `key revoke` for the old ones.
 - **Webhook secrets and signing keys:** these need a new tenant. `rotate` is not enough here, because somebody with the old keys can calculate the next secret, and no command replaces the signing keys of a domain. Create a new tenant, add the domain and the webhooks to it, and publish its new DNS records. Then delete the old tenant and remove the old DNS records.
 - **Recovery code:** run `keys recovery` again, then `backup`.
+
+## Never go back to an older version
+
+When a version of `bunzzle` has run on a server, never start an older one with the same data file and keys. The older version does not always refuse to start. It can open an older copy of the keys and overwrite the newer file. The keys of tenants that you created later are then gone from the server, and nobody can open their mail any more.
 
 ## Renew the certificate
 
