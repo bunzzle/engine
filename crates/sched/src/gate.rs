@@ -20,7 +20,7 @@ impl Slot {
     }
 }
 
-pub(crate) struct Gate<K> {
+pub struct Gate<K> {
     slots: Rc<RefCell<BTreeMap<K, Rc<Slot>>>>,
 }
 
@@ -41,7 +41,7 @@ impl<K> Default for Gate<K> {
 }
 
 impl<K: Copy + Ord> Gate<K> {
-    pub(crate) async fn lock(&self, key: K) -> Guard<K> {
+    pub async fn lock(&self, key: K) -> Guard<K> {
         let slot = {
             let mut slots = self.slots.borrow_mut();
             let slot = slots.entry(key).or_insert_with(|| Rc::new(Slot::new()));
@@ -86,7 +86,7 @@ impl<K: Copy + Ord> Drop for Reservation<K> {
     }
 }
 
-pub(crate) struct Guard<K: Copy + Ord> {
+pub struct Guard<K: Copy + Ord> {
     gate: Gate<K>,
     key: K,
     slot: Rc<Slot>,

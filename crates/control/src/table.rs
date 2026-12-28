@@ -214,6 +214,27 @@ impl Table {
         self.pools.values()
     }
 
+    pub fn every_access(&self) -> impl Iterator<Item = &Access> {
+        self.accesses
+            .values()
+            .filter(|a| !self.gone(a.tenant, a.generation))
+    }
+
+    pub fn objects(&self) -> Vec<Object> {
+        let settings = (self.dkims.values().cloned().map(Object::Dkim))
+            .chain(self.accesses.values().cloned().map(Object::Access))
+            .chain(self.domains.values().cloned().map(Object::Domain))
+            .chain(self.hooks.values().cloned().map(Object::Hook))
+            .filter(|object| {
+                let owner = object.owner();
+                owner.is_some_and(|(tenant, generation)| !self.gone(tenant, generation))
+            });
+        (self.pools.values().cloned().map(Object::Pool))
+            .chain(self.tenants.values().cloned().map(Object::Tenant))
+            .chain(settings)
+            .collect()
+    }
+
     fn drain(&mut self) {
         if !self.loaded {
             return;

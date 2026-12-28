@@ -60,6 +60,7 @@ pub struct Loaded {
     sizes: BTreeMap<(u8, u32), usize>,
     used: usize,
     skipped: u64,
+    lost: u64,
     waited: u64,
     naming: Option<u64>,
     node: Option<u64>,
@@ -72,6 +73,27 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    fn new(shard: u16, budget: usize) -> Self {
+        Self {
+            shard,
+            version: 0,
+            budget,
+            sizes: BTreeMap::new(),
+            used: 0,
+            skipped: 0,
+            lost: 0,
+            waited: 0,
+            naming: None,
+            node: None,
+            dkim_next: 1,
+            access_next: 1,
+            domain_next: 1,
+            hook_next: 1,
+            owners: BTreeMap::new(),
+            hidden: Vec::new(),
+        }
+    }
+
     pub fn naming_check(&self) -> Option<u64> {
         self.naming
     }
@@ -115,14 +137,15 @@ impl Loaded {
                     .entry((label.tenant, label.generation))
                     .or_default()
                     .push(hidden),
-                _ => self.skipped += 1,
+                Some(_) => self.skipped += 1,
+                None => self.lose(1),
             }
         }
         for ((tenant, generation), group) in groups {
             let (sealing, waits) = wait_keys(keys, tenant, generation).await?;
             self.waited += waits;
             let Some(sealing) = sealing else {
-                self.skipped += group.len() as u64;
+                self.lose(group.len() as u64);
                 continue;
             };
             for hidden in group {
@@ -140,7 +163,7 @@ impl Loaded {
                     Some(update) if update.object.tenant() == hidden.tenant => {
                         snapshot.objects.push(update.object);
                     }
-                    _ => self.skipped += 1,
+                    _ => self.lose(1),
                 }
             }
         }
@@ -152,6 +175,11 @@ impl Loaded {
             changes,
             loaded: self,
         }
+    }
+
+    fn lose(&mut self, count: u64) {
+        self.skipped += count;
+        self.lost += count;
     }
 
     fn bump(&mut self, kind: u8, id: u32) {
@@ -180,23 +208,7 @@ pub struct Writer {
 impl Writer {
     pub fn load(keeper: &Keeper, shard: u16, budget: usize) -> Result<(Loaded, Snapshot), Error> {
         let state = keeper.state(shard).ok_or(Error::Invalid("shard"))?;
-        let mut loaded = Loaded {
-            shard,
-            version: 0,
-            budget,
-            sizes: BTreeMap::new(),
-            used: 0,
-            skipped: 0,
-            waited: 0,
-            naming: None,
-            node: None,
-            dkim_next: 1,
-            access_next: 1,
-            domain_next: 1,
-            hook_next: 1,
-            owners: BTreeMap::new(),
-            hidden: Vec::new(),
-        };
+        let mut loaded = Loaded::new(shard, budget);
         let mut objects = Vec::new();
         for (key, item) in state.entries() {
             if !is_control(key.message) || key.item != HEAD_ITEM {
@@ -225,7 +237,7 @@ impl Writer {
                         loaded.hook_next = loaded.hook_next.max(next);
                     }
                     _ => {
-                        loaded.skipped += 1;
+                        loaded.lose(1);
                         continue;
                     }
                 }
@@ -249,10 +261,10 @@ impl Writer {
                                     clear: item.clear.clone(),
                                 });
                             }
-                            None => loaded.skipped += 1,
+                            None => loaded.lose(1),
                         }
                     }
-                    None => loaded.skipped += 1,
+                    None => loaded.lose(1),
                 }
                 continue;
             }
@@ -263,7 +275,7 @@ impl Writer {
                 u.object.kind() == kind && u.object.id() == id && u.object.tenant() == item.tenant
             });
             let Some(update) = decoded else {
-                loaded.skipped += 1;
+                loaded.lose(1);
                 continue;
             };
             loaded.version = loaded.version.max(update.version);
@@ -287,6 +299,10 @@ impl Writer {
 
     pub fn used(&self) -> usize {
         self.loaded.used
+    }
+
+    pub fn lost(&self) -> u64 {
+        self.loaded.lost
     }
 
     pub fn skipped(&self) -> u64 {

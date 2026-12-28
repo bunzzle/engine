@@ -1,4 +1,4 @@
-use std::fs::{File, Metadata};
+use std::fs::{File, Metadata, symlink_metadata};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -47,6 +47,20 @@ pub fn load(path: &Path) -> Result<(Config, Certs, Option<Vec<u8>>), String> {
         None => None,
     };
     Ok((config, certs, roots))
+}
+
+pub fn private_dir(dir: &Path, owner: u32) -> Result<(), String> {
+    let meta = symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    if meta.uid() != owner {
+        return Err(format!("{} belongs to another user", dir.display()));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!("{} must have mode 0700", dir.display()));
+    }
+    Ok(())
 }
 
 pub fn key_file(path: &Path, owner: u32) -> Result<Vec<u8>, String> {

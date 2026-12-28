@@ -25,3 +25,6 @@ plain = ["127.0.0.1:8080"]
 
 [admin]
 socket = "/run/bunzzle/admin.sock"
+
+[backup]
+dir = "/var/lib/bunzzle/backup"

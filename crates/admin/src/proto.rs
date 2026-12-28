@@ -28,6 +28,7 @@ const SUPPRESSION_LIST: u8 = 20;
 const SUPPRESSION_SHOW: u8 = 21;
 const SUPPRESSION_REMOVE: u8 = 22;
 const TENANT_DELETE: u8 = 23;
+const BACKUP: u8 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -140,6 +141,7 @@ pub enum Request {
         tenant: u32,
         address: String,
     },
+    Backup,
 }
 
 impl Request {
@@ -233,6 +235,7 @@ impl Request {
             Self::SuppressionRemove { tenant, address } => {
                 encode_named(&mut body, SUPPRESSION_REMOVE, *tenant, address);
             }
+            Self::Backup => body.push(BACKUP),
         }
         framed(&body)
     }
@@ -330,6 +333,7 @@ impl Request {
                 tenant: fields.u32()?,
                 address: fields.name()?,
             },
+            BACKUP => Self::Backup,
             _ => return Err(Error::Command),
         };
         if !fields.0.is_empty() {

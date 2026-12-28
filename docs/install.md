@@ -28,7 +28,7 @@ The engine and its key server run as two different users, so neither can read th
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin bunzzle
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin bunzzle-keys
 sudo install -d -m 0755 /etc/bunzzle
-sudo install -d -m 0700 -o bunzzle -g bunzzle /var/lib/bunzzle
+sudo install -d -m 0700 -o bunzzle -g bunzzle /var/lib/bunzzle /var/lib/bunzzle/backup
 sudo install -d -m 0700 -o bunzzle-keys -g bunzzle-keys /var/lib/bunzzle-keys
 ```
 
@@ -36,7 +36,7 @@ sudo install -d -m 0700 -o bunzzle-keys -g bunzzle-keys /var/lib/bunzzle-keys
 
 ```sh
 sudo install -m 0644 install/bunzzle.toml /etc/bunzzle/bunzzle.toml
-sudo install -m 0644 install/bunzzle.service install/bunzzle-keys.service /etc/systemd/system/
+sudo install -m 0644 install/*.service install/*.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
 
@@ -117,6 +117,43 @@ The JSON reply holds the message id. Follow the delivery with it:
 curl http://127.0.0.1:8080/v1/messages/ID -H 'Authorization: Bearer SECRET'
 ```
 
+## 8. Back up
+
+A backup holds the settings and the keys, never mail. A `250` or `2xx` reply means that the message is stored on this server. It does not mean that the message survives the loss of the disk: without the data file or `/var/lib/bunzzle-keys`, all waiting mail is lost. In production, keep `/var/lib/bunzzle` and `/var/lib/bunzzle-keys` on mirrored storage.
+
+Create the recovery code:
+
+```sh
+sudo prlimit --memlock=unlimited sudo -u bunzzle-keys bunzzle keys recovery /var/lib/bunzzle-keys
+```
+
+The command shows the code once and asks you to type it again. Keep it in two safe places, not on this server. The server does not store it, and nobody can open a backup without it.
+
+Make the first backup, then start the timer that makes one every hour:
+
+```sh
+sudo bunzzle admin /etc/bunzzle/bunzzle.toml backup
+sudo systemctl enable --now bunzzle-backup.timer
+```
+
+The engine writes two encrypted files to `/var/lib/bunzzle/backup`. A new file replaces the old one:
+
+| File | Holds | Written |
+|---|---|---|
+| `backup` | Tenants, pools, domains, signing keys, hashes of access keys, webhooks, suppressed addresses and tenant keys | By the `backup` command |
+| `records` | The deleted tenants and the access keys that still exist | By the `backup` command, and after each `tenant delete` and `key revoke` |
+
+The rest is your job. The engine does not know your copies, so it cannot do or check any of this:
+
+- Copy both files to another machine after every backup. On the same disk they do not help.
+- Copy them again right after `tenant delete` and `key revoke`. Older copies do not show the change.
+- Remove copies after at most 30 days. Until then, the recovery code opens the settings and suppressed addresses of tenants that you deleted later.
+- Look at `status`. It shows when both files were last written. `systemctl status bunzzle-backup` shows why a backup failed.
+
+When `tenant delete` or `key revoke` prints a warning about the recovery records, solve the problem it names and run `backup`. Also run `backup` when one of them ends with a connection error: the change can be stored without being in the records.
+
+To replace the recovery code, run `bunzzle keys recovery` again and make a new backup at once. Older copies open only with the older code, so keep that code as long as you keep them. If somebody else has both a copy and its code, also replace the access keys, the webhook secrets and the domains' signing keys.
+
 ## Renew the certificate
 
 Install the new files as in step 3, then load them without a restart:
@@ -162,6 +199,7 @@ Deleted means unreadable, not erased:
   - the reason and time of a suppression
   - hashes of access keys, idempotency keys, API requests, recipient addresses and recipient domains
 - The tenant's entry in `tenant list`, the audit file of the key server and the service log are kept. The log can contain sender domains.
+- Backups from before the deletion hold the settings, signing keys and suppressed addresses of the tenant. The next `backup` run replaces the file on this server. Your copies keep them until you remove the copies. A backup holds no mail and cannot open it.
 - An old copy of `/var/lib/bunzzle-keys` can still open the old mail. Overwritten keys can also survive in file system snapshots and in unused blocks of an SSD.
 - If you go back to an old copy of both the data file and `/var/lib/bunzzle-keys`, the tenant returns and its old queue can be sent again.
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=Bunzzle Engine backup every hour
+Documentation=https://github.com/bunzzle/engine
+
+[Timer]
+OnCalendar=hourly
+Persistent=yes
+
+[Install]
+WantedBy=timers.target
