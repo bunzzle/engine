@@ -8,6 +8,7 @@ mod native;
 mod ops;
 mod ready;
 mod report;
+pub mod restore;
 pub mod returns;
 mod scrape;
 mod settings;

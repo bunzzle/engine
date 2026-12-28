@@ -90,8 +90,10 @@ impl<T: Transport + 'static> Node<T> {
         rt::spawn(async move {
             let mut held = node.hold()?;
             let mut hook = node.hook(tenant, id)?;
+            if hook.version > 0 {
+                hook.previous_until = node.inner.sched.clock().now().saturating_add(ROTATION_MS);
+            }
             hook.version = hook.version.checked_add(1).ok_or(control::Error::Full)?;
-            hook.previous_until = node.inner.sched.clock().now().saturating_add(ROTATION_MS);
             node.write_hook(&mut held, hook).await
         })
         .await
@@ -129,6 +131,9 @@ impl<T: Transport + 'static> Node<T> {
         let (hook, previous) = self.hook_versions(tenant, id)?;
         if version != hook.version && Some(version) != previous {
             return Err(control::Error::Refused.into());
+        }
+        if version == 0 {
+            return Err(control::Error::Invalid("secret version").into());
         }
         self.keys()
             .hook_secret(tenant, hook.generation, id, version)

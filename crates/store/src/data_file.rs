@@ -5,7 +5,7 @@ use rt::{Buf, File, OpenOptions, sync_dir};
 
 use crate::core_file::Source;
 use crate::error::Error;
-use crate::ids;
+use crate::ids::LAST_BOOT;
 use crate::reader::{Pins, Reader};
 use crate::superblock::{
     COPIES, Checkpoint, FORMAT, HEADER_SIZE, MAX_SECTOR_SIZE, MAX_SHARDS, MIN_SECTOR_SIZE,
@@ -252,7 +252,13 @@ impl DataFile {
     }
 
     pub async fn next_boot(&mut self) -> Result<u32, Error> {
-        let boot = ids::next_boot(self.superblock.boot).ok_or(Error::Invalid("boot"))?;
+        self.boot_at(self.superblock.boot.saturating_add(1)).await
+    }
+
+    pub(crate) async fn boot_at(&mut self, boot: u32) -> Result<u32, Error> {
+        if boot <= self.superblock.boot || boot > LAST_BOOT {
+            return Err(Error::Invalid("boot"));
+        }
         let checkpoint = self.superblock.checkpoint;
         let oldest = self.superblock.oldest_format;
         self.update(checkpoint, oldest, boot).await?;

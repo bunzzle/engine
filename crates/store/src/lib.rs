@@ -27,7 +27,7 @@ mod threads;
 mod usage;
 mod watch;
 
-pub use boot::{Booted, Core, Setup, Start, boot};
+pub use boot::{Booted, Core, Origin, Setup, Start, boot, boot_from};
 pub use checkpoint::{KIND_CHECKPOINT, Loaded, PART_TAG_OTHER, Part, load};
 pub use committer::{
     Body, Client, Committer, CompactionStats, Durable, Lease, Location, PART_TIMEOUT, Space,

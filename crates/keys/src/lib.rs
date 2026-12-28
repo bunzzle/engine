@@ -31,5 +31,5 @@ pub use signers::Signers;
 pub use state::{CatchUp, Entry, PendingRetention, State};
 pub use vault::{
     EVENT_DAYS, Keys, Listed, MAX_RETENTION, MODE, Restored, SEARCH_KEYS, VERSION, Vault,
-    search_floor,
+    restoring, search_floor,
 };

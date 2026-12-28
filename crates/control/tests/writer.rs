@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use control::{
     Access, Created, Dkim, Domain, Error, KIND_ACCESS, KIND_DKIM, KIND_DOMAIN, KIND_HOOK,
-    KIND_TENANT, KeyError, KeySource, Limits, Loaded, Object, Pool, Ready, Scopes, Snapshot, State,
-    Table, Tenant, Update, Verification, Writer,
+    KIND_TENANT, KeyError, KeySource, Limits, Loaded, NextIds, Object, Pool, Ready, Scopes,
+    Snapshot, State, Table, Tenant, Update, Verification, Writer,
 };
 use crypto::{DkimAlg, Secret, Tenant as Root, TenantKeys};
 use rt::sim::{Config, Disk, SimDriver, check};
@@ -174,6 +174,36 @@ fn dkim(id: u32, tenant: u32) -> Object {
         public: vec![7; 32],
         blob: vec![9; 80],
     })
+}
+
+#[test]
+fn raised_ids_stay_raised_and_never_go_back() {
+    let raised = |dkim, others| NextIds {
+        dkim,
+        access: others,
+        domain: others + 1,
+        hook: others + 2,
+    };
+    let ((), driver) = on(21, Config::default(), created(21), || async move {
+        let (node, loaded, _) = Node::open(BUDGET).await;
+        let mut writer = loaded.writer(node.changes.clone());
+        writer.raise_ids(raised(500, 700)).await.expect("raise");
+        writer.raise_ids(raised(900, 1)).await.expect("raise");
+        node.close().await;
+    });
+    on(22, Config::default(), driver.crash(), || async {
+        let (node, loaded, _) = Node::open(BUDGET).await;
+        let mut writer = loaded.writer(node.changes.clone());
+        let next = (
+            writer.dkim_next(),
+            writer.access_next(),
+            writer.domain_next(),
+            writer.hook_next(),
+        );
+        assert_eq!(next, (900, 700, 701, 702));
+        assert_eq!(writer.reserve_dkim().await.expect("reserve"), 900);
+        node.close().await;
+    });
 }
 
 #[test]

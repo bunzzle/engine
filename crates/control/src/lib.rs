@@ -31,4 +31,4 @@ pub use record::{
 pub use siphash::siphash;
 pub use suffix::{public_suffix, verifiable};
 pub use table::{Note, Removal, Snapshot, Table, broadcast};
-pub use writer::{ENTRY, Loaded, Writer, entry_size, naming_check};
+pub use writer::{ENTRY, Loaded, NextIds, Writer, entry_size, naming_check};

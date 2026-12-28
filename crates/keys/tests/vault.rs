@@ -448,13 +448,45 @@ fn format_four_state(schedule: [(u16, u32); 2], from_day: u32, wall_ms: u64) -> 
     bytes
 }
 
+fn format_five_state(schedule: [(u16, u32); 2], from_day: u32, wall_ms: u64) -> Vec<u8> {
+    let prior = format_four_state(schedule, from_day, wall_ms);
+    let mut bytes = prior[..69].to_vec();
+    bytes[0] = 5;
+    let (entries, tail) = prior[69..].as_chunks::<84>();
+    assert_eq!(tail, []);
+    for (entry, webhooks) in entries.iter().zip([3, 5]) {
+        bytes.extend_from_slice(entry);
+        bytes.extend_from_slice(&[webhooks; 32]);
+    }
+    bytes
+}
+
+#[test]
+fn a_vault_of_an_older_format_keeps_its_webhook_secrets() {
+    let schedule = [(0, 0), (0, 0)];
+    for old in [
+        format_two_state(),
+        format_three_state(schedule),
+        format_four_state(schedule, 0, 0),
+    ] {
+        let mut state = State::decode(&old).expect("decode");
+        for entry in state.tenants.values() {
+            assert!(entry.hooks == entry.key);
+        }
+        state.tenants.get_mut(&9).expect("tenant").hooks = Secret::new([8; 32]);
+        let state = State::decode(&state.encode()).expect("decode again");
+        let hooks = state.tenants.values().map(|entry| entry.hooks.expose()[0]);
+        assert!(hooks.eq([3, 8]));
+    }
+}
+
 #[test]
 fn retention_state_format_two_migrates_without_pending_decreases() {
     let state = State::decode(&format_two_state()).expect("decode format 2");
     assert_eq!(state.catch_up, None);
     let encoded = state.encode();
-    assert_eq!(encoded[0], 4, "encoded state version");
-    assert_eq!(&encoded[..], format_four_state([(0, 0), (0, 0)], 0, 0));
+    assert_eq!(encoded[0], 5, "encoded state version");
+    assert_eq!(&encoded[..], format_five_state([(0, 0), (0, 0)], 0, 0));
 }
 
 #[test]
@@ -463,7 +495,7 @@ fn retention_state_format_three_refuses_corrupt_or_truncated_entries() {
     let bytes = format_three_state(schedule);
     let state = State::decode(&bytes).expect("decode valid format 3");
     assert_eq!(state.catch_up, None);
-    assert_eq!(&state.encode()[..], format_four_state(schedule, 0, 0));
+    assert_eq!(&state.encode()[..], format_five_state(schedule, 0, 0));
     assert_eq!(
         State::decode(&bytes[..bytes.len() - 1]).err(),
         Some(Error::Corrupt("state length"))
@@ -489,7 +521,10 @@ fn catch_up_state_format_four_refuses_invalid_records() {
         let bytes = format_four_state(schedule, from_day, wall_ms);
         let state = State::decode(&bytes).expect("decode valid format 4");
         assert_eq!(state.catch_up, Some(CatchUp { from_day, wall_ms }));
+        let bytes = format_five_state(schedule, from_day, wall_ms);
         assert_eq!(&state.encode()[..], bytes);
+        let state = State::decode(&bytes).expect("decode valid format 5");
+        assert_eq!(state.catch_up, Some(CatchUp { from_day, wall_ms }));
     }
 }
 

@@ -353,6 +353,11 @@ fn refusal(error: &sched::Error) -> Problem {
         sched::Error::Control(control::Error::Invalid("events")) => {
             Problem::bad_request("`events` must be a non-empty list of event types")
         }
+        sched::Error::Control(control::Error::Invalid("secret version")) => Problem::new(
+            Status::UNPROCESSABLE,
+            "webhook_secret",
+            "the webhook has no secret after a restore, so call `rotate` first",
+        ),
         sched::Error::Control(control::Error::Refused) => Problem::not_found(),
         sched::Error::Control(control::Error::Full) => Problem::new(
             Status::UNPROCESSABLE,

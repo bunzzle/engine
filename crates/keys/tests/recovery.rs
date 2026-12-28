@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -206,6 +206,7 @@ fn a_restored_vault_keeps_tenant_keys_and_starts_with_new_day_keys() {
         let after = Identity::new(&vault);
         assert_eq!(after.fixed, before.fixed);
         assert!(after.days.iter().all(|day| !before.days.contains(day)));
+        assert!(after.hooks.iter().all(|hook| !before.hooks.contains(hook)));
         assert_eq!(vault.unwrap(1, 1, &wrap).err(), Some(Error::Open));
         assert_eq!((vault.day(), vault.catch_up()), (101, None));
         let listed: Vec<_> = vault
@@ -220,6 +221,7 @@ fn a_restored_vault_keeps_tenant_keys_and_starts_with_new_day_keys() {
 struct Identity {
     fixed: Vec<Vec<u8>>,
     days: Vec<[u8; 32]>,
+    hooks: Vec<[u8; 32]>,
 }
 
 impl Identity {
@@ -230,17 +232,17 @@ impl Identity {
             system.expose().to_vec(),
             hash.expose().to_vec(),
         ];
-        let mut days = Vec::new();
+        let (mut days, mut hooks) = (Vec::new(), Vec::new());
         for (tenant, generation) in [(1, 2), (2, 1)] {
             let keys = vault.keys(tenant, generation).expect("keys");
             let hook = vault.hook(tenant, generation, 4, 1).expect("hook");
             fixed.push(keys.data.expose().to_vec());
             fixed.push(keys.hash.expose().to_vec());
             fixed.push(keys.ret.expose().to_vec());
-            fixed.push(hook.expose().to_vec());
+            hooks.push(*hook.expose());
             days.extend([keys.today, keys.tomorrow]);
         }
-        Self { fixed, days }
+        Self { fixed, days, hooks }
     }
 }
 
@@ -346,6 +348,119 @@ fn every_restore_makes_other_day_keys() {
         })
     });
     assert!(days[0].iter().all(|day| !days[1].contains(day)));
+}
+
+#[test]
+fn restoring_one_backup_again_and_again_never_repeats_a_webhook_secret() {
+    const TIMES: u64 = 20;
+    let source = Rc::new(SimDriver::new(60, quiet()));
+    let (sealed, code, used) = run(&source, async {
+        let mut vault = Vault::init(Path::new(DIR), 100).await.expect("init");
+        vault.create(1, 3, 30).expect("create");
+        vault.create(2, 3, 30).expect("create");
+        vault.flush().await.expect("flush");
+        let code = code();
+        let page = vault
+            .export(&code.lock().expect("lock"), 0)
+            .expect("export");
+        (page.sealed, code, webhook_secrets(&vault))
+    });
+    let mut seen: BTreeSet<[u8; 32]> = used.into_iter().collect();
+    assert_eq!(seen.len(), 2 * 4 * 255);
+    for _ in 0..TIMES {
+        let export = KeyExport::open(&code, &sealed).expect("open");
+        let driver = Rc::new(SimDriver::new(61, quiet()));
+        let (made, again) = run(&driver, async {
+            let dir = Path::new(DIR);
+            let restored = Vault::restore(dir, 100, export).await.expect("restore");
+            restored.finish().await.expect("finish");
+            let made = webhook_secrets(&Vault::open(dir).await.expect("open"));
+            let vault = Vault::open(dir).await.expect("open again");
+            (made, webhook_secrets(&vault))
+        });
+        assert_eq!(made, again);
+        for secret in made {
+            assert!(seen.insert(secret), "a webhook secret came back");
+        }
+    }
+}
+
+fn webhook_secrets(vault: &Vault) -> Vec<[u8; 32]> {
+    let mut secrets = Vec::new();
+    for tenant in [1, 2] {
+        for hook in 1..=4 {
+            secrets.extend((1..=255).map(|version| {
+                let secret = vault.hook(tenant, 3, hook, version).expect("hook");
+                *secret.expose()
+            }));
+        }
+    }
+    secrets
+}
+
+#[test]
+fn a_vault_that_was_saved_after_its_first_open_is_never_replaced() {
+    for restoring in [false, true] {
+        let first = Rc::new(SimDriver::new(62, quiet()));
+        run(&first, async move {
+            let dir = Path::new(DIR);
+            if restoring {
+                let restored = Vault::restore(dir, 100, sample(&[1])).await;
+                restored.expect("restore").finish().await.expect("finish");
+            } else {
+                Vault::init(dir, 100).await.expect("init");
+            }
+            let mut vault = Vault::open(dir).await.expect("open");
+            assert!(vault.is_dirty());
+            vault.flush().await.expect("save");
+            drop(vault);
+            assert!(!Vault::open(dir).await.expect("open again").is_dirty());
+        });
+        for phase in [1, 2] {
+            let mut disk = first.crash();
+            disk.put(&at("phase"), &[phase]);
+            let driver = Rc::new(SimDriver::with_disk(63, quiet(), disk));
+            run(&driver, async move {
+                let dir = Path::new(DIR);
+                let made = Vault::init(dir, 100).await.err();
+                assert_eq!(made, Some(Error::Exists), "{restoring} {phase}");
+                let restored = Vault::restore(dir, 100, sample(&[2])).await.err();
+                assert_eq!(restored, Some(Error::Exists), "{restoring} {phase}");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_first_save_that_stops_at_any_point_can_be_repeated() {
+    let made = Rc::new(SimDriver::new(64, quiet()));
+    run(&made, async {
+        let restored = Vault::restore(Path::new(DIR), 100, sample(&[1, 2])).await;
+        restored.expect("restore").finish().await.expect("finish");
+    });
+    let made = made.crash();
+    let hooks = |disk: Disk| {
+        let driver = Rc::new(SimDriver::with_disk(65, quiet(), disk));
+        run(&driver, async {
+            let vault = Vault::open(Path::new(DIR)).await.expect("open");
+            webhook_secrets(&vault)
+        })
+    };
+    let before = hooks(made.clone());
+    let mut stopped = 0;
+    for halt in 1..60 {
+        let driver = Rc::new(SimDriver::with_disk(66, cut_at(halt), made.clone()));
+        let opened = run(&driver, async {
+            let task = spawn(async { Vault::open(Path::new(DIR)).await?.flush().await });
+            rt::timeout(Duration::from_secs(10), task).await
+        });
+        assert_eq!(hooks(driver.crash()), before, "halt {halt}");
+        if matches!(opened, Ok(Ok(()))) {
+            break;
+        }
+        stopped += 1;
+    }
+    assert!(stopped > 3 && stopped < 58, "{stopped}");
 }
 
 #[test]

@@ -17,6 +17,10 @@ pub fn read_config(path: &Path) -> Result<Config, String> {
     if sys::process::euid() == 0 {
         return Err(String::from("must not run as root"));
     }
+    parsed(path)
+}
+
+pub(crate) fn parsed(path: &Path) -> Result<Config, String> {
     let text = read(path)?;
     let text = String::from_utf8(text).map_err(|_| format!("{}: not UTF-8", path.display()))?;
     parse(&text).map_err(|e| format!("{}: {e}", path.display()))

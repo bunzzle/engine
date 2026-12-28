@@ -3,6 +3,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 fn keys(action: &str, dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_bunzzle"));
@@ -132,5 +134,36 @@ fn a_recovery_code_is_set_only_after_it_is_typed_back() {
     let (_, set) = recovery(&dir, |code| format!("{code}\n"));
     assert!(set.status.success());
     assert_ne!(fs::read(&file).expect("file"), first);
+    fs::remove_dir_all(&dir).expect("clean");
+}
+
+#[test]
+fn keys_that_were_served_once_are_not_replaced_after_a_damaged_phase() {
+    let dir = made("keys-served");
+    let socket = dir.join("socket");
+    let mut server = keys("run", &dir)
+        .arg(&socket)
+        .arg("1")
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start");
+    let start = Instant::now();
+    while !socket.exists() {
+        assert!(server.try_wait().expect("status").is_none());
+        assert!(start.elapsed() < Duration::from_secs(60));
+        sleep(Duration::from_millis(1));
+    }
+    server.kill().expect("kill");
+    server.wait().expect("exit");
+    let files = ["master.0", "master.1", "keys.0", "keys.1"];
+    let read = || files.map(|name| fs::read(dir.join(name)).expect("file"));
+    let before = read();
+    for phase in [1, 2] {
+        fs::write(dir.join("phase"), [phase]).expect("damage");
+        assert!(!keys("init", &dir).output().expect("run").status.success());
+        assert_eq!(read(), before);
+    }
+    fs::write(dir.join("phase"), [0]).expect("repair");
+    assert!(keys("list", &dir).output().expect("run").status.success());
     fs::remove_dir_all(&dir).expect("clean");
 }

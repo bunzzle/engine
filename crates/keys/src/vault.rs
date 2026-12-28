@@ -94,6 +94,7 @@ fn options(create: Create) -> OpenOptions {
         truncate: false,
         lock: false,
         direct: false,
+        no_follow: create != Create::No,
         mode: Some(MODE),
     }
 }
@@ -138,6 +139,7 @@ async fn phase(dir: &Path) -> Result<(File, Option<u8>), Error> {
         write: true,
         create: true,
         lock: true,
+        no_follow: true,
         mode: Some(MODE),
         ..OpenOptions::default()
     };
@@ -145,6 +147,14 @@ async fn phase(dir: &Path) -> Result<(File, Option<u8>), Error> {
     let file = File::open(&path, &options).await?;
     let bytes = read_durable(&path, &file).await?;
     Ok((file, bytes.first().copied()))
+}
+
+pub fn restoring(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::read(dir.join(PHASE)) {
+        Ok(bytes) => Ok(bytes.first() == Some(&RESTORE)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 async fn set_phase(dir: &Path, file: &File, value: u8) -> Result<(), Error> {
@@ -204,6 +214,7 @@ impl Vault {
                 oldest: day,
                 key: kept.key,
                 ratchet: Secret::random()?,
+                hooks: Secret::random()?,
             };
             tenants.insert(tenant, entry);
         }
@@ -279,8 +290,10 @@ impl Vault {
             sys::mem::wipe(&mut buf);
         }
         let mut best: Option<(u64, usize, usize, State)> = None;
+        let mut unsaved = false;
         for (i, file) in slots.iter().enumerate() {
             let bytes = read_durable(&dir.join(SLOTS[i]), file).await?;
+            unsaved |= bytes.is_empty();
             let Some(header) = file::Header::decode(&bytes) else {
                 continue;
             };
@@ -320,7 +333,7 @@ impl Vault {
             state,
             pending: BTreeSet::new(),
             chains: RefCell::new(BTreeMap::new()),
-            dirty: false,
+            dirty: unsaved,
             failed: false,
         })
     }
@@ -419,6 +432,7 @@ impl Vault {
             oldest: self.state.day,
             key: Secret::random()?,
             ratchet: Secret::random()?,
+            hooks: Secret::random()?,
         };
         self.state.tenants.insert(tenant, entry);
         self.pending.insert(tenant);
@@ -499,7 +513,7 @@ impl Vault {
         version: u8,
     ) -> Result<Secret<32>, Error> {
         let entry = self.durable(tenant, generation)?;
-        Ok(Tenant::new(&entry.key).hook_secret(generation, hook, version))
+        Ok(Tenant::new(&entry.hooks).hook_secret(generation, hook, version))
     }
 
     pub fn active(&self, tenant: u32, generation: u32) -> Result<(), Error> {

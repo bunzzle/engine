@@ -21,26 +21,26 @@ use crate::boot::{
     dns_up, exchange, post, recipient, sender, serving, settled, stopped, tenant, tenant_is,
 };
 
-const DIR: &str = "/backup";
+pub(crate) const DIR: &str = "/backup";
 
-fn extra(dir: &str) -> String {
+pub(crate) fn extra(dir: &str) -> String {
     format!("[admin]\nsocket = \"{ADMIN}\"\n[backup]\ndir = \"{dir}\"\n")
 }
 
-fn code() -> (Code, Lock) {
+pub(crate) fn code() -> (Code, Lock) {
     let code = Code::random().expect("code");
     let lock = code.lock().expect("lock");
     (code, lock)
 }
 
-fn pool() -> Request {
+pub(crate) fn pool() -> Request {
     PoolSet(PoolSpec {
         id: 1,
         addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
     })
 }
 
-fn bytes(disk: &Disk, kind: Kind) -> Vec<u8> {
+pub(crate) fn bytes(disk: &Disk, kind: Kind) -> Vec<u8> {
     let path = Path::new(DIR).join(kind.name());
     disk.contents(&path).expect("file").to_vec()
 }
@@ -57,15 +57,15 @@ fn parts(bytes: &[u8], kind: Kind, code: &Code) -> Result<Opened, Unusable> {
     Ok((head, found))
 }
 
-struct Backup {
-    head: Head,
-    numbers: Numbers,
-    objects: Vec<Object>,
-    suppressions: Vec<Raw>,
-    keys: KeyExport,
+pub(crate) struct Backup {
+    pub(crate) head: Head,
+    pub(crate) numbers: Numbers,
+    pub(crate) objects: Vec<Object>,
+    pub(crate) suppressions: Vec<Raw>,
+    pub(crate) keys: KeyExport,
 }
 
-fn backup(bytes: &[u8], code: &Code) -> Backup {
+pub(crate) fn backup(bytes: &[u8], code: &Code) -> Backup {
     let lock = code.lock().expect("lock");
     let kind = Kind::Backup;
     let (head, mut parts) = Parts::open(bytes, bytes.len() as u64, kind, &lock).expect("open");
@@ -135,7 +135,7 @@ async fn hook(secret: &str) {
     assert!(reply.starts_with("HTTP/1.1 201 "), "{reply}");
 }
 
-async fn key(tenant: u32, hooks: bool) -> (u32, String) {
+pub(crate) async fn key(tenant: u32, hooks: bool) -> (u32, String) {
     let request = Request::KeyCreate {
         tenant,
         smtp: false,
@@ -248,7 +248,7 @@ fn check_backup(made: &Backup, hooks: u32) {
     assert_eq!((of(5), of(6)), (60, 2));
 }
 
-async fn filled() -> u32 {
+pub(crate) async fn filled() -> u32 {
     let zone = dns_up().await;
     assert_eq!(ask(pool()).await.0, Reply::Ok);
     let first = sender(&zone, 5, "example.org").await;

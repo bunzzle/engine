@@ -1,11 +1,12 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use control::{KeySource, Label, Naming, State, Table, siphash, tenant_keys};
 use crypto::TenantKeys;
 use index::{Entry, Key, Op, Shape};
-use rt::{Ends, JoinHandle, Peers, Sender, channel, spawn};
+use rt::{Ends, JoinHandle, Peers, Sender, channel, sleep, spawn};
 use store::{Changes, Claim, IndexRecord, IndexStamp};
 
 use crate::clock::Clock;
@@ -19,6 +20,8 @@ pub const SEAL_SUPPRESS: u8 = 0x81;
 pub const SHAPE: Shape = Shape { value: 21 };
 
 const PARTITION: (u8, u32) = (KIND_SUPPRESS, 0);
+const LOAD_WAIT: Duration = Duration::from_secs(60);
+const LOAD_PAUSE: Duration = Duration::from_millis(20);
 
 pub type Hash = [u8; 16];
 
@@ -99,6 +102,35 @@ pub struct RawPage {
     pub entries: Vec<Raw>,
     pub next: Option<Place>,
     pub sequence: u64,
+}
+
+impl Raw {
+    pub fn owner(&self) -> Option<(u32, u32)> {
+        let value = Value::decode(&self.value)?;
+        Some((index::tenant(&self.key), value.generation))
+    }
+}
+
+pub async fn load_suppressions(changes: &Changes, page: Vec<Raw>) -> Result<(), store::Error> {
+    let mut shards: BTreeMap<u16, Vec<IndexRecord>> = BTreeMap::new();
+    for raw in page {
+        shards.entry(raw.shard).or_default().push(IndexRecord {
+            stamp: IndexStamp::Off,
+            kind: KIND_SUPPRESS,
+            partition: PARTITION.1,
+            entry: Entry::put(raw.key, raw.value, raw.payload),
+        });
+    }
+    for (shard, records) in shards {
+        let until = rt::now() + LOAD_WAIT;
+        while let Err(error) = changes.index(shard, Claim::Control, records.clone()).await {
+            if !matches!(error, store::Error::Busy) || rt::now() >= until {
+                return Err(error);
+            }
+            sleep(LOAD_PAUSE).await;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

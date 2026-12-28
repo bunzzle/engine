@@ -23,6 +23,7 @@ pub struct OpenOptions {
     pub truncate: bool,
     pub lock: bool,
     pub direct: bool,
+    pub no_follow: bool,
     pub mode: Option<u32>,
 }
 

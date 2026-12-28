@@ -1,5 +1,6 @@
 mod admin;
 mod keys;
+mod restore;
 mod store;
 
 use std::path::Path;
@@ -17,6 +18,19 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("bunzzle keys: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some((mode, rest)) if mode == "restore" => {
+            let Some(command) = restore::Command::parse(rest) else {
+                eprintln!("{}", restore::USAGE);
+                return ExitCode::from(2);
+            };
+            match restore::run(&command) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("bunzzle restore: {error}");
                     ExitCode::FAILURE
                 }
             }

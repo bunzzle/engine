@@ -94,6 +94,7 @@ pub async fn set_recovery(dir: &Path, lock: &Lock) -> Result<(), Error> {
         write: true,
         create: true,
         truncate: true,
+        no_follow: true,
         mode: Some(MODE),
         ..OpenOptions::default()
     };

@@ -44,13 +44,7 @@ fn install() {
 
     let mut running = Running(Vec::new());
     running.0.push(place.remote());
-    let engine = ENGINE.to_string();
-    let socket = place.path("run/keys.sock");
-    running.0.push(place.start(
-        KEYS,
-        &["keys", "run", &place.path("keys"), &socket, &engine],
-    ));
-    running.up("the key server", || Path::new(&socket).exists());
+    running.keys(&place);
     running.serve(&place);
     place
         .admin(&["pool", "set", "1", &format!("{NEAR}=1")])
@@ -61,8 +55,9 @@ fn install() {
     delivered(&place, &["by json", "by raw", "by smtp"], &records);
     suppressions(&place, &token, &mut records);
     let mut subjects = stopping(&place, &token, &records, &mut running);
-    backing_up(&place);
+    let code = backing_up(&place);
     deleting(&place, &token, &mut records, &mut running, &mut subjects);
+    losing(&place, &token, &code, &records, &mut running, &mut subjects);
     running.finish();
     let vault = bunzzle(KEYS, &["keys", "list", &place.path("keys")]);
     let left: Vec<&str> = vault.lines().skip(2).collect();
@@ -206,7 +201,7 @@ fn stopping(
     subjects
 }
 
-fn backing_up(place: &Place) {
+fn backing_up(place: &Place) -> String {
     let file = |name: &str| fs::read(place.dir.join("backup").join(name)).ok();
     let status = |name: &str| {
         let status = place.admin(&["status"]).expect("status");
@@ -219,7 +214,7 @@ fn backing_up(place: &Place) {
     assert_eq!(status("records"), "never");
     assert!(file("backup").is_none() && file("records").is_none());
 
-    place.recovery();
+    let code = place.recovery();
     let made = place.admin(&["backup"]).expect("backup");
     let time = status("backup");
     let start = format!("backup {time} bytes ");
@@ -251,6 +246,7 @@ fn backing_up(place: &Place) {
     let sent = place.json(&token, "ann@example.org", "bob@example.com", "never sent");
     assert!(sent.expect_err("revoked").contains("401"));
     println!("backup made, and the records follow a revoked key");
+    code
 }
 
 fn hold(place: &Place, tenant: &str, domain: &str, token: &str) {
@@ -373,6 +369,76 @@ fn deleting(
     delivered(place, subjects, records);
 }
 
+fn losing(
+    place: &Place,
+    token: &str,
+    code: &str,
+    records: &[(String, String)],
+    running: &mut Running,
+    subjects: &mut Vec<&'static str>,
+) {
+    let mark = |name: &str| place.dir.join("mail").join(name);
+    let send = |token: &str, to: &str, subject| place.json(token, "ann@example.org", to, subject);
+    let gone = "gone@example.com";
+    let suppressed = || {
+        place
+            .admin(&["suppression", "list", "5"])
+            .expect("suppressions")
+    };
+    fs::write(mark("gone"), gone).expect("gone");
+    send(token, gone, "to nobody").expect("accepted");
+    until("the suppression", || !suppressed().is_empty());
+    let line = suppressed();
+    place.admin(&["backup"]).expect("backup");
+    let _ = fs::remove_file(mark("held"));
+    fs::write(mark("hold"), "").expect("hold");
+    send(token, "bob@example.com", "never sent").expect("accepted");
+    until("the held delivery", || mark("held").exists());
+    running.end("-KILL");
+    running.end("-KILL");
+    fs::remove_file(mark("hold")).expect("hold");
+
+    fs::remove_file(place.dir.join("data/store")).expect("lost disk");
+    for file in fs::read_dir(place.dir.join("keys")).expect("keys") {
+        fs::remove_file(file.expect("file").path()).expect("lost keys");
+    }
+    let (config, keys) = (place.path("engine.toml"), place.path("keys"));
+    let (size, backup) = ("2049MiB", place.path("backup"));
+    let mut command = Command::new(place.path("bunzzle"));
+    command.args(["restore", "run", &config, size, &keys, &backup]);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = command.spawn().expect("start");
+    write!(child.stdin.take().expect("input"), "{code}\nrestore\n").expect("answers");
+    let output = child.wait_with_output().expect("exit");
+    let report = String::from_utf8(output.stdout).expect("text");
+    assert!(output.status.success(), "{report}");
+    let expected = "suspended, domains 1, webhooks 0, suppressed addresses 1";
+    assert!(report.contains(expected), "{report}");
+
+    running.keys(place);
+    running.serve(place);
+    let tenants = place.admin(&["tenant", "list"]).expect("tenants");
+    let states: Vec<&str> = tenants
+        .lines()
+        .filter_map(|l| l.split(' ').nth(2))
+        .collect();
+    let gone_for_good = ["deleted"; 4];
+    assert_eq!(states, [&["suspended"], &gone_for_good[..]].concat());
+    place.admin(&["tenant", "resume", "5"]).expect("resume");
+    let refused = send(token, "bob@example.com", "never sent");
+    assert!(refused.expect_err("an old key").contains("401"));
+    assert_eq!(suppressed(), line);
+    let token = place.key("5");
+    let refused = send(&token, gone, "suppressed").expect_err("suppressed");
+    assert!(refused.contains("\"suppressed\""), "{refused}");
+    send(&token, "bob@example.com", "after the loss").expect("accepted");
+    subjects.push("after the loss");
+    delivered(place, subjects, records);
+    sleep(SLOW);
+    delivered(place, subjects, records);
+    println!("restored on empty disks: old mail and old keys stay gone");
+}
+
 fn record(line: &str) -> (String, String) {
     let (name, text) = line.split_once(". IN TXT ").expect("record");
     let text = text.split('"').skip(1).step_by(2).collect();
@@ -457,6 +523,15 @@ impl Running {
             assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
             sleep(Duration::from_millis(100));
         }
+    }
+
+    fn keys(&mut self, place: &Place) {
+        let engine = ENGINE.to_string();
+        let socket = place.path("run/keys.sock");
+        let _ = fs::remove_file(&socket);
+        let args = ["keys", "run", &place.path("keys"), &socket, &engine];
+        self.0.push(place.start(KEYS, &args));
+        self.up("the key server", || Path::new(&socket).exists());
     }
 
     fn serve(&mut self, place: &Place) {

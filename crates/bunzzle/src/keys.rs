@@ -57,6 +57,7 @@ pub fn lock(dir: &Path) -> Result<fs::File, String> {
         .create(true)
         .truncate(false)
         .mode(keys::MODE)
+        .custom_flags(sys::fs::NO_FOLLOW)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     match file.try_lock() {
@@ -77,7 +78,7 @@ pub async fn bind(socket: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-fn harden() -> Result<(), String> {
+pub fn harden() -> Result<(), String> {
     sys::process::private_umask();
     sys::process::no_core_dumps().map_err(|e| format!("cannot turn off core dumps: {e}"))?;
     if let Err(e) = sys::process::lock_memory() {
@@ -243,7 +244,8 @@ fn wall_ms() -> u64 {
 }
 
 async fn serve(dir: PathBuf, socket: PathBuf, engine: u32) -> Result<(), String> {
-    let vault = Vault::open(&dir).await.map_err(|e| e.to_string())?;
+    let mut vault = Vault::open(&dir).await.map_err(|e| e.to_string())?;
+    vault.flush().await.map_err(|e| e.to_string())?;
     let audit = Audit::open(&dir).await.map_err(|e| e.to_string())?;
     let listener = bind(&socket).await?;
     let signers = std::thread::available_parallelism().map_or(1, usize::from);
@@ -435,6 +437,16 @@ mod tests {
         assert!(lock(&dir).is_err());
         drop(held);
         assert!(lock(&dir).is_ok());
+        fs::remove_dir_all(&dir).expect("clean");
+    }
+
+    #[test]
+    fn the_lock_is_never_taken_through_a_link() {
+        let dir = scratch("lock-link");
+        let foreign = dir.join("foreign");
+        std::os::unix::fs::symlink(&foreign, dir.join("lock")).expect("link");
+        assert!(lock(&dir).is_err());
+        assert!(!foreign.exists());
         fs::remove_dir_all(&dir).expect("clean");
     }
 
