@@ -9,6 +9,7 @@ pub enum Refused {
     Mx,
     Cname,
     Spf,
+    Address,
 }
 
 #[derive(Debug)]
@@ -67,7 +68,13 @@ pub async fn check(resolver: &Resolver, name: &str, hosts: &[Name]) -> Result<()
     if spf_count != 1 {
         return Err(Refused::Spf);
     }
-    Ok(())
+    for kind in [Type::A, Type::Aaaa] {
+        let host = resolver.lookup(&mx.name, kind).await;
+        if matches!(host.map_err(|_| Refused::Dns)?.found, Found::Records(_)) {
+            return Ok(());
+        }
+    }
+    Err(Refused::Address)
 }
 
 pub async fn enable<T: Transport + 'static>(

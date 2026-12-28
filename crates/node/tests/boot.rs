@@ -1583,7 +1583,8 @@ fn admin_turns_bounces_on_only_for_a_ready_domain_of_one_tenant() {
         }
         let needed = "bounce.example.com. IN CNAME mx1.example.net.\n\
                       mx1.example.net. IN MX 10 mx1.example.net.\n\
-                      mx1.example.net. IN TXT \"v=spf1 ...\" with every sending address\n";
+                      mx1.example.net. IN TXT \"v=spf1 ...\" with every sending address\n\
+                      mx1.example.net. IN A or AAAA with the public address of this server\n";
         let spf = |text: &[u8]| {
             let len = u8::try_from(text.len()).expect("short");
             packets::rr(HOST, 16, 300, [&[len], text].concat())
@@ -1600,6 +1601,10 @@ fn admin_turns_bounces_on_only_for_a_ready_domain_of_one_tenant() {
             (
                 "mx1.example.net must have exactly one SPF record",
                 spf(b"v=spf1 ip4:192.0.2.1 -all"),
+            ),
+            (
+                "mx1.example.net has no address record",
+                packets::rr(HOST, 1, 300, vec![192, 0, 2, 1]),
             ),
         ] {
             let reply = bounces(5, "example.com", true).await;
@@ -1637,6 +1642,45 @@ fn admin_turns_bounces_on_only_for_a_ready_domain_of_one_tenant() {
         let off = "domain 1 example.com verified\n";
         assert_eq!(bounces(5, "example.com", false).await, (Ok, off.into()));
         assert!(domains(5).await.starts_with(off));
+    });
+    stopped(&driver, node);
+}
+
+#[test]
+fn bounces_stay_off_when_they_are_turned_off_during_a_dns_check() {
+    use admin::Code::{Busy, Failed, Ok};
+    let driver = created(48);
+    let config = || config_with(7, &format!("{MX}[admin]\nsocket = \"{ADMIN}\"\n"));
+    let node = booted(&driver, config(), CORES);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let zone = dns_up().await;
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        assert_eq!(ask(admin::Request::PoolSet(pool)).await.0, Ok);
+        sender(&zone, 5, "example.com").await;
+    });
+    stopped(&driver, node);
+
+    let node = booted(&driver, config(), CORES);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let on = admin::Request::DomainBounces {
+            tenant: 5,
+            on: true,
+            name: "example.com".to_owned(),
+        };
+        let checking = spawn(async move {
+            let reply = admin::call(Path::new(ADMIN), UID, &on, WAIT * 12).await;
+            reply.expect("reply").code
+        });
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(bounces(5, "example.com", false).await.0, Busy);
+        assert_eq!(checking.await, Failed);
+        assert_eq!(bounces(5, "example.com", false).await.0, Ok);
+        assert_eq!(domains(5).await, "domain 1 example.com verified\n");
     });
     stopped(&driver, node);
 }

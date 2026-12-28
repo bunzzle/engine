@@ -42,13 +42,14 @@ struct Ops<T: Transport + 'static> {
     cores: u16,
     dns: dns::Settings,
     adding: Cell<bool>,
+    turning: Cell<bool>,
     backup: Option<Backup>,
     mx: Option<Name>,
 }
 
-struct Adding<'a>(&'a Cell<bool>);
+struct Alone<'a>(&'a Cell<bool>);
 
-impl Drop for Adding<'_> {
+impl Drop for Alone<'_> {
     fn drop(&mut self) {
         self.0.set(false);
     }
@@ -405,7 +406,7 @@ impl<T: Transport + 'static> Ops<T> {
         if self.adding.replace(true) {
             return Reply::new(Code::Busy, "another domain is being added");
         }
-        let _adding = Adding(&self.adding);
+        let _adding = Alone(&self.adding);
         let domain = match domains::add(&self.node, tenant, name).await {
             Ok(domain) => domain,
             Err(error) => return key_failed(error),
@@ -453,6 +454,11 @@ impl<T: Transport + 'static> Ops<T> {
         self.active(tenant)?;
         let found = domains::find(&self.node.table(), tenant, name).cloned();
         let domain = found.ok_or_else(|| domain_not_found(tenant, name))?;
+        if self.turning.replace(true) {
+            let text = "bounces are being turned on or off by another command";
+            return Err(Reply::new(Code::Busy, text));
+        }
+        let _turning = Alone(&self.turning);
         let changed = if on {
             self.bounces_on(&domain).await?
         } else {
@@ -769,6 +775,7 @@ fn unpublished(name: &str, host: &Name, refused: Refused) -> Reply {
         Refused::Cname => format!("{bounce} is not a CNAME of {host}"),
         Refused::Mx => format!("the MX records of {host} must name only {host}"),
         Refused::Spf => format!("{host} must have exactly one SPF record"),
+        Refused::Address => format!("{host} has no address record"),
     };
     Reply::new(
         Code::Refused,
@@ -776,7 +783,8 @@ fn unpublished(name: &str, host: &Name, refused: Refused) -> Reply {
             "{why}, bounces need these records:\n\
              {bounce}. IN CNAME {host}.\n\
              {host}. IN MX 10 {host}.\n\
-             {host}. IN TXT \"v=spf1 ...\" with every sending address\n"
+             {host}. IN TXT \"v=spf1 ...\" with every sending address\n\
+             {host}. IN A or AAAA with the public address of this server\n"
         ),
     )
 }
@@ -958,6 +966,7 @@ pub(crate) fn serve<T: Transport + 'static>(
         cores,
         dns: dns.clone(),
         adding: Cell::new(false),
+        turning: Cell::new(false),
         backup,
         mx,
     };
