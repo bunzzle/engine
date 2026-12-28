@@ -29,6 +29,7 @@ pub const USAGE: &str = "usage: bunzzle admin <config> status
        bunzzle admin <config> domain add <tenant> <domain>
        bunzzle admin <config> domain verify <tenant> <domain>
        bunzzle admin <config> domain list <tenant> [from <id>]
+       bunzzle admin <config> domain bounces <tenant> <domain> on|off
        bunzzle admin <config> suppression list <tenant> [after '<address>']
        bunzzle admin <config> suppression show <tenant> '<address>'
        bunzzle admin <config> suppression remove <tenant> '<address>'
@@ -108,6 +109,11 @@ pub fn parse(args: &[String]) -> Option<(&str, Request)> {
         ["domain", "list", tenant, "from", from] => Request::DomainList {
             tenant: tenant.parse().ok()?,
             from: from.parse().ok()?,
+        },
+        ["domain", "bounces", tenant, name, state @ ("on" | "off")] => Request::DomainBounces {
+            tenant: tenant.parse().ok()?,
+            on: *state == "on",
+            name: short(name)?,
         },
         ["suppression", "list", tenant] => Request::SuppressionList {
             tenant: tenant.parse().ok()?,
@@ -484,6 +490,16 @@ mod tests {
             parsed(&["domain", "list", "5", "from", "9"]),
             Some(Request::DomainList { tenant: 5, from: 9 })
         );
+        for (state, on) in [("on", true), ("off", false)] {
+            assert_eq!(
+                parsed(&["domain", "bounces", "5", "example.com", state]),
+                Some(Request::DomainBounces {
+                    tenant: 5,
+                    on,
+                    name: "example.com".to_owned(),
+                })
+            );
+        }
     }
 
     #[test]
@@ -553,6 +569,10 @@ mod tests {
             &["domain", "add", "5", &long],
             &["domain", "verify", "x", "example.com"],
             &["domain", "list"],
+            &["domain", "bounces", "5", "example.com"],
+            &["domain", "bounces", "5", "example.com", "yes"],
+            &["domain", "bounces", "5", "", "on"],
+            &["domain", "bounces", "x", "example.com", "on"],
             &["suppression", "list"],
             &["suppression", "list", "5", "after"],
             &["suppression", "list", "5", "from", "bob@example.com"],

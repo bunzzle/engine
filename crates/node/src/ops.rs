@@ -8,15 +8,17 @@ use control::{
     Domain, Limits, Object, Pool, Scopes, SiteHealth, State, Table, Tenant, Update, Verification,
 };
 use crypto::Secret;
-use dns::Resolver;
+use dns::{Name, Resolver};
 use rt::UnixListener;
 use sched::{Node, QueueDone, QueueRefusal, Reason, Refusal, Suppression, Transport};
 
 use crate::backup::{Backup, Failed, Kind};
 use crate::domains::{self, Unverified};
+use crate::returns::{self, Refused, Unready};
 
 const LIST_BYTES: usize = 60 * 1024;
 const SUPPRESSIONS: usize = 100;
+const NO_MX: &str = "the config has no [[listen]] with mx = true";
 
 enum Stop {
     Reply(Reply),
@@ -40,12 +42,14 @@ struct Ops<T: Transport + 'static> {
     cores: u16,
     dns: dns::Settings,
     adding: Cell<bool>,
+    turning: Cell<bool>,
     backup: Option<Backup>,
+    mx: Option<Name>,
 }
 
-struct Adding<'a>(&'a Cell<bool>);
+struct Alone<'a>(&'a Cell<bool>);
 
-impl Drop for Adding<'_> {
+impl Drop for Alone<'_> {
     fn drop(&mut self) {
         self.0.set(false);
     }
@@ -120,6 +124,12 @@ impl<T: Transport + 'static> Handler for Ops<T> {
                 reply
             }
             Request::DomainList { tenant, from } => self.domains(tenant, from),
+            Request::DomainBounces { tenant, on, name } => {
+                let reply = either(self.domain_bounces(tenant, &name, on).await);
+                let state = if on { "on" } else { "off" };
+                logged_line(&format!("domain bounces {tenant} {name:?} {state}"), &reply);
+                reply
+            }
             Request::SuppressionList { tenant, after } => {
                 either(self.suppressions(tenant, after.as_deref()).await)
             }
@@ -318,7 +328,7 @@ impl<T: Transport + 'static> Ops<T> {
         let lines = table
             .domains(tenant)
             .filter(move |d| d.id >= from && d.generation == generation)
-            .map(|d| (d.id, domain_line(d)));
+            .map(|d| (d.id, self.domain_line(d)));
         Reply::new(Code::Ok, listed(lines, None))
     }
 
@@ -396,12 +406,12 @@ impl<T: Transport + 'static> Ops<T> {
         if self.adding.replace(true) {
             return Reply::new(Code::Busy, "another domain is being added");
         }
-        let _adding = Adding(&self.adding);
+        let _adding = Alone(&self.adding);
         let domain = match domains::add(&self.node, tenant, name).await {
             Ok(domain) => domain,
             Err(error) => return key_failed(error),
         };
-        let mut text = domain_line(&domain);
+        let mut text = self.domain_line(&domain);
         for dkim in domains::keys(&self.node.table(), &domain) {
             text.push_str(&domains::record(dkim));
         }
@@ -416,12 +426,12 @@ impl<T: Transport + 'static> Ops<T> {
         let Some(domain) = found else {
             return domain_not_found(tenant, name);
         };
-        let Ok(seed) = Secret::<32>::random() else {
-            return Reply::new(Code::Failed, "no random bytes");
+        let resolver = match self.resolver() {
+            Ok(resolver) => resolver,
+            Err(reply) => return reply,
         };
-        let resolver = Resolver::new(self.dns.clone(), &seed);
         match domains::verify(&self.node, &resolver, domain).await {
-            Ok(domain) => Reply::new(Code::Ok, domain_line(&domain)),
+            Ok(domain) => Reply::new(Code::Ok, self.domain_line(&domain)),
             Err(Unverified::Keyless) => Reply::new(
                 Code::Refused,
                 format!("domain {name:?} has no complete keys, run `domain add` again"),
@@ -438,6 +448,66 @@ impl<T: Transport + 'static> Ops<T> {
             }
             Err(Unverified::Error(error)) => key_failed(error),
         }
+    }
+
+    async fn domain_bounces(&self, tenant: u32, name: &str, on: bool) -> Result<Reply, Reply> {
+        self.active(tenant)?;
+        let found = domains::find(&self.node.table(), tenant, name).cloned();
+        let domain = found.ok_or_else(|| domain_not_found(tenant, name))?;
+        if self.turning.replace(true) {
+            let text = "bounces are being turned on or off by another command";
+            return Err(Reply::new(Code::Busy, text));
+        }
+        let _turning = Alone(&self.turning);
+        let changed = if on {
+            self.bounces_on(&domain).await?
+        } else {
+            returns::disable(&self.node, tenant, domain.id)
+                .await
+                .map_err(key_failed)?
+        };
+        Ok(Reply::new(Code::Ok, self.domain_line(&changed)))
+    }
+
+    async fn bounces_on(&self, domain: &Domain) -> Result<Domain, Reply> {
+        let host = self
+            .mx
+            .as_ref()
+            .ok_or_else(|| Reply::new(Code::Refused, NO_MX))?;
+        let resolver = self.resolver()?;
+        let hosts = std::slice::from_ref(host);
+        returns::enable(&self.node, &resolver, hosts, domain.tenant, domain.id)
+            .await
+            .map_err(|unready| match unready {
+                Unready::Unverified => Reply::new(
+                    Code::Refused,
+                    format!(
+                        "domain {} is not verified, run `domain verify` first",
+                        domain.name
+                    ),
+                ),
+                Unready::Dns(refused) => unpublished(&domain.name, host, refused),
+                Unready::Error(error) => key_failed(error),
+            })
+    }
+
+    fn resolver(&self) -> Result<Resolver, Reply> {
+        let seed =
+            Secret::<32>::random().map_err(|_| Reply::new(Code::Failed, "no random bytes"))?;
+        Ok(Resolver::new(self.dns.clone(), &seed))
+    }
+
+    fn domain_line(&self, domain: &Domain) -> String {
+        let state = match domain.state {
+            Verification::Unverified => "unverified",
+            Verification::Verified => "verified",
+        };
+        let bounces = match (domain.return_path, &self.mx) {
+            (false, _) => String::new(),
+            (true, Some(_)) => " bounces on".to_owned(),
+            (true, None) => format!(" bounces on, but {NO_MX}"),
+        };
+        format!("domain {} {} {state}{bounces}\n", domain.id, domain.name)
     }
 
     async fn queues(&self, tenant: u32, from: u32) -> Reply {
@@ -692,12 +762,31 @@ fn deletable(table: &Table, id: u32, domain: Option<&str>) -> Result<(), Stop> {
     Ok(())
 }
 
-fn domain_line(domain: &Domain) -> String {
-    let state = match domain.state {
-        Verification::Unverified => "unverified",
-        Verification::Verified => "verified",
+fn unpublished(name: &str, host: &Name, refused: Refused) -> Reply {
+    let bounce = format!("{}.{name}", sched::RETURN_PREFIX);
+    let why = match refused {
+        Refused::Name => {
+            let text = format!("domain {name} is too long for bounce addresses");
+            return Reply::new(Code::Refused, text);
+        }
+        Refused::Dns => {
+            return Reply::new(Code::Failed, format!("DNS lookup of {bounce} failed"));
+        }
+        Refused::Cname => format!("{bounce} is not a CNAME of {host}"),
+        Refused::Mx => format!("the MX records of {host} must name only {host}"),
+        Refused::Spf => format!("{host} must have exactly one SPF record"),
+        Refused::Address => format!("{host} has no address record"),
     };
-    format!("domain {} {} {state}\n", domain.id, domain.name)
+    Reply::new(
+        Code::Refused,
+        format!(
+            "{why}, bounces need these records:\n\
+             {bounce}. IN CNAME {host}.\n\
+             {host}. IN MX 10 {host}.\n\
+             {host}. IN TXT \"v=spf1 ...\" with every sending address\n\
+             {host}. IN A or AAAA with the public address of this server\n"
+        ),
+    )
 }
 
 fn suppression_line(address: &str, suppression: &Suppression) -> String {
@@ -870,13 +959,16 @@ pub(crate) fn serve<T: Transport + 'static>(
     (cores, engine): (u16, u32),
     dns: &dns::Settings,
     backup: Option<Backup>,
+    mx: Option<Name>,
 ) -> Admin {
     let ops = Ops {
         node: node.clone(),
         cores,
         dns: dns.clone(),
         adding: Cell::new(false),
+        turning: Cell::new(false),
         backup,
+        mx,
     };
     admin::serve(listener, vec![engine, 0], Rc::new(ops))
 }

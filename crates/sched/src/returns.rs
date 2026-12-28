@@ -6,6 +6,10 @@ use crate::normal::MAX_ADDRESS;
 
 pub const RETURN_PREFIX: &str = "bounce";
 
+pub fn returnable(name: &str) -> bool {
+    fits(RETURN_PREFIX, name)
+}
+
 pub(crate) fn fits(prefix: &str, name: &str) -> bool {
     prefix.len() + name.len() + TOKEN_TEXT + 3 <= MAX_ADDRESS && !prefix.contains('.')
 }

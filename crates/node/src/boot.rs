@@ -315,12 +315,15 @@ fn administer<T: Transport + 'static>(
         .backup
         .as_ref()
         .map(|b| Backup::new(b.dir.clone(), plan.engine, plan.private, Rc::clone(keys)));
+    let mx = config.listen.iter().any(|listen| listen.mx);
+    let host = config.hosts().pop().filter(|_| mx);
     Some(ops::serve(
         listener,
         node,
         (config.cores, plan.engine),
         &config.dns,
         backup,
+        host,
     ))
 }
 

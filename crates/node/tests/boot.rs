@@ -1369,7 +1369,28 @@ fn the_admin_simulation_runs_every_command_and_stops() {
 
 pub(crate) type Zone = Rc<RefCell<BTreeMap<Vec<u8>, Vec<Vec<u8>>>>>;
 
+type Others = Rc<RefCell<Vec<packets::Rr>>>;
+
+fn chain(others: &[packets::Rr], owner: &[u8], kind: &[u8]) -> Vec<packets::Rr> {
+    const CNAME: u16 = 5;
+    let of = |owner: &[u8], kind: u16| {
+        let found = others
+            .iter()
+            .filter(|rr| rr.owner == owner && rr.kind == kind);
+        found.cloned().collect::<Vec<_>>()
+    };
+    let kind = u16::from_be_bytes([kind[0], kind[1]]);
+    let mut out = of(owner, CNAME);
+    let target = out.first().map_or(owner, |rr| &rr.data).to_vec();
+    out.extend(of(&target, kind));
+    out
+}
+
 pub(crate) async fn dns_up() -> Zone {
+    dns_with(Others::default()).await
+}
+
+async fn dns_with(others: Others) -> Zone {
     let zone = Zone::default();
     let records = Rc::clone(&zone);
     let socket = rt::UdpSocket::bind("127.0.0.1:53".parse().expect("address"))
@@ -1383,7 +1404,7 @@ pub(crate) async fn dns_up() -> Zone {
             };
             let end = packets::question_end(&query);
             let owner = query[12..end - 4].to_vec();
-            let answers: Vec<packets::Rr> = records
+            let mut answers: Vec<packets::Rr> = records
                 .borrow()
                 .get(&owner)
                 .into_iter()
@@ -1401,6 +1422,8 @@ pub(crate) async fn dns_up() -> Zone {
                         .collect(),
                 })
                 .collect();
+            let kind = &query[end - 4..end - 2];
+            answers.extend(chain(&others.borrow(), &owner, kind));
             let packet = packets::reply(&query, 0, &answers, &[]);
             let _ = socket.send_to(Buf::from_slice(&packet), from).await;
         }
@@ -1506,6 +1529,158 @@ fn admin_adds_and_verifies_domains_of_one_tenant() {
         assert_eq!(ask(TenantSuspend(5)).await.0, Ok);
         assert_eq!(ask(add(5, "example.org")).await.0, Refused);
         assert_eq!(ask(verify(5)).await.0, Refused);
+    });
+    stopped(&driver, node);
+}
+
+const MX: &str = "[[listen]]\naddress = \"127.0.0.1:25\"\nmx = true\n";
+
+async fn bounces(tenant: u32, name: &str, on: bool) -> (admin::Code, String) {
+    let name = name.to_owned();
+    ask(admin::Request::DomainBounces { tenant, on, name }).await
+}
+
+async fn domains(tenant: u32) -> String {
+    let (code, text) = ask(admin::Request::DomainList { tenant, from: 0 }).await;
+    assert_eq!(code, admin::Code::Ok);
+    text
+}
+
+#[test]
+fn admin_turns_bounces_on_only_for_a_ready_domain_of_one_tenant() {
+    use admin::Code::{NotFound, Ok, Refused};
+    use admin::Request::{DomainAdd, PoolSet, TenantResume, TenantSuspend};
+    const HOST: &str = "mx1.example.net";
+    let driver = created(47);
+    let extra = format!("[admin]\nsocket = \"{ADMIN}\"\n");
+    let node = booted(&driver, config_with(7, &format!("{MX}{extra}")), CORES);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let others = Others::default();
+        let zone = dns_with(Rc::clone(&others)).await;
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        assert_eq!(ask(PoolSet(pool)).await.0, Ok);
+        sender(&zone, 5, "example.com").await;
+        sender(&zone, 6, "example.org").await;
+        let name = "new.example.com".to_owned();
+        assert_eq!(ask(DomainAdd { tenant: 5, name }).await.0, Ok);
+        let before = (domains(5).await, domains(6).await);
+
+        let (code, text) = bounces(5, "new.example.com", true).await;
+        assert_eq!(code, Refused);
+        assert!(text.contains("not verified"), "{text}");
+        for (tenant, name) in [(5, "example.org"), (6, "example.com"), (9, "example.com")] {
+            for on in [true, false] {
+                assert_eq!(
+                    bounces(tenant, name, on).await.0,
+                    NotFound,
+                    "{tenant} {name}"
+                );
+            }
+        }
+        let needed = "bounce.example.com. IN CNAME mx1.example.net.\n\
+                      mx1.example.net. IN MX 10 mx1.example.net.\n\
+                      mx1.example.net. IN TXT \"v=spf1 ...\" with every sending address\n\
+                      mx1.example.net. IN A or AAAA with the public address of this server\n";
+        let spf = |text: &[u8]| {
+            let len = u8::try_from(text.len()).expect("short");
+            packets::rr(HOST, 16, 300, [&[len], text].concat())
+        };
+        for (why, next) in [
+            (
+                "bounce.example.com is not a CNAME of mx1.example.net",
+                packets::rr("bounce.example.com", 5, 300, packets::wire(HOST)),
+            ),
+            (
+                "the MX records of mx1.example.net must name only mx1.example.net",
+                packets::rr(HOST, 15, 300, packets::mx(10, HOST)),
+            ),
+            (
+                "mx1.example.net must have exactly one SPF record",
+                spf(b"v=spf1 ip4:192.0.2.1 -all"),
+            ),
+            (
+                "mx1.example.net has no address record",
+                packets::rr(HOST, 1, 300, vec![192, 0, 2, 1]),
+            ),
+        ] {
+            let reply = bounces(5, "example.com", true).await;
+            let text = format!("{why}, bounces need these records:\n{needed}");
+            assert_eq!(reply, (Refused, text));
+            others.borrow_mut().push(next);
+        }
+        assert_eq!((domains(5).await, domains(6).await), before);
+
+        let on = "domain 1 example.com verified bounces on\n";
+        assert_eq!(bounces(5, "Example.COM", true).await, (Ok, on.into()));
+        assert!(domains(5).await.starts_with(on));
+        assert_eq!(domains(6).await, before.1);
+        assert_eq!(bounces(6, "example.com", false).await.0, NotFound);
+        others.borrow_mut().clear();
+        assert_eq!(bounces(5, "example.com", true).await.0, Refused);
+        assert!(domains(5).await.starts_with(on));
+        assert_eq!(ask(TenantSuspend(5)).await.0, Ok);
+        for on in [true, false] {
+            assert_eq!(bounces(5, "example.com", on).await.0, Refused);
+        }
+        assert_eq!(ask(TenantResume(5)).await.0, Ok);
+        assert!(domains(5).await.starts_with(on));
+    });
+    stopped(&driver, node);
+
+    let node = booted(&driver, config_with(7, &extra), CORES);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let no_listener = "the config has no [[listen]] with mx = true";
+        let on = format!("domain 1 example.com verified bounces on, but {no_listener}\n");
+        assert!(domains(5).await.starts_with(&on));
+        let refused = (Refused, no_listener.to_owned());
+        assert_eq!(bounces(5, "example.com", true).await, refused);
+        let off = "domain 1 example.com verified\n";
+        assert_eq!(bounces(5, "example.com", false).await, (Ok, off.into()));
+        assert!(domains(5).await.starts_with(off));
+    });
+    stopped(&driver, node);
+}
+
+#[test]
+fn bounces_stay_off_when_they_are_turned_off_during_a_dns_check() {
+    use admin::Code::{Busy, Failed, Ok};
+    let driver = created(48);
+    let config = || config_with(7, &format!("{MX}[admin]\nsocket = \"{ADMIN}\"\n"));
+    let node = booted(&driver, config(), CORES);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let zone = dns_up().await;
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        assert_eq!(ask(admin::Request::PoolSet(pool)).await.0, Ok);
+        sender(&zone, 5, "example.com").await;
+    });
+    stopped(&driver, node);
+
+    let node = booted(&driver, config(), CORES);
+    node.machine.block_on(0, async move {
+        drop(serving().await);
+        let on = admin::Request::DomainBounces {
+            tenant: 5,
+            on: true,
+            name: "example.com".to_owned(),
+        };
+        let checking = spawn(async move {
+            let reply = admin::call(Path::new(ADMIN), UID, &on, WAIT * 12).await;
+            reply.expect("reply").code
+        });
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(bounces(5, "example.com", false).await.0, Busy);
+        assert_eq!(checking.await, Failed);
+        assert_eq!(bounces(5, "example.com", false).await.0, Ok);
+        assert_eq!(domains(5).await, "domain 1 example.com verified\n");
     });
     stopped(&driver, node);
 }

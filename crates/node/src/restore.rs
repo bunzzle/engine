@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use control::{Hook, HookState, NextIds, Object, State, Tenant, Writer, naming_check};
+use control::{Domain, Hook, HookState, NextIds, Object, State, Tenant, Writer, naming_check};
 use crypto::{Code, TenantKeys};
 use keys::{KeyExport, TenantKey};
 use rt::spawn;
@@ -319,6 +319,17 @@ impl Settled {
                         version: 0,
                         previous_until: 0,
                         ..hook.clone()
+                    }));
+                }
+                Object::Domain(domain) if domain.return_path => {
+                    let _ = writeln!(
+                        self.report,
+                        "domain {} of tenant {} -> bounces off",
+                        domain.name, domain.tenant
+                    );
+                    self.objects.push(Object::Domain(Domain {
+                        return_path: false,
+                        ..domain.clone()
                     }));
                 }
                 object => self.objects.push(object.clone()),

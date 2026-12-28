@@ -9,7 +9,7 @@ use control::{
 use crypto::{DkimAlg, Secret, TenantKeys, Wrap};
 use dns::{Name, Resolver, Type};
 use node::domains::{self, Unverified};
-use node::returns::{Refused, check, disable, enable};
+use node::returns::{Refused, Unready, check, disable, enable};
 use rt::{Buf, JoinHandle, Runtime, UdpSocket, spawn, timeout};
 use sched::{
     Answered, Attempt, Batched, Clock, Keys, Made, Meshes, Node, Parts, Transport, Unsealable,
@@ -46,7 +46,11 @@ fn host() -> Name {
 }
 
 fn mx(owner: &str) -> packets::Rr {
-    packets::rr(owner, Type::Mx.code(), 300, packets::mx(10, HOST))
+    mx_to(owner, HOST)
+}
+
+fn mx_to(owner: &str, exchange: &str) -> packets::Rr {
+    packets::rr(owner, Type::Mx.code(), 300, packets::mx(10, exchange))
 }
 
 fn cname(target: &str) -> packets::Rr {
@@ -67,10 +71,10 @@ fn txt_at(target: &str, texts: &[&[u8]]) -> Vec<packets::Rr> {
     answers
 }
 
-async fn respond(socket: &UdpSocket, kind: Type, answers: &[packets::Rr]) {
+async fn respond(socket: &UdpSocket, name: &str, kind: Type, answers: &[packets::Rr]) {
     let (got, query) = socket.recv_from(Buf::new(512)).await;
     let (_, from) = got.expect("query");
-    let name = Name::parse(QUERY).expect("query name");
+    let name = Name::parse(name).expect("query name");
     assert_eq!(query[2..], dns::wire::query(0, &name, kind, false)[2..]);
     let packet = packets::reply(&query, 0, answers, &[]);
     let (sent, _) = socket.send_to(Buf::from_slice(&packet), from).await;
@@ -78,12 +82,23 @@ async fn respond(socket: &UdpSocket, kind: Type, answers: &[packets::Rr]) {
 }
 
 async fn serve(mx: Vec<packets::Rr>, txt: Option<Vec<packets::Rr>>) -> JoinHandle<()> {
+    serve_all(mx, txt, Vec::new()).await
+}
+
+async fn serve_all(
+    mx: Vec<packets::Rr>,
+    txt: Option<Vec<packets::Rr>>,
+    addresses: Vec<(Type, Vec<packets::Rr>)>,
+) -> JoinHandle<()> {
     let socket = UdpSocket::bind(DNS_AT).await.expect("bind DNS");
     spawn(async move {
         timeout(WAIT, async {
-            respond(&socket, Type::Mx, &mx).await;
+            respond(&socket, QUERY, Type::Mx, &mx).await;
             if let Some(txt) = txt {
-                respond(&socket, Type::Txt, &txt).await;
+                respond(&socket, QUERY, Type::Txt, &txt).await;
+            }
+            for (kind, answers) in addresses {
+                respond(&socket, HOST, kind, &answers).await;
             }
         })
         .await
@@ -114,6 +129,28 @@ fn cname_to_another_host_is_refused() {
 #[test]
 fn cname_without_mx_is_refused() {
     refused(vec![cname(HOST)], None, Refused::Mx);
+}
+
+#[test]
+fn an_mx_record_that_names_another_server_is_refused() {
+    let other = || mx_to(HOST, "other.example.net");
+    refused(vec![cname(HOST), other()], None, Refused::Mx);
+    refused(vec![cname(HOST), mx(HOST), other()], None, Refused::Mx);
+}
+
+#[test]
+fn a_name_too_long_for_a_bounce_address_is_refused_before_dns() {
+    sim(async {
+        let resolver = resolver();
+        let name = |last: usize| {
+            let label = "a".repeat(62);
+            format!("{label}.{label}.{}.b", "a".repeat(last))
+        };
+        assert!(sched::returnable(&name(62)));
+        let long = name(63);
+        assert_eq!(check(&resolver, &long, &[host()]).await, Err(Refused::Name));
+        assert_eq!(resolver.sent(), 0);
+    });
 }
 
 #[test]
@@ -162,6 +199,28 @@ fn cname_with_two_spf_records_is_refused() {
         Some(txt(&[b"v=spf1 -all", b"V=SpF1"])),
         Refused::Spf,
     );
+}
+
+fn at(kind: Type, data: &[u8]) -> (Type, Vec<packets::Rr>) {
+    let answer = packets::rr(HOST, kind.code(), 300, data.to_vec());
+    (kind, vec![answer])
+}
+
+#[test]
+fn a_host_needs_an_address_of_either_kind() {
+    let none = |kind| (kind, Vec::new());
+    for (addresses, expected) in [
+        (vec![at(Type::A, &[192, 0, 2, 1])], Ok(())),
+        (vec![none(Type::A), at(Type::Aaaa, &[32; 16])], Ok(())),
+        (vec![none(Type::A), none(Type::Aaaa)], Err(Refused::Address)),
+    ] {
+        sim(async move {
+            let txt = Some(txt(&[b"v=spf1 -all"]));
+            let server = serve_all(vec![cname(HOST), mx(HOST)], txt, addresses).await;
+            assert_eq!(check(&resolver(), DOMAIN, &[host()]).await, expected);
+            server.await;
+        });
+    }
 }
 
 struct Idle;
@@ -296,9 +355,7 @@ fn only_verified_domains_can_enable_and_disable_needs_no_dns() {
         let dns = resolver();
         assert!(matches!(
             enable(&node, &dns, &[host()], 1, id).await,
-            Err(sched::Error::Control(control::Error::Invalid(
-                "return path"
-            )))
+            Err(Unready::Unverified)
         ));
         assert_eq!(dns.sent(), 0);
         assert!(matches!(
@@ -315,7 +372,9 @@ fn only_verified_domains_can_enable_and_disable_needs_no_dns() {
             })
             .await
             .expect("verify");
-        let server = serve(vec![cname(HOST), mx(HOST)], Some(txt(&[b"V=SpF1 -all"]))).await;
+        let records = (vec![cname(HOST), mx(HOST)], Some(txt(&[b"V=SpF1 -all"])));
+        let address = vec![at(Type::A, &[192, 0, 2, 1])];
+        let server = serve_all(records.0, records.1, address).await;
         let enabled = enable(&node, &dns, &[host()], 1, id).await.expect("enable");
         server.await;
         assert_eq!(

@@ -8,6 +8,7 @@ pub const AD: u16 = 0x0020;
 pub const SERVFAIL: u16 = 2;
 pub const NXDOMAIN: u16 = 3;
 
+#[derive(Clone)]
 pub struct Rr {
     pub owner: Vec<u8>,
     pub kind: u16,

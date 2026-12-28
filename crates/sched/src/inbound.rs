@@ -237,8 +237,18 @@ impl Reports {
         Ok(())
     }
 
+    fn unrecorded(&self, inbound: &Inbound) -> bool {
+        let spool = &self.inner.parts.spool;
+        spool.tenant(inbound.message) == Some(inbound.tenant)
+            && spool
+                .open_recipients(inbound.message)
+                .iter()
+                .any(|(recipient, _)| [*recipient, crypto::ANY].contains(&inbound.recipient))
+    }
+
     async fn process(&self, inbound: &Inbound) -> Result<Outcome, Refusal> {
         self.holds(inbound.tenant, inbound.generation)?;
+        let unrecorded = self.unrecorded(inbound);
         let now = self.inner.parts.clock.now();
         let today = u32::try_from(now / DAY).map_err(|_| Refusal::Failed)?;
         let keys = &self.inner.parts.keys;
@@ -296,6 +306,8 @@ impl Reports {
             Ok(Outcome::Written(written))
         } else if duplicate {
             Ok(Outcome::Duplicate)
+        } else if unrecorded {
+            Err(Refusal::Busy)
         } else {
             Ok(Outcome::Unmatched)
         }

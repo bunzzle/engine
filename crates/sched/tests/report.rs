@@ -96,6 +96,47 @@ fn single_match_writes_an_event_and_suppression() {
     cluster.stop();
 }
 
+#[test]
+fn a_report_before_the_delivery_is_recorded_is_asked_for_again() {
+    let (_, cluster) = setup(119);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        ready(&nodes).await;
+        let shard = owned_shard(&nodes[0]).await;
+        let addresses = ["one@example.org", "two@example.org"];
+        let id = accept_listed(&nodes[0], shard, &addresses, u64::MAX / 2)
+            .await
+            .0;
+        let gone = |recipient: u32, address| Inbound {
+            recipient,
+            ..inbound(
+                id,
+                ReportKind::Bounce,
+                vec![block(address, (5, 1, 1), "gone")],
+            )
+        };
+        for recipient in [0, crypto::ANY] {
+            let early = nodes[1].report(gone(recipient, addresses[0])).await;
+            assert_eq!(early, Err(Refusal::Busy), "{recipient}");
+        }
+        assert!(Refusal::Busy.temporary());
+        answering(&nodes);
+        while nodes[0].spool().tenant(id).is_some() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        for recipient in [0, 1] {
+            let address = addresses[recipient as usize];
+            let again = nodes[1].report(gone(recipient, address)).await;
+            assert_eq!(again, Ok(ReportOutcome::Written(1)));
+            let found = nodes[0].suppressions().get(1, address).await;
+            assert!(found.expect("get").is_some(), "{address}");
+        }
+        let unknown = nodes[1].report(gone(7, addresses[0])).await;
+        assert_eq!(unknown, Ok(ReportOutcome::Unmatched));
+    });
+    cluster.stop();
+}
+
 async fn record_count(node: &Node<Idle>, kind: u8) -> usize {
     let changes = node.spool().changes();
     let mut count = 0;
