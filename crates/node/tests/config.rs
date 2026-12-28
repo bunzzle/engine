@@ -128,6 +128,9 @@ ask = "2s"
 sessions = 300
 budget = "32MiB"
 
+[queue]
+memory = "256MiB"
+
 "#
     )
     .replace("id = 7", "id = 7\ncores = 3\nboot_deadline = \"90s\"")
@@ -181,6 +184,16 @@ budget = "32MiB"
     assert!(config.listen[2].mx && !config.listen[2].implicit);
     assert_eq!((config.mx.sessions, config.mx.budget), (300, 32 << 20));
     assert_eq!(config.mx.per_net, intake::Limits::default().per_net);
+    assert_eq!(config.queue, 256 << 20);
+}
+
+#[test]
+fn queue_memory_is_one_gibibyte_unless_set() {
+    assert_eq!(parse(MINIMAL).expect("config").queue, 1 << 30);
+    assert_eq!(
+        error(&format!("{MINIMAL}[queue]\nmemory = \"8MiB\"\n")),
+        "line 22, column 1: `memory` must be between 16777216 and 1099511627776 bytes"
+    );
 }
 
 #[test]
@@ -570,8 +583,8 @@ fn mistakes_are_refused_with_their_place() {
         "line 4, column 1: `port` is not a known setting"
     );
     assert_eq!(
-        error(&MINIMAL.replace("[keys]", "[queue]\n[keys]")),
-        "line 9, column 1: [queue] is not a known section"
+        error(&MINIMAL.replace("[keys]", "[queues]\n[keys]")),
+        "line 9, column 1: [queues] is not a known section"
     );
     assert_eq!(
         error(&MINIMAL.replace("id = 7", "id = -1")),

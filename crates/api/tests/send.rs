@@ -253,6 +253,10 @@ fn started(run: u64, cores: u16) -> Cluster {
 }
 
 fn started_on(driver: &Rc<SimDriver>, cores: u16) -> Option<Cluster> {
+    started_limited(driver, cores, sched::QUEUE_MEMORY)
+}
+
+fn started_limited(driver: &Rc<SimDriver>, cores: u16, memory: u64) -> Option<Cluster> {
     let machine = Machine::new(Rc::clone(driver), usize::from(cores) + 1, Stalls::default());
     let setup = Setup {
         cores,
@@ -269,7 +273,7 @@ fn started_on(driver: &Rc<SimDriver>, cores: u16) -> Option<Cluster> {
     let committer = machine.spawn_on(0, booted.committer.run());
     keys_up(&machine);
     let seen = Rc::new(Seen::default());
-    let meshes = Arc::new(Meshes::new(cores));
+    let meshes = Arc::new(Meshes::limited(cores, memory));
     let mut tasks = Vec::new();
     for start in booted.starts {
         let index = start.index();
@@ -910,6 +914,56 @@ fn refusals_answer_stable_codes_and_store_nothing() {
             assert!(stored(&nodes).is_empty());
             assert_eq!(ports.count(Route::Messages, 200), 0);
             assert_eq!(ports.count(Route::Messages, 401), 1);
+            ports.close().await;
+        });
+        cluster.stop();
+    });
+}
+
+#[test]
+fn a_tenant_over_its_share_gets_429_and_a_full_queue_503() {
+    check(0..2, |seed| {
+        let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+        let cluster = started_limited(&driver, 2, 64_500).expect("start");
+        let nodes = cluster.nodes.clone();
+        cluster.run(async move {
+            let tokens = prepare(&nodes).await;
+            let ports = serve(&nodes[0], seed, ApiConfig::new("mx1.example.net".into())).await;
+            let mut http = Http::tls(&client_config(simulated(seed + 100))).await;
+            let one =
+                |from: &str, to: &str| format!(r#"{{"from":"ann@{from}","to":[{to}],"text":"x"}}"#);
+            let first = one("example.org", r#""a@example.com""#);
+            let third = one("example.info", r#""a@example.com""#);
+            for _ in 0..9 {
+                assert_eq!(http.post(&tokens.first, &first).await.status, 200);
+            }
+            let used = nodes[0].memory().stats().used;
+            assert_eq!(used, sched::queue_cost(9, 9));
+            let many = one(
+                "example.org",
+                r#""a@example.com","b@example.com","c@example.com""#,
+            );
+            let reply = http.post(&tokens.first, &many).await;
+            assert_eq!((reply.status, reply.code().as_str()), (429, "rate_limited"));
+            assert_eq!(nodes[1].memory().stats().used, used);
+            assert_eq!(http.post(&tokens.first, &first).await.status, 200);
+            let reply = http.post(&tokens.first, &first).await;
+            assert_eq!((reply.status, reply.code().as_str()), (429, "rate_limited"));
+            assert_eq!(reply.header("retry-after"), Some("5"));
+
+            for _ in 0..2 {
+                assert_eq!(http.post(&tokens.third, &third).await.status, 200);
+            }
+            for (token, body) in [(&tokens.third, &third), (&tokens.first, &first)] {
+                let reply = http.post(token, body).await;
+                assert_eq!((reply.status, reply.code().as_str()), (503, "unavailable"));
+                assert_eq!(reply.header("retry-after"), Some("5"));
+            }
+            let memory = nodes[1].memory();
+            assert_eq!(memory.held(1), sched::queue_cost(10, 10));
+            assert_eq!(memory.held(3), sched::queue_cost(2, 2));
+            assert_eq!(memory.held(2), 0);
+            assert_eq!(stored(&nodes).len(), 12);
             ports.close().await;
         });
         cluster.stop();

@@ -584,13 +584,21 @@ fn a_connection_queued_during_boot_waits_for_every_core() {
 #[test]
 fn metrics_are_served_for_every_core() {
     let driver = created(9);
-    let node = booted(&driver, config(7), CORES);
+    let node = booted(
+        &driver,
+        config_with(7, "[queue]\nmemory = \"64MiB\"\n"),
+        CORES,
+    );
     let machine = &node.machine;
     machine.block_on(0, async {
         drop(serving().await);
         sleep(Duration::from_secs(2)).await;
         let text = scrape("GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.contains("bunzzle_queue_memory_limit_bytes{core=\"0\"} 67108864\n"));
+        assert!(text.contains("bunzzle_queue_memory_bytes{core=\"0\"} 0\n"));
+        assert!(text.contains("bunzzle_queue_over_share_total{core=\"0\"} 0\n"));
+        assert!(text.contains("bunzzle_queue_full_total{core=\"0\"} 0\n"));
         assert!(text.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
         for core in 0..CORES {
             assert!(text.contains(&format!("bunzzle_core_up{{core=\"{core}\"}} 1\n")));
@@ -760,6 +768,7 @@ fn listed_tenants_get_their_own_series() {
             for tenant in [42, 5] {
                 let labels = format!("{{core=\"{core}\",tenant=\"{tenant}\"}}");
                 assert!(text.contains(&format!("bunzzle_tenant_queue_recipients{labels} 0\n")));
+                assert!(text.contains(&format!("bunzzle_tenant_queue_memory_bytes{labels} 0\n")));
                 assert!(text.contains(&format!(
                     "bunzzle_tenant_recipients_later_total{labels} 0\n"
                 )));
@@ -767,8 +776,51 @@ fn listed_tenants_get_their_own_series() {
         }
         assert_eq!(
             text.matches("tenant=\"").count(),
-            2 * 6 * usize::from(CORES)
+            2 * 7 * usize::from(CORES)
         );
+    });
+    stopped(&driver, node);
+}
+
+#[test]
+fn queue_memory_is_reported_by_one_core_only() {
+    let driver = created(49);
+    let mut settings = config_with(7, &format!("[admin]\nsocket = \"{ADMIN}\"\n"));
+    settings.metrics.as_mut().expect("metrics").tenants = vec![5];
+    let node = booted_with(&driver, settings, CORES, || Keeping);
+    node.machine.block_on(0, async {
+        drop(serving().await);
+        let zone = dns_up().await;
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        let made = ask(admin::Request::PoolSet(pool)).await;
+        assert_eq!(made.0, admin::Code::Ok);
+        let secret = sender(&zone, 5, "example.org").await;
+        let to = ["a@example.net".to_owned(), "b@example.net".to_owned()];
+        let reply = post(&secret, "ann@example.org", &to).await;
+        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        sleep(Duration::from_secs(2)).await;
+        let text = scrape("GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+        let values = |name: &str| -> Vec<u64> {
+            let lines = text.lines().filter(|line| line.starts_with(name));
+            lines
+                .map(|line| {
+                    line.rsplit(' ')
+                        .next()
+                        .expect("value")
+                        .parse()
+                        .expect("number")
+                })
+                .collect()
+        };
+        let mut expected = vec![0; usize::from(CORES)];
+        expected[0] = 8_000;
+        assert_eq!(values("bunzzle_queue_memory_bytes{"), expected);
+        assert_eq!(values("bunzzle_tenant_queue_memory_bytes{"), expected);
+        expected[0] = 1 << 30;
+        assert_eq!(values("bunzzle_queue_memory_limit_bytes{"), expected);
     });
     stopped(&driver, node);
 }

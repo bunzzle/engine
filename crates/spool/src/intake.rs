@@ -68,7 +68,14 @@ pub struct Message {
     pub slices: Vec<Slice>,
 }
 
-type Closer = Rc<dyn Fn(u32, u64)>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closed {
+    pub tenant: u32,
+    pub open: u64,
+    pub gone: Option<u32>,
+}
+
+type Closer = Rc<dyn Fn(Closed)>;
 
 pub(crate) struct Inner {
     pub(crate) node: u32,
@@ -145,14 +152,18 @@ impl Spool {
         self.inner.table.borrow().counts()
     }
 
-    pub fn on_close(&self, closer: impl Fn(u32, u64) + 'static) {
+    pub fn kept(&self) -> Vec<(u32, u64, u64)> {
+        self.inner.table.borrow().kept()
+    }
+
+    pub fn on_close(&self, closer: impl Fn(Closed) + 'static) {
         *self.inner.closer.borrow_mut() = Some(Rc::new(closer));
     }
 
-    pub(crate) fn closed(&self, tenant: u32, count: u64) {
+    pub(crate) fn closed(&self, change: Closed) {
         let closer = self.inner.closer.borrow().clone();
         if let Some(closer) = closer {
-            closer(tenant, count);
+            closer(change);
         }
     }
 

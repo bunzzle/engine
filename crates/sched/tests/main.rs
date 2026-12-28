@@ -1,6 +1,7 @@
 mod clock;
 mod index;
 mod lanes;
+mod memory;
 mod node;
 mod policy;
 mod report;
