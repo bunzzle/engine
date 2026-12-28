@@ -23,6 +23,7 @@ pub enum Op {
     DkimNew,
     Load,
     Hook,
+    Export,
 }
 
 impl Op {
@@ -41,6 +42,7 @@ impl Op {
             Self::DkimNew => "dkim-new",
             Self::Load => "load",
             Self::Hook => "hook",
+            Self::Export => "export",
         }
     }
 }
@@ -65,6 +67,7 @@ fn options() -> OpenOptions {
 impl Audit {
     pub async fn open(dir: &Path) -> Result<Self, Error> {
         let file = File::open(dir.join("audit"), &options()).await?;
+        rt::sync_dir(dir).await?;
         let offset = file.stat().await?.len;
         Ok(Self {
             dir: dir.to_path_buf(),

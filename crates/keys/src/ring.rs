@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crypto::{DkimAlg, Secret, TenantKeys, Wrap};
+use crypto::{DkimAlg, Lock, Secret, TenantKeys, Wrap};
 use rt::{Instant, Sender};
 
 use crate::cache::{Cache, CacheStats};
 use crate::proto::{Answer, Request};
 use crate::server::FORCE_AFTER;
-use crate::{Client, Error, PendingRetention, search_floor};
+use crate::{Client, Error, Exported, PendingRetention, search_floor};
 
 pub type Connecting = Pin<Box<dyn Future<Output = Result<Client, Error>>>>;
 pub type Connect = Rc<dyn Fn() -> Connecting>;
@@ -1317,6 +1317,23 @@ impl Ring {
         {
             Answer::Done => Ok(()),
             _ => Err(self.fault(None, None)),
+        }
+    }
+
+    pub async fn recovery(&self) -> Result<Lock, Error> {
+        match self.call(&Request::Recovery).await? {
+            Answer::Recovery { public, mac } => Ok(Lock::new(public, mac)),
+            Answer::Refused(error) => Err(error),
+            _ => Err(Error::Bad),
+        }
+    }
+
+    pub async fn export(&self, lock: &Lock, after: u32) -> Result<Exported, Error> {
+        let lock = lock.id();
+        match self.call(&Request::Export { lock, after }).await? {
+            Answer::Export(page) => Ok(page),
+            Answer::Refused(error) => Err(error),
+            _ => Err(Error::Bad),
         }
     }
 

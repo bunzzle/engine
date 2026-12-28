@@ -37,7 +37,7 @@ fn states(disk: &Disk) -> Vec<State> {
         .filter_map(Master::decode)
         .collect();
     let mut out = Vec::new();
-    for name in ["keys.0", "keys.1", "export", "export.tmp"] {
+    for name in ["keys.0", "keys.1"] {
         let Some(bytes) = disk.contents(&Path::new(DIR).join(name)) else {
             continue;
         };
@@ -284,42 +284,6 @@ fn search_keys_cover_kept_event_days_and_follow_the_ratchet() {
 }
 
 #[test]
-fn restore_from_an_export_rotates_at_once() {
-    let driver = Rc::new(SimDriver::with_disk(7, quiet(), fresh(7)));
-    run(&driver, async {
-        let mut vault = Vault::open(Path::new(DIR)).await.expect("open");
-        vault.create(1, 1, 30).expect("create");
-        vault.flush().await.expect("flush");
-    });
-    let disk = driver.disk();
-    let master = ["master.0", "master.1"]
-        .iter()
-        .filter_map(|n| disk.contents(&Path::new(DIR).join(n)))
-        .find_map(Master::decode)
-        .expect("master");
-    let export = disk
-        .contents(&Path::new(DIR).join("export"))
-        .expect("export")
-        .to_vec();
-    let id = master.id;
-    let target = Rc::new(SimDriver::new(8, quiet()));
-    run(&target, async move {
-        let vault = Vault::restore(Path::new(DIR), &master, &export)
-            .await
-            .expect("restore");
-        assert!(vault.keys(1, 1).is_ok());
-    });
-    let restored = target.disk();
-    let masters: Vec<u64> = ["master.0", "master.1"]
-        .iter()
-        .filter_map(|n| restored.contents(&Path::new(DIR).join(n)))
-        .filter_map(Master::decode)
-        .map(|m| m.id)
-        .collect();
-    assert_eq!(masters, [id + 1]);
-}
-
-#[test]
 fn unreadable_slots_are_refused_and_left_alone() {
     let mut disk = fresh(9);
     for name in ["keys.0", "keys.1"] {
@@ -364,9 +328,7 @@ fn files_are_private_and_pending_tenants_do_not_unwrap() {
         assert_eq!(vault.unwrap(1, 1, &wrap).err(), Some(Error::Open));
     });
     let disk = driver.disk();
-    for name in [
-        "master.0", "master.1", "keys.0", "keys.1", "export", "phase",
-    ] {
+    for name in ["master.0", "master.1", "keys.0", "keys.1", "phase"] {
         assert_eq!(disk.mode(&Path::new(DIR).join(name)), Some(MODE), "{name}");
     }
 }
@@ -415,107 +377,6 @@ fn a_crashed_init_is_refused_by_open_and_can_run_again() {
             });
         }
     });
-}
-
-#[test]
-fn a_crashed_restore_finishes_or_runs_again_and_always_rotates() {
-    let source = Rc::new(SimDriver::with_disk(11, quiet(), fresh(11)));
-    run(&source, async {
-        let mut vault = Vault::open(Path::new(DIR)).await.expect("open");
-        vault.create(1, 1, 30).expect("create");
-        vault.flush().await.expect("flush");
-    });
-    let disk = source.disk();
-    let master_bytes = ["master.0", "master.1"]
-        .iter()
-        .filter_map(|n| disk.contents(&Path::new(DIR).join(n)))
-        .find(|bytes| Master::decode(bytes).is_some())
-        .expect("master")
-        .to_vec();
-    let id = Master::decode(&master_bytes).expect("master").id;
-    let export = disk
-        .contents(&Path::new(DIR).join("export"))
-        .expect("export")
-        .to_vec();
-    let restore = |driver: &Rc<SimDriver>| {
-        let (master, export) = (master_bytes.clone(), export.clone());
-        run(driver, async move {
-            spawn(async move {
-                let master = Master::decode(&master).expect("master");
-                let _ = Vault::restore(Path::new(DIR), &master, &export).await;
-            });
-            sleep(Duration::from_secs(10)).await;
-        });
-    };
-    let total = {
-        let driver = Rc::new(SimDriver::new(11, quiet()));
-        restore(&driver);
-        driver.disk_ops()
-    };
-    for halt in 1..=total {
-        let mut config = quiet();
-        config.faults.crash_keep = MILLION / 2;
-        config.faults.torn_write = MILLION / 4;
-        config.halt_after = Some(halt);
-        let driver = Rc::new(SimDriver::new(halt, config));
-        restore(&driver);
-        let restart = Rc::new(SimDriver::with_disk(halt, quiet(), driver.crash()));
-        let (master, export) = (master_bytes.clone(), export.clone());
-        run(&restart, async move {
-            let vault = if let Ok(vault) = Vault::open(Path::new(DIR)).await {
-                vault
-            } else {
-                let master = Master::decode(&master).expect("master");
-                Vault::restore(Path::new(DIR), &master, &export)
-                    .await
-                    .unwrap_or_else(|e| panic!("halt {halt}: restore again: {e}"))
-            };
-            assert!(vault.keys(1, 1).is_ok(), "halt {halt}");
-        });
-        let after = restart.disk();
-        let ids: Vec<u64> = ["master.0", "master.1"]
-            .iter()
-            .filter_map(|n| after.contents(&Path::new(DIR).join(n)))
-            .filter_map(Master::decode)
-            .map(|m| m.id)
-            .collect();
-        assert_eq!(ids.len(), 1, "halt {halt}");
-        assert!(
-            ids[0] > id,
-            "halt {halt}: restored vault still on the exported master"
-        );
-    }
-}
-
-#[test]
-fn restore_checks_its_input_before_writing() {
-    let source = Rc::new(SimDriver::with_disk(12, quiet(), fresh(12)));
-    let disk = source.disk();
-    let master = ["master.0", "master.1"]
-        .iter()
-        .filter_map(|n| disk.contents(&Path::new(DIR).join(n)))
-        .find_map(Master::decode)
-        .expect("master");
-    let export = disk
-        .contents(&Path::new(DIR).join("export"))
-        .expect("export")
-        .to_vec();
-    let target = Rc::new(SimDriver::new(12, quiet()));
-    run(&target, async move {
-        let wrong = Master::generate(master.id).expect("master");
-        assert!(
-            Vault::restore(Path::new(DIR), &wrong, &export)
-                .await
-                .is_err()
-        );
-        assert!(
-            Vault::restore(Path::new(DIR), &master, &export)
-                .await
-                .is_ok()
-        );
-    });
-    let after = target.disk();
-    assert!(after.exists(&Path::new(DIR).join("keys.0")));
 }
 
 #[test]
@@ -945,12 +806,6 @@ fn acknowledged_changes_survive_crashes_and_shreds_hold_on_disk() {
         for halt in (1..=total).step_by(usize::try_from(seed % 3 + 1).expect("small")) {
             let (driver, acks) = session(seed, Some(halt));
             let disk = driver.crash();
-            if let Some(bytes) = disk.contents(&Path::new(DIR).join("export")) {
-                assert!(
-                    file::sealed_len(bytes).is_some_and(|len| len <= bytes.len()),
-                    "seed {seed} halt {halt}: export is not a whole slot"
-                );
-            }
             let on_disk = states(&disk);
             let restart = Rc::new(SimDriver::with_disk(seed, quiet(), disk));
             let replay = acks.clone();
@@ -987,7 +842,6 @@ fn acknowledged_changes_survive_crashes_and_shreds_hold_on_disk() {
                     }
                 }
             });
-            check_export(&restart.disk(), &acks, &gone.borrow(), seed, halt);
             let after = restart.disk();
             for state in states(&after) {
                 for tenant in gone.borrow().iter() {
@@ -1018,37 +872,6 @@ fn acknowledged_changes_survive_crashes_and_shreds_hold_on_disk() {
             }
         }
     });
-}
-
-fn check_export(after: &Disk, acks: &[Ack], gone: &[u32], seed: u64, halt: u64) {
-    assert!(
-        !after.exists(&Path::new(DIR).join("export.tmp")),
-        "seed {seed} halt {halt}: export.tmp left after open"
-    );
-    let exported = {
-        let master = ["master.0", "master.1"]
-            .iter()
-            .filter_map(|n| after.contents(&Path::new(DIR).join(n)))
-            .find_map(Master::decode)
-            .expect("live master");
-        let bytes = after
-            .contents(&Path::new(DIR).join("export"))
-            .expect("export");
-        State::decode(&file::open(&master, bytes).expect("export opens")).expect("state")
-    };
-    for ack in acks {
-        match ack {
-            Ack::Created(tenant, _) if !gone.contains(tenant) => assert!(
-                exported.tenants.contains_key(tenant),
-                "seed {seed} halt {halt}: export lacks tenant {tenant}"
-            ),
-            Ack::Deleted(tenant) => assert!(
-                !exported.tenants.contains_key(tenant),
-                "seed {seed} halt {halt}: export holds deleted tenant {tenant}"
-            ),
-            _ => {}
-        }
-    }
 }
 
 #[test]
@@ -1173,16 +996,8 @@ fn a_vault_opened_after_a_broken_init_survives_a_power_loss() {
                 };
                 Ok::<_, Error>(Served::new(&vault))
             });
-            match served {
-                Ok(served) => assert_eq!(serve(seed, restart.crash()).1, served, "{case}"),
-                Err(error) => {
-                    assert_eq!(error, Error::Exists, "{case}");
-                    assert!(
-                        !restart.disk().exists(&Path::new(DIR).join("master.0")),
-                        "{case}: keys exist but do not open"
-                    );
-                }
-            }
+            let served = served.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(serve(seed, restart.crash()).1, served, "{case}");
         }
     });
 }

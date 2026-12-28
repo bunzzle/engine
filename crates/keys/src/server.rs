@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crypto::{DkimKey, Plain, Secret};
+use crypto::{DkimKey, Lock, Plain, Secret};
 use rt::{Buf, Instant, Notify, Receiver, Sender};
 
 use crate::audit::{Audit, Op};
@@ -166,6 +166,7 @@ impl Server {
             dkim: Cache::new(DKIM_KEYS),
             jobs: 0,
             deletes: 0,
+            lock: None,
         };
         rt::spawn(core.run(receiver));
         let ticker = commands.clone();
@@ -211,6 +212,7 @@ struct Core {
     dkim: Cache<(u32, u32, u32), DkimEntry>,
     jobs: usize,
     deletes: u64,
+    lock: Option<Lock>,
 }
 
 fn keys_answer(keys: Keys) -> Answer {
@@ -350,6 +352,8 @@ impl Core {
                 hook,
                 version,
             } => self.hook(tenant, generation, hook, version),
+            Request::Recovery => self.recovery().await,
+            Request::Export { lock, after } => self.export(lock, after).await,
             Request::Delete { tenant, generation } => {
                 self.dkim
                     .retain(|id, _| id.0 != tenant || id.1 > generation);
@@ -428,6 +432,36 @@ impl Core {
                     .note(Op::Hook, tenant, generation, self.vault.day());
                 Answer::Key(secret)
             }
+            Err(error) => self.refused(error),
+        }
+    }
+
+    async fn recovery(&mut self) -> Answer {
+        self.lock = None;
+        match self.vault.recovery().await {
+            Ok(lock) => {
+                let answer = Answer::Recovery {
+                    public: *lock.public(),
+                    mac: lock.mac_key().copy(),
+                };
+                self.lock = Some(lock);
+                answer
+            }
+            Err(error) => self.refused(error),
+        }
+    }
+
+    async fn export(&mut self, lock: [u8; 8], after: u32) -> Answer {
+        self.audit.note(Op::Export, 0, 0, self.vault.day());
+        if self.lock.is_none() {
+            self.lock = self.vault.recovery().await.ok();
+        }
+        let page = match self.lock.as_ref().filter(|held| held.id() == lock) {
+            Some(lock) => self.vault.export(lock, after),
+            None => Err(Error::Recovery),
+        };
+        match page {
+            Ok(page) => Answer::Export(page),
             Err(error) => self.refused(error),
         }
     }

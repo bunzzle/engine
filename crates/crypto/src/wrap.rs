@@ -2,7 +2,7 @@ use aws_lc_rs::aead::{self, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, X25519};
 
 use crate::kdf::extract_into;
-use crate::{Error, Prk, Secret, TAG};
+use crate::{Error, Plain, Prk, Secret, TAG};
 
 const FORMAT: u8 = 1;
 const KEM: [u8; 5] = *b"KEM\x00\x20";
@@ -120,9 +120,7 @@ pub fn open_batch(
         &context,
         &wrap.sealed,
     )?;
-    let key = Secret::from_slice(clear.expose_slice());
-    drop(clear);
-    key
+    Secret::from_slice(&clear)
 }
 
 fn context(tenant: u32, generation: u32, day: u32, shard: u16, batch: u64) -> Vec<u8> {
@@ -136,21 +134,7 @@ fn context(tenant: u32, generation: u32, day: u32, shard: u16, batch: u64) -> Ve
     out
 }
 
-struct Clear(Vec<u8>);
-
-impl Clear {
-    fn expose_slice(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Drop for Clear {
-    fn drop(&mut self) {
-        sys::mem::wipe(&mut self.0);
-    }
-}
-
-fn seal<const NK: usize>(
+pub(crate) fn seal<const NK: usize>(
     algorithm: &'static aead::Algorithm,
     aead_id: u16,
     ephemeral: &Secret<32>,
@@ -187,7 +171,7 @@ fn seal<const NK: usize>(
     Ok((enc, body))
 }
 
-fn open<const NK: usize>(
+pub(crate) fn open<const NK: usize>(
     algorithm: &'static aead::Algorithm,
     aead_id: u16,
     secret: &Secret<32>,
@@ -195,7 +179,7 @@ fn open<const NK: usize>(
     info: &[u8],
     aad: &[u8],
     sealed: &[u8],
-) -> Result<Clear, Error> {
+) -> Result<Plain, Error> {
     let private = PrivateKey::from_private_key(&X25519, secret.expose()).map_err(|_| Error::Key)?;
     let public: [u8; 32] = private
         .compute_public_key()
@@ -207,16 +191,16 @@ fn open<const NK: usize>(
     let shared = shared_secret(&dh, enc, &public);
     let (key, nonce) = schedule::<NK>(aead_id, &shared, info);
     let key = LessSafeKey::new(UnboundKey::new(algorithm, key.expose()).map_err(|_| Error::Key)?);
-    let mut body = Clear(sealed.to_vec());
+    let mut body = Plain::new(sealed.to_vec());
     let len = key
         .open_in_place(
             Nonce::assume_unique_for_key(*nonce.expose()),
             Aad::from(aad),
-            &mut body.0,
+            &mut body,
         )
         .map_err(|_| Error::Open)?
         .len();
-    body.0.truncate(len);
+    body.truncate(len);
     Ok(body)
 }
 
@@ -336,7 +320,7 @@ mod tests {
             &ct,
         )
         .expect("opens");
-        assert_eq!(clear.expose_slice(), hex(PT));
+        assert_eq!(&clear[..], hex(PT));
 
         let (enc, ct) = seal::<32>(
             &AES_256_GCM,
@@ -361,7 +345,7 @@ mod tests {
             &ct,
         )
         .expect("opens");
-        assert_eq!(clear.expose_slice(), hex(PT));
+        assert_eq!(&clear[..], hex(PT));
     }
 
     #[test]

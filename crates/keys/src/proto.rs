@@ -1,6 +1,6 @@
 use crypto::{DkimAlg, Plain, Secret, WRAP, Wrap};
 
-use crate::{Error, MAX_RETENTION, PendingRetention, SEARCH_KEYS};
+use crate::{Error, Exported, MAX_RETENTION, PendingRetention, SEARCH_KEYS};
 
 pub const MAX_FRAME: usize = 4096;
 const _: () = assert!(SEARCH_KEYS <= u8::MAX as usize);
@@ -71,6 +71,11 @@ pub enum Request {
         hook: u32,
         version: u8,
     },
+    Recovery,
+    Export {
+        lock: [u8; 8],
+        after: u32,
+    },
 }
 
 pub enum Answer {
@@ -102,10 +107,15 @@ pub enum Answer {
         blob: Vec<u8>,
     },
     Signature(Vec<u8>),
+    Recovery {
+        public: [u8; 32],
+        mac: Secret<32>,
+    },
+    Export(Exported),
     Refused(Error),
 }
 
-const REFUSALS: [Error; 11] = [
+const REFUSALS: [Error; 12] = [
     Error::Unknown,
     Error::Generation,
     Error::Pending,
@@ -117,6 +127,7 @@ const REFUSALS: [Error; 11] = [
     Error::Bad,
     Error::Unreadable,
     Error::Conflict,
+    Error::Recovery,
 ];
 
 fn refusal_code(error: Error) -> u8 {
@@ -301,6 +312,8 @@ impl Request {
                     &[*version],
                 ],
             ),
+            Self::Recovery => frame(out, 13, id, &[]),
+            Self::Export { lock, after } => frame(out, 14, id, &[lock, &after.to_le_bytes()]),
         }
     }
 
@@ -422,6 +435,11 @@ impl Request {
                 generation: r.u32()?,
                 days: r.u16()?,
             },
+            13 => Self::Recovery,
+            14 => Self::Export {
+                lock: r.array()?,
+                after: r.u32()?,
+            },
             _ => return Err(Error::Bad),
         };
         r.end()?;
@@ -508,6 +526,21 @@ impl Answer {
             Self::Signature(signature) => {
                 frame(out, 0x85, id, &[&length(signature), signature]);
             }
+            Self::Recovery { public, mac } => frame(out, 0x86, id, &[public, mac.expose()]),
+            Self::Export(page) => {
+                let tenants: Vec<u8> = (page.tenants.iter())
+                    .flat_map(|(tenant, generation)| [tenant, generation])
+                    .flat_map(|number| number.to_le_bytes())
+                    .collect();
+                let next = page.next.to_le_bytes();
+                let (named, sealed) = (length(&tenants), length(&page.sealed));
+                frame(
+                    out,
+                    0x87,
+                    id,
+                    &[&next, &named, &tenants, &sealed, &page.sealed],
+                );
+            }
             Self::Refused(error) => frame(out, 0xff, id, &[&[refusal_code(*error)]]),
         }
     }
@@ -574,6 +607,24 @@ impl Answer {
                 blob: r.bytes()?,
             },
             0x85 => Self::Signature(r.bytes()?),
+            0x86 => Self::Recovery {
+                public: r.array()?,
+                mac: r.secret()?,
+            },
+            0x87 => Self::Export(Exported {
+                next: r.u32()?,
+                tenants: {
+                    let bytes = r.bytes()?;
+                    let (entries, rest) = bytes.as_chunks::<8>();
+                    if !rest.is_empty() {
+                        return Err(Error::Bad);
+                    }
+                    let number = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("4 bytes"));
+                    let entry = |e: &[u8; 8]| (number(&e[..4]), number(&e[4..]));
+                    entries.iter().map(entry).collect()
+                },
+                sealed: r.bytes()?,
+            }),
             0xff => Self::Refused(refusal(r.u8()?)),
             _ => return Err(Error::Bad),
         };
@@ -597,6 +648,8 @@ impl Answer {
             Self::Key(_) => 32,
             Self::Dkim { public, blob } => 4 + public.len() + blob.len(),
             Self::Signature(signature) => 2 + signature.len(),
+            Self::Recovery { .. } => 64,
+            Self::Export(page) => 8 + 8 * page.tenants.len() + page.sealed.len(),
             Self::Refused(_) => 1,
         }
     }
@@ -653,7 +706,7 @@ mod tests {
     use crypto::{DkimAlg, Plain, Secret, Wrap};
 
     use super::{Answer, Frames, Request};
-    use crate::{Error, PendingRetention};
+    use crate::{Error, Exported, PendingRetention};
 
     fn requests() -> Vec<Request> {
         vec![
@@ -712,6 +765,11 @@ mod tests {
                 key: 4,
                 alg: DkimAlg::Ed25519Sha256,
                 digest: [8; 32],
+            },
+            Request::Recovery,
+            Request::Export {
+                lock: [4; 8],
+                after: 5,
             },
         ]
     }
@@ -786,8 +844,18 @@ mod tests {
                 blob: vec![2; 1_250],
             },
             Answer::Signature(vec![3; 256]),
+            Answer::Recovery {
+                public: [4; 32],
+                mac: Secret::new([5; 32]),
+            },
+            Answer::Export(Exported {
+                next: 6,
+                tenants: vec![(8, 9), (u32::MAX, 1)],
+                sealed: vec![7; 3_300],
+            }),
             Answer::Refused(Error::Busy),
             Answer::Refused(Error::Conflict),
+            Answer::Refused(Error::Recovery),
         ];
         for answer in answers {
             let mut out = Plain::with_capacity(answer.size());
@@ -845,5 +913,21 @@ mod tests {
         assert_eq!(Request::decode(op, &body), Err(Error::Bad));
         assert_eq!(Request::decode(99, &[]), Err(Error::Bad));
         assert_eq!(Request::decode(op, &body[..2]), Err(Error::Bad));
+    }
+
+    #[test]
+    fn an_export_with_half_a_tenant_is_refused() {
+        let body = |tenants: usize| {
+            let mut body = vec![0; 4];
+            body.extend_from_slice(&u16::try_from(tenants).expect("small").to_le_bytes());
+            body.extend(vec![1; tenants]);
+            body.extend([1, 0, 5]);
+            body
+        };
+        assert!(Answer::decode(0x87, &body(8)).is_ok());
+        assert!(Answer::decode(0x87, &body(0)).is_ok());
+        for bad in [1, 7, 12] {
+            assert_eq!(Answer::decode(0x87, &body(bad)).err(), Some(Error::Bad));
+        }
     }
 }

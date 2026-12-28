@@ -1,14 +1,17 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use crypto::{
-    DataKey, Secret, Tenant, Wrap, day_public, day_secret, next_day, open_batch, ratchet,
+    DataKey, Lock, Secret, Tenant, Wrap, day_public, day_secret, next_day, open_batch, ratchet,
     search_key,
 };
 use rt::{Buf, File, OpenOptions};
 
 use crate::file::{self, MASTER, Master};
+use crate::recovery::{self, Exported, KeyExport, PAGE, TenantKey};
 use crate::state::{LOWERING_DELAY_DAYS, PendingRetention};
 use crate::{CatchUp, Entry, Error, State};
 
@@ -60,12 +63,19 @@ pub struct Vault {
     master_slot: usize,
     slot: usize,
     sequence: u64,
-    last: Vec<u8>,
     state: State,
     pending: BTreeSet<u32>,
     chains: RefCell<BTreeMap<u32, Vec<Secret<32>>>>,
     dirty: bool,
     failed: bool,
+}
+
+pub struct Restored(Vault);
+
+impl Restored {
+    pub async fn finish(self) -> Result<(), Error> {
+        set_phase(&self.0.dir, &self.0.marker, DONE).await
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,7 +91,7 @@ fn options(create: Create) -> OpenOptions {
         write: true,
         create_new: create == Create::New,
         create: create == Create::Over,
-        truncate: create == Create::Over,
+        truncate: false,
         lock: false,
         direct: false,
         mode: Some(MODE),
@@ -93,6 +103,33 @@ async fn open_pair(dir: &Path, names: [&str; 2], create: Create) -> Result<[File
         File::open(dir.join(names[0]), &options(create)).await?,
         File::open(dir.join(names[1]), &options(create)).await?,
     ])
+}
+
+async fn vacant(dir: &Path) -> Result<bool, Error> {
+    let options = OpenOptions {
+        read: true,
+        ..OpenOptions::default()
+    };
+    for name in MASTERS.iter().chain(&SLOTS) {
+        match File::open(dir.join(name), &options).await {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+async fn unused(dir: &Path) -> Result<bool, Error> {
+    let options = OpenOptions {
+        read: true,
+        ..OpenOptions::default()
+    };
+    match File::open(dir.join(SLOTS[1]), &options).await {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+        Ok(file) => Ok(file.stat().await?.len == 0),
+    }
 }
 
 async fn phase(dir: &Path) -> Result<(File, Option<u8>), Error> {
@@ -145,17 +182,6 @@ async fn write(file: &File, bytes: &[u8]) -> Result<(), Error> {
 
 impl Vault {
     pub async fn init(dir: &Path, day: u32) -> Result<Self, Error> {
-        let (marker, current) = phase(dir).await?;
-        let create = match current {
-            None => Create::New,
-            Some(INIT) => Create::Over,
-            Some(_) => return Err(Error::Exists),
-        };
-        set_phase(dir, &marker, INIT).await?;
-        let masters = open_pair(dir, MASTERS, create).await?;
-        let slots = open_pair(dir, SLOTS, create).await?;
-        let master = Master::generate(1)?;
-        write(&masters[0], &master.encode()).await?;
         let state = State {
             day,
             naming: Secret::random()?,
@@ -163,10 +189,64 @@ impl Vault {
             catch_up: None,
             tenants: BTreeMap::new(),
         };
-        let last = file::seal(&master, 1, &state.encode())?;
-        write(&slots[0], &last).await?;
+        let vault = Self::build(dir, state, INIT).await?;
+        set_phase(dir, &vault.marker, DONE).await?;
+        Ok(vault)
+    }
+
+    pub async fn restore(dir: &Path, day: u32, keys: KeyExport) -> Result<Restored, Error> {
+        let mut tenants = BTreeMap::new();
+        for (tenant, kept) in keys.tenants {
+            let entry = Entry {
+                generation: kept.generation,
+                retention: kept.retention,
+                pending_retention: None,
+                oldest: day,
+                key: kept.key,
+                ratchet: Secret::random()?,
+            };
+            tenants.insert(tenant, entry);
+        }
+        let state = State {
+            day,
+            naming: keys.naming,
+            system: keys.system,
+            catch_up: None,
+            tenants,
+        };
+        Self::build(dir, state, RESTORE).await.map(Restored)
+    }
+
+    async fn build(dir: &Path, state: State, step: u8) -> Result<Self, Error> {
+        let (marker, current) = phase(dir).await?;
+        let create = match current {
+            Some(INIT) if unused(dir).await? => Create::Over,
+            Some(RESTORE) if step == RESTORE && unused(dir).await? => Create::Over,
+            None | Some(DONE) if vacant(dir).await? => Create::New,
+            _ => return Err(Error::Exists),
+        };
+        set_phase(dir, &marker, step).await?;
+        let opened = async {
+            let masters = open_pair(dir, MASTERS, create).await?;
+            Ok((masters, open_pair(dir, SLOTS, create).await?))
+        };
+        let (masters, slots) = match opened.await {
+            Err(Error::Io(ErrorKind::AlreadyExists)) => {
+                set_phase(dir, &marker, DONE).await?;
+                return Err(Error::Exists);
+            }
+            opened => opened?,
+        };
+        if create == Create::Over {
+            for master in &masters {
+                write(master, &[0; MASTER]).await?;
+            }
+        }
+        let master = Master::generate(1)?;
+        write(&masters[0], &master.encode()).await?;
+        write(&slots[0], &file::seal(&master, 1, &state.encode())?).await?;
         rt::sync_dir(dir).await?;
-        let mut vault = Self {
+        Ok(Self {
             dir: dir.to_path_buf(),
             marker,
             masters,
@@ -175,25 +255,17 @@ impl Vault {
             master_slot: 0,
             slot: 0,
             sequence: 1,
-            last,
             state,
             pending: BTreeSet::new(),
             chains: RefCell::new(BTreeMap::new()),
             dirty: false,
             failed: false,
-        };
-        vault.export().await?;
-        set_phase(dir, &vault.marker, DONE).await?;
-        Ok(vault)
+        })
     }
 
     pub async fn open(dir: &Path) -> Result<Self, Error> {
         let (marker, current) = phase(dir).await?;
-        Self::open_held(dir, marker, current).await
-    }
-
-    async fn open_held(dir: &Path, marker: File, current: Option<u8>) -> Result<Self, Error> {
-        if current == Some(INIT) || current.is_none() {
+        if current != Some(DONE) {
             return Err(Error::Interrupted);
         }
         let masters = open_pair(dir, MASTERS, Create::No).await?;
@@ -206,7 +278,7 @@ impl Vault {
             written[i] = buf.iter().any(|&b| b != 0);
             sys::mem::wipe(&mut buf);
         }
-        let mut best: Option<(u64, usize, usize, State, Vec<u8>)> = None;
+        let mut best: Option<(u64, usize, usize, State)> = None;
         for (i, file) in slots.iter().enumerate() {
             let bytes = read_durable(&dir.join(SLOTS[i]), file).await?;
             let Some(header) = file::Header::decode(&bytes) else {
@@ -225,11 +297,10 @@ impl Vault {
                 let Ok(state) = State::decode(&clear) else {
                     continue;
                 };
-                let end = file::sealed_len(&bytes).ok_or(Error::Corrupt("header"))?;
-                best = Some((header.sequence, i, m, state, bytes[..end].to_vec()));
+                best = Some((header.sequence, i, m, state));
             }
         }
-        let Some((sequence, slot, master_slot, state, last)) = best else {
+        let Some((sequence, slot, master_slot, state)) = best else {
             return Err(Error::Unreadable);
         };
         let master = found[master_slot].take().ok_or(Error::Unreadable)?;
@@ -237,7 +308,7 @@ impl Vault {
         if written[other] {
             write(&masters[other], &[0; MASTER]).await?;
         }
-        let mut vault = Self {
+        Ok(Self {
             dir: dir.to_path_buf(),
             marker,
             masters,
@@ -246,38 +317,53 @@ impl Vault {
             master_slot,
             slot,
             sequence,
-            last,
             state,
             pending: BTreeSet::new(),
             chains: RefCell::new(BTreeMap::new()),
             dirty: false,
             failed: false,
-        };
-        if current == Some(RESTORE) {
-            vault.rotate().await?;
-            set_phase(dir, &vault.marker, DONE).await?;
-        } else {
-            vault.export().await?;
-        }
-        Ok(vault)
+        })
     }
 
-    pub async fn restore(dir: &Path, master: &Master, export: &[u8]) -> Result<Self, Error> {
-        State::decode(&file::open(master, export)?)?;
-        let (marker, current) = phase(dir).await?;
-        let create = match current {
-            None => Create::New,
-            Some(INIT | RESTORE) => Create::Over,
-            Some(_) => return Err(Error::Exists),
+    pub async fn recovery(&self) -> Result<Lock, Error> {
+        recovery::recovery(&self.dir).await
+    }
+
+    pub fn export(&self, lock: &Lock, after: u32) -> Result<Exported, Error> {
+        self.check()?;
+        let mut left = self
+            .state
+            .tenants
+            .range((Bound::Excluded(after), Bound::Unbounded))
+            .filter(|(tenant, _)| !self.pending.contains(tenant))
+            .peekable();
+        let tenants: BTreeMap<u32, TenantKey> = left
+            .by_ref()
+            .take(PAGE)
+            .map(|(&tenant, entry)| {
+                let retention = entry.pending_retention.map_or(entry.retention, |p| p.days);
+                let key = TenantKey {
+                    generation: entry.generation,
+                    retention,
+                    key: entry.key.copy(),
+                };
+                (tenant, key)
+            })
+            .collect();
+        let last = tenants.last_key_value().map(|(&tenant, _)| tenant);
+        let next = last.filter(|_| left.peek().is_some()).unwrap_or(0);
+        let page = KeyExport {
+            naming: self.state.naming.copy(),
+            system: self.state.system.copy(),
+            tenants,
         };
-        set_phase(dir, &marker, RESTORE).await?;
-        let masters = open_pair(dir, MASTERS, create).await?;
-        let slots = open_pair(dir, SLOTS, create).await?;
-        write(&masters[0], &master.encode()).await?;
-        write(&slots[0], export).await?;
-        rt::sync_dir(dir).await?;
-        drop((masters, slots));
-        Self::open_held(dir, marker, Some(RESTORE)).await
+        Ok(Exported {
+            next,
+            tenants: (page.tenants.iter())
+                .map(|(&tenant, key)| (tenant, key.generation))
+                .collect(),
+            sealed: page.seal(lock)?,
+        })
     }
 
     pub fn day(&self) -> u32 {
@@ -499,8 +585,7 @@ impl Vault {
         if !self.dirty {
             return Ok(());
         }
-        self.commit(None).await?;
-        self.export().await
+        self.commit(None).await
     }
 
     pub async fn new_day(&mut self, settled: Option<u32>, force: bool) -> Result<(), Error> {
@@ -633,7 +718,6 @@ impl Vault {
         self.guard(written)?;
         self.slot = target;
         self.sequence = sequence;
-        self.last = bytes;
         self.dirty = false;
         self.pending.clear();
         Ok(())
@@ -649,27 +733,7 @@ impl Vault {
         self.guard(zeroed)?;
         self.master = next;
         self.master_slot = free;
-        self.export().await
-    }
-
-    async fn export(&mut self) -> Result<(), Error> {
-        let temp = self.dir.join("export.tmp");
-        let options = OpenOptions {
-            write: true,
-            create: true,
-            truncate: true,
-            mode: Some(MODE),
-            ..OpenOptions::default()
-        };
-        let result = async {
-            let file = File::open(&temp, &options).await?;
-            write(&file, &self.last).await?;
-            rt::rename(&temp, self.dir.join("export")).await?;
-            rt::sync_dir(&self.dir).await?;
-            Ok(())
-        }
-        .await;
-        self.guard(result)
+        Ok(())
     }
 
     fn guard<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
