@@ -164,14 +164,17 @@ When bounces are on for a domain, each message gets its own return address below
 
 You need inbound port 25, and no other mail server on that port.
 
-**Once for the server.** Publish these two records. Replace `mx1.example.net` with the `name` in `[node]`, and list every address that `pool list` shows:
+**Once for the server.** Publish these records. Replace `mx1.example.net` with the `name` in `[node]`:
 
 ```
+mx1.example.net. IN A 203.0.113.10
 mx1.example.net. IN MX 10 mx1.example.net.
 mx1.example.net. IN TXT "v=spf1 ip4:203.0.113.10 -all"
 ```
 
-The name must have no other MX record and no second SPF record. The engine does not compare the SPF record with your addresses. When one is missing, receivers can refuse the mail.
+- The first record holds the public address of this server. For IPv6, use an `AAAA` record. The engine checks only that an address exists. If it belongs to another server, all reports are lost.
+- The name must have no other MX record.
+- The last record is the only SPF record of the name. It must list every address that `pool list` shows. The engine does not compare them. When one is missing, receivers can refuse the mail.
 
 Add a second listener to `/etc/bunzzle/bunzzle.toml`, then run `sudo systemctl restart bunzzle`:
 
@@ -201,10 +204,10 @@ To stop, use `off`. New deliveries then use the sender's own address again. Boun
 |---|---|---|
 | Bounce with status 5.1.1, 5.1.6, 5.1.10 or 5.2.1 | `bounced` | Yes |
 | Bounce with another 5.x.x status | `bounced` | No |
-| Complaint that names the recipient | `complained` | Yes |
-| Complaint that does not name the recipient | `complained` | No |
+| Complaint of type `abuse` that names the recipient | `complained` | Yes |
+| Complaint of type `abuse` that does not name the recipient | `complained` | No |
 | Bounce or complaint that names another address, for example a member of a mailing list | `bounced` or `complained` | No |
-| Delay, automatic reply or plain text | None | No |
+| Delay, status that starts with 4, another type of complaint, automatic reply or plain text | None | No |
 
 An address is blocked only for the tenant that sent the message. `suppression list 1` shows it, and `suppression remove` allows it again.
 
@@ -212,7 +215,7 @@ Limits:
 
 - **Mail sent with SMTP keeps its own sender address.** Later bounces go to that address, not to the engine. The engine sends no bounce message either: when it gives up on a message, only the event and the webhook show it.
 - **Most complaints do not arrive.** Many mailbox providers send them only to one fixed address that you register with them. The engine has no such address yet. It counts only the complaints that a provider sends to the return address, and many of these do not name the recipient.
-- **Several recipients in one delivery:** when one message goes to several recipients of the same mail server at once, reports give events but block no address. Send one message per recipient to avoid this.
+- **Several recipients in one delivery:** when one message goes to several recipients of the same mail server at once, reports block no address, and only a report that names a recipient of the message gives an event. Send one message per recipient to avoid this.
 - **About 7 days:** the engine drops reports for older deliveries.
 
 ## Restore after a loss
@@ -262,10 +265,10 @@ If the restore is interrupted, run the same command again. The services do not s
 On a server with other addresses, change `[[listen]]` before the start. Start the services as in step 5. Then:
 
 1. Delete the tenants that you deleted after the time of `records`.
-2. If the sending addresses changed, run `pool set` with the new ones, and update reverse DNS and SPF.
+2. If the addresses changed, run `pool set` with the new ones, and update reverse DNS, SPF and the address records of the server's name.
 3. For each tenant that the report shows as `active`, run `tenant resume` and make new access keys with `key create`. Leave out the tenants that you suspended after the time of `backup`.
 4. Ask each tenant to set up its webhooks again. `GET /v1/webhooks` shows the new `id`, and `POST /v1/webhooks/{id}/rotate` gives a new secret. When the receiver knows this secret, `PATCH /v1/webhooks/{id}` with `{"enabled":true}` turns the webhook on. The engine never uses an earlier secret again.
-5. For each domain that the report shows with `bounces off`, run [`domain bounces`](#receive-bounces-and-complaints) with `on`. This checks the listener and the DNS records of this server. Late reports for mail from before the loss are dropped.
+5. For each domain that the report shows with `bounces off`, run [`domain bounces`](#receive-bounces-and-complaints) with `on`. The command cannot see whether the server's name already points to the new server, so check that first. Late reports for mail from before the loss are dropped.
 6. Run `backup` and start the timer as in step 8.
 7. Destroy the old data file and the old keys when you do not need them any more. Together they still open the old mail.
 

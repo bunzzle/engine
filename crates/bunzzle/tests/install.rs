@@ -60,7 +60,7 @@ fn install() {
     let code = backing_up(&place);
     deleting(&place, &token, &mut records, &mut running, &mut subjects);
     let gone = place.report(&returns[1], &bounce("bob@example.com", "5.1.1"));
-    refused(gone, "550");
+    refused(gone, "< 550 ");
     losing(&place, &token, &code, &records, &mut running, &mut subjects);
     returning(&place, &returns[0]);
     running.finish();
@@ -205,7 +205,13 @@ impl Senders<'_> {
     }
 
     fn report(&self, to: &str, body: &str) {
-        self.place.report(to, body).expect("accepted");
+        until("the report", || match self.place.report(to, body) {
+            Ok(_) => true,
+            Err(error) => {
+                assert!(error.starts_with("< 451 "), "{error}");
+                false
+            }
+        });
     }
 
     fn blocked(&self, tenant: &str) -> Vec<(String, String)> {
@@ -302,7 +308,7 @@ fn doubting(senders: &mut Senders) {
     ] {
         refused(
             senders.place.report(&address, &bounce(kept, "5.1.1")),
-            "550",
+            "< 550 ",
         );
     }
     let text = format!("Subject: 5.1.1\r\n\r\nFinal-Recipient: rfc822; {kept}\r\n");
@@ -327,7 +333,12 @@ fn doubting(senders: &mut Senders) {
 
 fn blocking(senders: &mut Senders) {
     let (late, angry) = ("late@example.com", "angry@example.com");
-    let bounced = senders.send("5", late, "bounced later");
+    let slow = senders.place.dir.join("mail/slow");
+    fs::write(&slow, "").expect("slow");
+    let bounced = senders.send("5", late, "bounced at once");
+    let early = senders.place.report(&bounced, &bounce(late, "5.1.1"));
+    refused(early, "< 451 ");
+    fs::remove_file(&slow).expect("slow");
     let spam = senders.send("5", angry, "marked as spam");
     let other = senders.send("6", late, "of another tenant");
     assert!(other.ends_with("@bounce.example.net"), "{other}");
@@ -1037,8 +1048,18 @@ impl Place {
         let file = self.path("report.txt");
         fs::write(&file, body).expect("report");
         let server = format!("smtp://{NEAR}:25");
-        let args = ["--mail-rcpt", to, "--upload-file", &file, &server];
-        curl(&self.far, &args)
+        let args = [
+            "--verbose",
+            "--mail-rcpt",
+            to,
+            "--upload-file",
+            &file,
+            &server,
+        ];
+        curl(&self.far, &args).map_err(|error| {
+            let replies = error.lines().filter(|line| line.starts_with("< "));
+            replies.last().unwrap_or(&error).to_owned()
+        })
     }
 
     fn events(&self, token: &str, recipient: &str) -> String {
