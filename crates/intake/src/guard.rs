@@ -7,6 +7,7 @@ use std::task::{Poll, Waker};
 
 use control::siphash;
 use rt::{Ends, JoinHandle, Peers, now, timeout};
+use sched::share;
 
 use crate::owner::{Limits, Opened, Owner, OwnerStats, Prefix};
 
@@ -45,6 +46,7 @@ pub struct GuardStats {
     pub reserved: usize,
     pub peak: usize,
     pub busy: u64,
+    pub over_share: u64,
     pub unanswered: u64,
     pub waiting: usize,
     pub owner: OwnerStats,
@@ -107,7 +109,15 @@ struct Inner {
     reserved: Cell<usize>,
     peak: Cell<usize>,
     busy: Cell<u64>,
+    over_share: Cell<u64>,
+    uploads: RefCell<BTreeMap<u32, Uploads>>,
     unanswered: Cell<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Uploads {
+    open: usize,
+    bytes: usize,
 }
 
 #[derive(Clone)]
@@ -125,31 +135,50 @@ impl Drop for Admitted {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Denied {
+    Full,
+    Share,
+}
+
 pub struct Reserved {
     inner: Rc<Inner>,
+    tenant: Option<u32>,
     bytes: usize,
 }
 
 impl Reserved {
-    pub fn resize(&mut self, bytes: usize) -> bool {
+    pub fn resize(&mut self, bytes: usize) -> Result<(), Denied> {
+        self.change(self.tenant, bytes)
+    }
+
+    pub fn finish(&mut self, bytes: usize) -> Result<(), Denied> {
+        self.change(None, bytes)
+    }
+
+    fn change(&mut self, sharer: Option<u32>, bytes: usize) -> Result<(), Denied> {
         let inner = &self.inner;
-        let total = inner.reserved.get() - self.bytes + bytes;
-        if bytes > self.bytes && total > inner.limits.budget {
-            inner.busy.set(inner.busy.get() + 1);
-            return false;
+        let more = bytes.saturating_sub(self.bytes);
+        if more > 0 {
+            inner.fits(sharer, more, 1)?;
         }
-        inner.reserved.set(total);
-        inner.peak.set(inner.peak.get().max(total));
+        inner.count(self.tenant, |held| {
+            held.bytes = held.bytes - self.bytes + bytes;
+        });
+        inner.set_reserved(inner.reserved.get() - self.bytes + bytes);
         self.bytes = bytes;
-        true
+        Ok(())
     }
 }
 
 impl Drop for Reserved {
     fn drop(&mut self) {
+        self.inner.count(self.tenant, |held| {
+            held.open -= 1;
+            held.bytes -= self.bytes;
+        });
         self.inner
-            .reserved
-            .set(self.inner.reserved.get() - self.bytes);
+            .set_reserved(self.inner.reserved.get() - self.bytes);
     }
 }
 
@@ -180,6 +209,8 @@ impl Guard {
             reserved: Cell::new(0),
             peak: Cell::new(0),
             busy: Cell::new(0),
+            over_share: Cell::new(0),
+            uploads: RefCell::default(),
             unanswered: Cell::new(0),
         });
         let guard = Self { inner };
@@ -212,17 +243,17 @@ impl Guard {
         })
     }
 
-    pub fn reserve(&self, bytes: usize) -> Option<Reserved> {
+    pub fn reserve(&self, tenant: Option<u32>, bytes: usize) -> Result<Reserved, Denied> {
         let inner = &self.inner;
-        let total = inner.reserved.get() + bytes;
-        if total > inner.limits.budget {
-            inner.busy.set(inner.busy.get() + 1);
-            return None;
-        }
-        inner.reserved.set(total);
-        inner.peak.set(inner.peak.get().max(total));
-        Some(Reserved {
+        inner.fits(tenant, bytes, 0)?;
+        inner.count(tenant, |held| {
+            held.open += 1;
+            held.bytes += bytes;
+        });
+        inner.set_reserved(inner.reserved.get() + bytes);
+        Ok(Reserved {
             inner: Rc::clone(inner),
+            tenant,
             bytes,
         })
     }
@@ -262,6 +293,7 @@ impl Guard {
             reserved: inner.reserved.get(),
             peak: inner.peak.get(),
             busy: inner.busy.get(),
+            over_share: inner.over_share.get(),
             unanswered: inner.unanswered.get(),
             waiting: inner.waiting.borrow().len(),
             owner: inner.owner.borrow().stats(),
@@ -294,6 +326,41 @@ impl Guard {
 }
 
 impl Inner {
+    fn fits(&self, tenant: Option<u32>, more: usize, own: usize) -> Result<(), Denied> {
+        let free = self.limits.budget.saturating_sub(self.reserved.get());
+        if more > free {
+            self.busy.set(self.busy.get() + 1);
+            return Err(Denied::Full);
+        }
+        let uploads = self.uploads.borrow();
+        let held = tenant.and_then(|tenant| uploads.get(&tenant).copied());
+        let Some(held) = held.filter(|held| held.open > own) else {
+            return Ok(());
+        };
+        if more as u64 > share(free as u64, held.bytes as u64) {
+            self.over_share.set(self.over_share.get() + 1);
+            return Err(Denied::Share);
+        }
+        Ok(())
+    }
+
+    fn count(&self, tenant: Option<u32>, change: impl FnOnce(&mut Uploads)) {
+        let Some(tenant) = tenant else {
+            return;
+        };
+        let mut uploads = self.uploads.borrow_mut();
+        let held = uploads.entry(tenant).or_default();
+        change(held);
+        if held.open == 0 {
+            uploads.remove(&tenant);
+        }
+    }
+
+    fn set_reserved(&self, bytes: usize) {
+        self.reserved.set(bytes);
+        self.peak.set(self.peak.get().max(bytes));
+    }
+
     fn wait(&self, waiter: Waiter) -> u64 {
         let ticket = self.tickets.get().wrapping_add(1);
         self.tickets.set(ticket);

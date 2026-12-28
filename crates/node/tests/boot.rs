@@ -662,6 +662,7 @@ fn guard_and_webhook_metrics_follow_open_sessions() {
             "# TYPE bunzzle_guard_reserved_bytes gauge\n",
             "# TYPE bunzzle_guard_open_limit_total counter\n",
             "# TYPE bunzzle_guard_session_limit_total counter\n",
+            "# TYPE bunzzle_guard_over_share_total counter\n",
             "# TYPE bunzzle_webhook_acked_total counter\n",
             "# TYPE bunzzle_webhook_streams gauge\n",
             "# TYPE bunzzle_webhooks_disabled_gone_total counter\n",

@@ -373,7 +373,7 @@ impl<T: Transport + 'static> Session<'_, T> {
         if tx.token.is_none() {
             return Err(reply::NO_RECIPIENTS);
         }
-        let hold = self.guard.reserve(HOLD).ok_or(BUSY)?;
+        let hold = self.guard.reserve(None, HOLD).map_err(|_| BUSY)?;
         tx.body = Vec::with_capacity(KEEP);
         tx.hold = Some(hold);
         Ok(())

@@ -322,9 +322,11 @@ All tenants use the queue together. A tenant can use at most four times the memo
 - A second tenant that comes later gets 16% at first. It gets more as mail of the first tenant leaves.
 - Tenants that fill the queue at the same time and at the same speed get the same share. A faster tenant gets more.
 
+The engine shares open deliveries and the memory for uploads in the same way, on each CPU core. So one tenant with many slow receivers, or with many large uploads, leaves room for the others. A tenant with no other upload on a core can still use all the memory for uploads there.
+
 When several large tenants fill the queue one after another, little room is left for others. To keep room, give a large tenant its own limit of waiting recipients when you create it, for example `tenant create 2 1 queued=50000`.
 
-A refused sender sees `451` over SMTP. Over HTTP it sees `429` when the tenant is over its share, or `503` when the queue is full. The metrics `bunzzle_queue_memory_bytes`, `bunzzle_queue_memory_limit_bytes`, `bunzzle_queue_over_share_total` and `bunzzle_queue_full_total` show the use and the refusals.
+A refused sender sees `451` over SMTP. Over HTTP it sees `429` when the tenant is over its share, or `503` when the queue or the memory for uploads is full. The metrics `bunzzle_queue_memory_bytes`, `bunzzle_queue_memory_limit_bytes`, `bunzzle_queue_over_share_total` and `bunzzle_queue_full_total` show the use and the refusals. For uploads, see `bunzzle_guard_over_share_total` and `bunzzle_guard_memory_limit_total`.
 
 ## Delete a tenant
 

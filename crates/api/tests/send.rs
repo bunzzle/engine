@@ -996,7 +996,8 @@ fn json_messages_reserve_memory_for_their_own_size() {
     let cluster = started(5, 1);
     let nodes = cluster.nodes.clone();
     cluster.run(async move {
-        let token = prepare(&nodes).await.first;
+        let tokens = prepare(&nodes).await;
+        let token = tokens.first.clone();
         let base = data_hold(&nodes[0]);
         let budget = 2 * base + 2 * 1024 * 1024;
         let guard = guard_with(Limits {
@@ -1045,13 +1046,145 @@ fn json_messages_reserve_memory_for_their_own_size() {
         assert_eq!((reply.status, reply.code().as_str()), (503, "unavailable"));
         assert!(second.closed().await);
         let mut third = Http::plain().await;
-        third.post(&token, &text_body("x")).await.id();
+        let reply = third.post(&token, &text_body("x")).await;
+        assert_eq!((reply.status, reply.code().as_str()), (429, "rate_limited"));
+        let mut other = Http::plain().await;
+        let small = r#"{"from":"ann@example.info","to":"a@example.com","text":"x"}"#;
+        other.post(&tokens.third, small).await.id();
         http.send(right).await;
         http.reply().await.expect("reply").id();
 
         let stats = guard.stats();
-        assert_eq!((stats.reserved, stats.busy), (0, 1));
+        assert_eq!((stats.reserved, stats.busy, stats.over_share), (0, 1, 1));
         assert!(stats.peak <= budget);
+        ports.close().await;
+    });
+    cluster.stop();
+}
+
+fn held_by(node: &Node<Idle>, body: usize) -> usize {
+    let values = (body * 40).min((100 * 4 + 1024) * 320);
+    data_hold(node) + values + 2 * body
+}
+
+#[test]
+fn a_status_read_on_another_core_works_during_an_upload() {
+    let cluster = started(3, 2);
+    let nodes = cluster.nodes.clone();
+    let forwards = Mesh::new(2);
+    let owners = owners(&cluster, &forwards);
+    let ends = forwards.take(0).expect("ends");
+    let running = Rc::clone(&owners);
+    cluster.run(async move {
+        let token = prepare(&nodes).await.first;
+        let large = text_body_of(700_000);
+        let need = held_by(&nodes[0], large.len());
+        let guard = guard_with(Limits {
+            budget: need + need / 6,
+            ..Limits::default()
+        });
+        let config = ApiConfig::new("mx1.example.net".into());
+        let ports = serve_guarded(&nodes[0], 3, config, ends, &guard).await;
+        let mut http = Http::plain().await;
+        let key = owned_key(&nodes[0], "far", 1).await;
+        http.send(&keyed(&token, &key, &text_body("x"))).await;
+        let id = http.reply().await.expect("reply").id();
+
+        let request = post(&token, &large);
+        let (left, right) = request.split_at(request.len() - 1_000);
+        let mut upload = Http::plain().await;
+        upload.send(left).await;
+        until("reserved", || guard.stats().reserved >= need).await;
+        http.send(&status(&token, &id, "")).await;
+        assert_eq!(http.reply().await.expect("reply").status, 200);
+        assert_eq!(ports.0.forwarded(), 2);
+        upload.send(right).await;
+        upload.reply().await.expect("reply").id();
+        running.stop();
+        ports.close().await;
+    });
+    owners.join(&cluster.machine);
+    cluster.stop();
+}
+
+#[test]
+fn complete_uploads_are_accepted_when_another_tenant_arrives() {
+    let cluster = started(5, 1);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        let tokens = prepare(&nodes).await;
+        let small = text_body("x");
+        let need = held_by(&nodes[0], small.len());
+        let guard = guard_with(Limits {
+            budget: 10 * need,
+            ..Limits::default()
+        });
+        let forwards = Mesh::new(2);
+        let ends = forwards.take(0).expect("ends");
+        let config = ApiConfig::new("mx1.example.net".into());
+        let ports = serve_guarded(&nodes[0], 5, config, ends, &guard).await;
+        let request = post(&tokens.first, &small);
+        let (left, right) = request.split_at(request.len() - 5);
+        let mut uploads = Vec::new();
+        for n in 1..=8 {
+            let mut http = Http::plain().await;
+            http.send(left).await;
+            until("reserved", || guard.stats().reserved >= n * need).await;
+            uploads.push(http);
+        }
+        let body = r#"{"from":"ann@example.info","to":"a@example.com","text":"x"}"#;
+        let other = post(&tokens.third, body);
+        let (start, rest) = other.split_at(other.len() - 5);
+        let mut http = Http::plain().await;
+        http.send(start).await;
+        until("reserved", || guard.stats().reserved > 8 * need).await;
+        for upload in &mut uploads {
+            upload.send(right).await;
+            upload.reply().await.expect("reply").id();
+        }
+        http.send(rest).await;
+        http.reply().await.expect("reply").id();
+        assert_eq!((guard.stats().busy, guard.stats().over_share), (0, 0));
+        ports.close().await;
+    });
+    cluster.stop();
+}
+
+#[test]
+fn a_raw_upload_leaves_memory_for_other_tenants() {
+    let cluster = started(6, 1);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        let tokens = prepare(&nodes).await;
+        let guard = guard_with(Limits {
+            budget: 2 * data_hold(&nodes[0]),
+            ..Limits::default()
+        });
+        let forwards = Mesh::new(2);
+        let ends = forwards.take(0).expect("ends");
+        let config = ApiConfig::new("mx1.example.net".into());
+        let ports = serve_guarded(&nodes[0], 6, config, ends, &guard).await;
+        let upload = |token: &str, from: &str| {
+            let envelope = format!("Envelope-From: {from}\r\nEnvelope-To: a@example.com\r\n");
+            raw(token, &envelope, &message(from, "", 5_000, 6))
+        };
+        let request = upload(&tokens.first, "ann@example.org");
+        let (left, right) = request.split_at(request.len() - 1_000);
+        let mut first = Http::plain().await;
+        first.send(left).await;
+        until("reserved", || guard.stats().reserved > 0).await;
+
+        let mut second = Http::plain().await;
+        second.try_send(&request).await;
+        let reply = second.reply().await.expect("reply");
+        assert_eq!((reply.status, reply.code().as_str()), (429, "rate_limited"));
+        let mut other = Http::plain().await;
+        other.send(&upload(&tokens.third, "ann@example.info")).await;
+        other.reply().await.expect("reply").id();
+        first.send(right).await;
+        first.reply().await.expect("reply").id();
+        let stats = guard.stats();
+        assert_eq!((stats.reserved, stats.busy, stats.over_share), (0, 0, 1));
         ports.close().await;
     });
     cluster.stop();

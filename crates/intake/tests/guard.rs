@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::rc::Rc;
 use std::time::Duration;
 
-use intake::{Guard, Limits, Opened, Owner, Prefix, Refused};
+use intake::{Denied, Guard, Limits, Opened, Owner, Prefix, Refused};
 use rt::sim::{Config, Machine, SimDriver, Stalls, check};
 use rt::{Instant, Mesh, sleep};
 
@@ -250,11 +250,11 @@ fn sessions_and_memory_stay_within_the_core_limits() {
         assert!(guard.admit().is_none());
         drop(first);
         let third = guard.admit().expect("third");
-        let held = guard.reserve(60).expect("held");
-        assert!(guard.reserve(41).is_none());
-        let rest = guard.reserve(40).expect("rest");
+        let held = guard.reserve(None, 60).expect("held");
+        assert!(guard.reserve(None, 41).is_err());
+        let rest = guard.reserve(None, 40).expect("rest");
         drop(held);
-        let again = guard.reserve(60).expect("again");
+        let again = guard.reserve(None, 60).expect("again");
         let stats = guard.stats();
         assert_eq!(
             (
@@ -281,16 +281,76 @@ fn a_reservation_is_resized_within_the_budget() {
     let (machine, guards) = guards(0, limits);
     machine.block_on(0, async move {
         let guard = &guards[0];
-        let mut held = guard.reserve(30).expect("held");
-        let other = guard.reserve(40).expect("other");
-        assert!(held.resize(60));
-        assert!(!held.resize(61));
+        let mut held = guard.reserve(None, 30).expect("held");
+        let other = guard.reserve(None, 40).expect("other");
+        assert!(held.resize(60).is_ok());
+        assert!(held.resize(61).is_err());
         assert_eq!((guard.stats().reserved, guard.stats().busy), (100, 1));
-        assert!(held.resize(10));
+        assert!(held.resize(10).is_ok());
         assert_eq!((guard.stats().reserved, guard.stats().peak), (50, 100));
         drop(held);
         assert_eq!(guard.stats().reserved, 40);
         drop(other);
         assert_eq!(guard.stats().reserved, 0);
+    });
+}
+
+#[test]
+fn a_tenant_with_many_uploads_leaves_memory_for_others() {
+    let limits = Limits {
+        budget: 1_000,
+        ..Limits::default()
+    };
+    let (machine, guards) = guards(0, limits);
+    machine.block_on(0, async move {
+        let guard = &guards[0];
+        let fill = |tenant: u32| -> Vec<_> {
+            std::iter::from_fn(|| guard.reserve(Some(tenant), 10).ok()).collect()
+        };
+        let mut first = fill(1);
+        assert_eq!((first.len(), guard.stats().over_share), (80, 1));
+        assert!(first[0].resize(20).is_err());
+        assert!(first[0].resize(5).is_ok() && first[0].resize(10).is_ok());
+        let second = fill(2);
+        assert_eq!(second.len(), 16);
+        assert_eq!(guard.stats().busy, 0);
+
+        first.truncate(40);
+        let more = fill(2);
+        assert_eq!(second.len() + more.len(), 48);
+        assert_eq!(fill(1).len(), 1);
+        drop((first, second, more));
+        assert_eq!(guard.stats().reserved, 0);
+        assert_eq!(fill(2).len(), 80);
+    });
+}
+
+#[test]
+fn one_upload_may_use_all_the_memory_and_a_second_one_only_a_share() {
+    let limits = Limits {
+        budget: 1_000,
+        ..Limits::default()
+    };
+    let (machine, guards) = guards(0, limits);
+    machine.block_on(0, async move {
+        let guard = &guards[0];
+        let mut large = guard.reserve(Some(1), 100).expect("large");
+        assert!(large.resize(1_000).is_ok());
+        assert!(guard.reserve(Some(2), 1).is_err());
+        assert_eq!((guard.stats().busy, guard.stats().over_share), (1, 0));
+        assert!(large.resize(600).is_ok());
+        assert!(guard.reserve(Some(1), 201).is_err());
+        let mut small = guard.reserve(Some(1), 200).expect("in the share");
+        assert!(large.resize(601).is_err());
+        assert_eq!((guard.stats().busy, guard.stats().over_share), (1, 2));
+        assert_eq!(large.finish(801), Err(Denied::Full));
+        assert!(large.finish(800).is_ok() && large.finish(600).is_ok());
+        assert_eq!(guard.stats().reserved, 800);
+        let mut other = guard.reserve(Some(2), 10).expect("other");
+        assert!(other.resize(200).is_ok());
+        drop(large);
+        assert!(small.resize(800).is_ok());
+        assert_eq!(guard.stats().reserved, 1_000);
+        assert!(guard.reserve(None, 1).is_err());
     });
 }

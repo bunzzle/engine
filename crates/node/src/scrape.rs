@@ -102,7 +102,8 @@ catalog! {
     GuardWaiting: Gauge, "guard_waiting", "Guard asks waiting for an owner answer";
     GuardEntries: Gauge, "guard_entries", "Address entries tracked by this core";
     GuardSessionLimit: Counter, "guard_session_limit", "Sessions refused by the session limit, a cause within smtp_refused and api_refused";
-    GuardMemoryLimit: Counter, "guard_memory_limit", "Reservations refused by the memory budget, a cause within smtp_refused and api_refused";
+    GuardMemoryLimit: Counter, "guard_memory_limit", "Reservations refused by the memory budget";
+    GuardOverShare: Counter, "guard_over_share", "Uploads refused because their tenant was over its share of the memory budget";
     GuardOpenLimit: Counter, "guard_open_limit", "Connections refused by the per-address or per-tenant limit, a cause within smtp_refused and api_refused";
     GuardBanned: Counter, "guard_banned", "Connections refused from banned addresses, a cause within smtp_refused and api_refused";
     GuardUnanswered: Counter, "guard_unanswered", "Guard asks with no owner answer in time";
@@ -293,6 +294,7 @@ impl<T: Transport + 'static> Sources<'_, T> {
         );
         set(Id::GuardSessionLimit, guard.refused);
         set(Id::GuardMemoryLimit, guard.busy);
+        set(Id::GuardOverShare, guard.over_share);
         set(Id::GuardOpenLimit, guard.owner.full);
         set(Id::GuardBanned, guard.owner.banned);
         set(Id::GuardUnanswered, guard.unanswered);

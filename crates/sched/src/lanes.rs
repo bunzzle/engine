@@ -3,6 +3,8 @@ use std::ops::Range;
 
 use spool::MessageId;
 
+use crate::memory::share;
+
 pub type QueueId = u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,12 +72,21 @@ impl Queue {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Turn {
+    #[default]
+    None,
+    Ring,
+    Held,
+}
+
 #[derive(Default)]
 struct Tenant {
     due: VecDeque<QueueId>,
     queues: BTreeSet<QueueId>,
-    in_ring: bool,
+    turn: Turn,
     recipients: u64,
+    in_flight: u32,
 }
 
 pub struct Lanes {
@@ -83,6 +94,7 @@ pub struct Lanes {
     queues: BTreeMap<QueueId, Queue>,
     timers: BTreeSet<(u64, QueueId)>,
     ring: VecDeque<u32>,
+    held: BTreeSet<(u32, u32)>,
     tenants: BTreeMap<u32, Tenant>,
     seq: u64,
     active: u32,
@@ -96,6 +108,7 @@ impl Lanes {
             queues: BTreeMap::new(),
             timers: BTreeSet::new(),
             ring: VecDeque::new(),
+            held: BTreeSet::new(),
             tenants: BTreeMap::new(),
             seq: 0,
             active: 0,
@@ -170,17 +183,15 @@ impl Lanes {
             self.place(queue, now);
         }
         while self.active < self.limits.active {
-            let tenant_id = self.ring.pop_front()?;
-            let tenant = self.tenants.get_mut(&tenant_id).expect("tenant in ring");
-            tenant.in_ring = false;
+            let (tenant_id, room) = self.turn()?;
+            let tenant = self.tenants.get_mut(&tenant_id).expect("tenant in turn");
             let Some(queue) = tenant.due.pop_front() else {
                 continue;
             };
             if !tenant.due.is_empty() {
-                tenant.in_ring = true;
+                tenant.turn = Turn::Ring;
                 self.ring.push_back(tenant_id);
             }
-            let room = self.limits.active - self.active;
             let take = self.take(queue, now, room);
             self.place(queue, now);
             if let Some(take) = take {
@@ -190,12 +201,49 @@ impl Lanes {
         None
     }
 
+    fn turn(&mut self) -> Option<(u32, u32)> {
+        let free = self.limits.active - self.active;
+        if let Some(&(in_flight, tenant_id)) = self.held.first() {
+            let room = room(free, in_flight);
+            if room > 0 {
+                self.held.pop_first();
+                self.set_turn(tenant_id, Turn::None);
+                return Some((tenant_id, room));
+            }
+        }
+        while let Some(tenant_id) = self.ring.pop_front() {
+            let in_flight = self.tenants.get(&tenant_id).map_or(0, |t| t.in_flight);
+            let room = room(free, in_flight);
+            if room > 0 {
+                self.set_turn(tenant_id, Turn::None);
+                return Some((tenant_id, room));
+            }
+            self.held.insert((in_flight, tenant_id));
+            self.set_turn(tenant_id, Turn::Held);
+        }
+        None
+    }
+
+    fn set_turn(&mut self, tenant_id: u32, turn: Turn) {
+        if let Some(tenant) = self.tenants.get_mut(&tenant_id) {
+            tenant.turn = turn;
+        }
+    }
+
     pub fn done(&mut self, queue: QueueId, count: u32, now: u64) {
         self.active -= count;
         let Some(state) = self.queues.get_mut(&queue) else {
             return;
         };
         state.in_flight -= count;
+        let tenant_id = state.tenant;
+        let tenant = self.tenants.get_mut(&tenant_id).expect("tenant of queue");
+        let before = tenant.in_flight;
+        tenant.in_flight -= count;
+        if tenant.turn == Turn::Held {
+            self.held.remove(&(before, tenant_id));
+            self.held.insert((tenant.in_flight, tenant_id));
+        }
         if matches!(state.place, Place::Parked | Place::Idle) {
             self.place(queue, now);
         }
@@ -287,6 +335,7 @@ impl Lanes {
         self.recipients -= u64::from(count);
         if let Some(tenant) = self.tenants.get_mut(&state.tenant) {
             tenant.recipients -= u64::from(count);
+            tenant.in_flight += count;
         }
         Some(Take {
             queue,
@@ -313,7 +362,7 @@ impl Lanes {
                 self.queues.remove(&queue);
                 if let Some(tenant) = self.tenants.get_mut(&tenant_id) {
                     tenant.queues.remove(&queue);
-                    if tenant.queues.is_empty() && !tenant.in_ring {
+                    if tenant.queues.is_empty() && tenant.turn == Turn::None {
                         self.tenants.remove(&tenant_id);
                     }
                 }
@@ -321,8 +370,8 @@ impl Lanes {
             Place::Ring => {
                 let tenant = self.tenants.entry(tenant_id).or_default();
                 tenant.due.push_back(queue);
-                if !tenant.in_ring {
-                    tenant.in_ring = true;
+                if tenant.turn == Turn::None {
+                    tenant.turn = Turn::Ring;
                     self.ring.push_back(tenant_id);
                 }
             }
@@ -332,6 +381,10 @@ impl Lanes {
             Place::Idle | Place::Parked => {}
         }
     }
+}
+
+fn room(free: u32, in_flight: u32) -> u32 {
+    u32::try_from(share(u64::from(free), u64::from(in_flight))).unwrap_or(free)
 }
 
 fn split(ranges: &mut Vec<Range<u32>>, want: u32) -> Vec<Range<u32>> {
