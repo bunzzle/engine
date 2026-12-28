@@ -1057,8 +1057,8 @@ impl Place {
             &server,
         ];
         curl(&self.far, &args).map_err(|error| {
-            let replies = error.lines().filter(|line| line.starts_with("< "));
-            replies.last().unwrap_or(&error).to_owned()
+            let mut replies = error.lines().filter(|line| line.starts_with("< "));
+            replies.next_back().unwrap_or(&error).to_owned()
         })
     }
 
