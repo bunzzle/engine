@@ -21,6 +21,7 @@ const NEAR: &str = "11.0.1.1";
 const FAR: &str = "11.0.1.2";
 const WAIT: Duration = Duration::from_secs(60);
 const SLOW: Duration = Duration::from_secs(3);
+const LARGE: usize = 32_450_000;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -55,6 +56,7 @@ fn install() {
     place.send(&token);
     delivered(&place, &["by json", "by raw", "by smtp"], &records);
     let mut subjects = suppressions(&place, &token, &mut records);
+    uploading(&place, &token, &records, &mut subjects);
     let returns = bouncing(&place, &token, &records, &mut running, &mut subjects);
     stopping(&place, &token, &records, &mut running, &mut subjects);
     let code = backing_up(&place);
@@ -135,6 +137,77 @@ fn suppressions(
     subjects.push("after removal");
     delivered(place, &subjects, records);
     subjects
+}
+
+fn uploading(
+    place: &Place,
+    token: &str,
+    records: &[(String, String)],
+    subjects: &mut Vec<&'static str>,
+) {
+    let other = place.key("6");
+    let line = format!("{}\\n", "x".repeat(70));
+    let text = line.repeat(LARGE / line.len());
+    let body = |to: &str| {
+        format!(r#"{{"from":"ann@example.net","to":"{to}@example.com","text":"{text}"}}"#)
+    };
+    let gone = place.dir.join("mail/gone");
+    fs::write(&gone, "large").expect("gone");
+    for (name, beside) in [
+        ("large-start", ["json at the start", "smtp at the start"]),
+        ("large-end", ["json at the end", "smtp at the end"]),
+    ] {
+        let body = body(name);
+        let sent = if name == "large-start" {
+            27
+        } else {
+            body.len() - 1
+        };
+        let slow = place.upload(name, &other, &body, sent);
+        let accepted = place.json(token, "ann@example.org", "bob@example.com", beside[0]);
+        accepted.expect("accepted beside a slow upload");
+        place.smtp(token, beside[1]);
+        subjects.extend(beside);
+        delivered(place, subjects, records);
+        slow.finish(place, &body[sent..]);
+    }
+    let start = place.upload("slow", &other, &body("slow"), 27);
+    let whole = body("large-whole");
+    let large = place.upload("large-whole", &other, &whole, whole.len());
+    large.finish(place, "");
+    drop(start);
+    for name in ["large-start", "large-end", "large-whole"] {
+        let to = format!("{name}@example.com");
+        let show = || place.admin(&["suppression", "show", "6", &to]);
+        until("the refusal of a large message", || show().is_ok());
+        let removed = place.admin(&["suppression", "remove", "6", &to]);
+        removed.expect("removed");
+    }
+    fs::remove_file(&gone).expect("gone");
+    println!("messages of two tenants are accepted beside slow uploads");
+}
+
+struct Upload {
+    child: Child,
+    name: &'static str,
+}
+
+impl Upload {
+    fn finish(mut self, place: &Place, rest: &str) {
+        let next = place.dir.join("upload.next");
+        fs::write(&next, rest).expect("rest");
+        fs::rename(next, place.dir.join(self.name).with_extension("rest")).expect("rest");
+        assert!(self.child.wait().expect("upload").success());
+        let log = place.log(self.name);
+        assert!(log.contains("HTTP/1.1 200 "), "{}: {log}", self.name);
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn refused(reply: Result<String, String>, text: &str) {
@@ -430,10 +503,7 @@ fn stopping(
         "8080",
         "GET /healthz HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n",
     );
-    let log = |name: &str| {
-        let log = place.dir.join(name).with_extension("log");
-        fs::read_to_string(log).unwrap_or_default()
-    };
+    let log = |name: &str| place.log(name);
     until("the idle SMTP connection", || {
         log("idle-smtp").contains("220 ")
     });
@@ -1105,6 +1175,32 @@ impl Place {
         let mut command = inside(&self.near, ENGINE, "bash");
         command.args(["-c", &script]);
         self.logged(command, name)
+    }
+
+    fn log(&self, name: &str) -> String {
+        let log = self.dir.join(name).with_extension("log");
+        fs::read_to_string(log).unwrap_or_default()
+    }
+
+    fn upload(&self, name: &'static str, token: &str, body: &str, sent: usize) -> Upload {
+        let head = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+             Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let first = self.path(&format!("{name}.first"));
+        fs::write(&first, head + &body[..sent]).expect("first");
+        let rest = self.path(&format!("{name}.rest"));
+        let script = format!(
+            "exec 3<>/dev/tcp/127.0.0.1/8080; cat {first} >&3; echo sent; \
+             until [ -e {rest} ]; do sleep 0.1; done; cat {rest} >&3; exec timeout 60 cat <&3"
+        );
+        let mut command = inside(&self.near, ENGINE, "bash");
+        command.args(["-c", &script]);
+        let child = self.logged(command, name);
+        until("the upload", || self.log(name).contains("sent"));
+        Upload { child, name }
     }
 
     fn json(&self, token: &str, from: &str, to: &str, subject: &str) -> Result<String, String> {

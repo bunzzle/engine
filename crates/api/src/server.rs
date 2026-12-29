@@ -18,7 +18,7 @@ use tls::Acceptor;
 
 use crate::events;
 use crate::forward::{Ahead, Back, Forwarder, Inbound, Link, Open, Remote};
-use crate::handler::{Handler, Source, chunk, key, ok, refusal};
+use crate::handler::{Handler, Source, chunk, denied, key, ok, refusal};
 use crate::message::{self, PREFIX};
 use crate::problem::Problem;
 use crate::search;
@@ -449,9 +449,12 @@ impl<T: Transport + 'static> Session<'_, T> {
     async fn forward(&mut self, owner: u16, open: Open) -> Result<Response, Stop> {
         let context = self.context;
         let size = usize::try_from(chunk(&context.node)).unwrap_or(usize::MAX);
-        let Ok(_hold) = context.guard.reserve(None, size.saturating_mul(2)) else {
-            return Err(Problem::unavailable().close().into());
-        };
+        let empty = matches!(open.request.body, Framing::None | Framing::Length(0));
+        let sender = (!empty).then_some(open.grant.tenant);
+        let _hold = context
+            .guard
+            .reserve(sender, size.saturating_mul(2))
+            .map_err(|reason| denied(reason).close())?;
         let request = open.request.clone();
         let wait = context.guard.limits().ask;
         let mut link = context.forward.open(owner, open);
