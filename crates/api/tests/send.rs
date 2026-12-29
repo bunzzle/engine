@@ -89,7 +89,7 @@ impl Transport for Idle {
                 }
             }
         }
-        let header = prepared.header().to_vec();
+        let header = prepared.header().expect("signed").to_vec();
         let count = verified(&header, &hash.finish(), &seen.publics.borrow());
         seen.headers
             .borrow_mut()

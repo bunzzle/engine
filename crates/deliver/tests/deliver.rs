@@ -13,8 +13,8 @@ use common::{Script, Seen, Zone, policy, policy_server, serve, serve_policy};
 use control::{Created, KeyError, KeySource, Leases, Object, Pool, Ready, State, Tenant};
 use crypto::{BatchKey, DkimAlg, Secret, TenantKeys, Wrap, day_public, open_batch, seal_batch};
 use deliver::{
-    Applied, Applies, Cidr, Deliver, Detail, EightBit, Local, Message, Outcome, OwnStats, Remote,
-    ResultType, Settings, Site, Taken, Warmup, limits,
+    Applied, Applies, Cidr, Deliver, Detail, EightBit, Header, Local, Message, Outcome, OwnStats,
+    Remote, ResultType, Settings, Site, Taken, Warmup, limits,
 };
 use dns::{Found, Name, Record, Type};
 use rt::sim::{Config, SimDriver};
@@ -257,13 +257,13 @@ async fn send<L: Local>(
     let message = Message {
         envelope,
         recipients: &recipients,
-        header: HEADER,
+        header: Header::Signed(HEADER),
         body: &mut body,
-        size: 100,
+        body_size: 98 - HEADER.len() as u64,
         begin: &|| true,
         gone: &|| false,
     };
-    deliver.deliver(destination, message).await
+    deliver.deliver(destination, message).await.expect("signed")
 }
 
 async fn simple<L: Local>(deliver: &Deliver<Zone, L>, domain: &str) -> Vec<Outcome> {
@@ -700,14 +700,17 @@ fn a_message_of_a_gone_tenant_is_never_ended() {
             let message = Message {
                 envelope: &envelope(),
                 recipients: &[(0, recipient)],
-                header: HEADER,
+                header: Header::Signed(HEADER),
                 body: &mut body,
-                size: 100,
+                body_size: 98 - HEADER.len() as u64,
                 begin: &|| true,
                 gone: &|| true,
             };
             let destination = destination("example.com");
-            let outcomes = deliver.deliver(&destination, message).await;
+            let outcomes = deliver
+                .deliver(&destination, message)
+                .await
+                .expect("signed");
             sleep(Duration::from_secs(60)).await;
             (outcomes, seen)
         });
