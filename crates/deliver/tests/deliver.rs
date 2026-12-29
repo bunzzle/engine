@@ -1053,24 +1053,50 @@ fn a_cut_delivery_hands_its_connection_to_the_next_one() {
     });
 }
 
+async fn two_domains(connect_rate: Option<u32>) -> (Duration, Duration, [u32; 3]) {
+    let zone = one_mx(MX1);
+    zone.set("example.net", Type::Mx, mx(&[(10, "mx.example.com")]));
+    let mut script = slow_receiver(1_000);
+    script.quit_wait = Duration::from_secs(1);
+    let seen = serve(MX1, script);
+    let sites = vec![site_rule(None, connect_rate, None)];
+    let (leases, _) = limits(Mesh::new(1).take(0).expect("ends"), 1, &sites, &[], [7; 16]);
+    let mut settings = settings();
+    settings.sites = sites;
+    let deliver = Rc::new(limited(zone, settings, Some(leases)));
+    let start = now();
+    let other = Rc::clone(&deliver);
+    let first = spawn(async move {
+        let first = simple(&other, "example.com").await;
+        assert_eq!(answers(&first), [Answer::Delivered]);
+        now().saturating_duration_since(start)
+    });
+    sleep(Duration::from_millis(500)).await;
+    let second = simple(&deliver, "example.net").await;
+    let took = now().saturating_duration_since(start);
+    let first = first.await;
+    let seen = seen.borrow();
+    let pooled = u32::try_from(deliver.pooled()).expect("count");
+    let delivered = u32::from(answers(&second) == [Answer::Delivered]);
+    assert_eq!(seen.most_open, 1);
+    (first, took, [delivered, seen.connections, pooled])
+}
+
 #[test]
 fn a_connection_without_more_mail_makes_room_for_another_domain() {
     run(async {
-        let zone = one_mx(MX1);
-        zone.set("example.net", Type::Mx, mx(&[(10, "mx.example.com")]));
-        let seen = serve(MX1, slow_receiver(1_000));
-        let (leases, _) = limits(Mesh::new(1).take(0).expect("ends"), 1, &[], &[], [7; 16]);
-        let deliver = Rc::new(limited(zone, settings(), Some(leases)));
-        let start = now();
-        let other = Rc::clone(&deliver);
-        let first = spawn(async move { simple(&other, "example.com").await });
-        sleep(Duration::from_millis(500)).await;
-        let second = simple(&deliver, "example.net").await;
-        let took = now().saturating_duration_since(start);
-        assert_eq!(answers(&second), [Answer::Delivered]);
-        assert_eq!(answers(&first.await), [Answer::Delivered]);
-        assert!(took < Duration::from_secs(4), "{took:?}");
-        assert_eq!((seen.borrow().connections, deliver.pooled()), (2, 1));
+        let (first, second, seen) = two_domains(None).await;
+        assert!(first < Duration::from_millis(1900), "{first:?}");
+        assert!(second < Duration::from_millis(4500), "{second:?}");
+        assert_eq!(seen, [1, 2, 1]);
+    });
+}
+
+#[test]
+fn a_connection_stays_when_the_others_wait_for_the_connect_rate() {
+    run(async {
+        let (_, _, seen) = two_domains(Some(1)).await;
+        assert_eq!(seen, [0, 1, 1]);
     });
 }
 

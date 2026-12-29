@@ -67,8 +67,10 @@ impl Lines {
         self.0.borrow().turns.len()
     }
 
-    pub(crate) fn waits(&self, remote: &Remote) -> bool {
-        self.0.borrow().sites.contains_key(remote)
+    pub(crate) fn others(&self, remote: &Remote, key: &Key) -> bool {
+        let book = self.0.borrow();
+        let same = book.links.get(key);
+        book.sites.contains_key(remote) && same.is_none_or(|same| same.waiting.is_empty())
     }
 
     pub(crate) fn freed(&self) -> Freed {

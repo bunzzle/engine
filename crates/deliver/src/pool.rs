@@ -222,14 +222,13 @@ impl Pool {
     }
 
     pub(crate) async fn pass(&self, key: Key, remote: &Remote, link: Link) {
-        let Some(link) = self.lines.offer(&key, link) else {
-            return;
-        };
-        if self.lines.waits(remote) {
-            link.conn.quit().await;
-        } else {
-            self.keep(key, link).await;
+        if !self.lines.others(remote, &key) {
+            return self.park(key, link).await;
         }
+        drop(spawn(async move {
+            let link = link;
+            link.conn.quit().await;
+        }));
     }
 
     pub(crate) async fn park(&self, key: Key, link: Link) {

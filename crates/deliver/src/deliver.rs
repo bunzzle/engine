@@ -989,7 +989,11 @@ impl<D: Dns, L: Local> Deliver<D, L> {
             .and_then(|rule| rule.reuse)
             .unwrap_or(self.settings.reuse);
         if finished && transaction.reusable() && !closing && link.used < reuse {
-            self.pool.pass(key.clone(), remote, link).await;
+            if rule.is_some_and(|rule| rule.connect_rate.is_some()) {
+                self.pool.park(key.clone(), link).await;
+            } else {
+                self.pool.pass(key.clone(), remote, link).await;
+            }
         } else if finished && !closing {
             link.conn.quit().await;
         }
