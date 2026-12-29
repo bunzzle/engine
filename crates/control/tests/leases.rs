@@ -9,7 +9,7 @@ use control::{
     limit_core,
 };
 use rt::sim::{Config, Machine, SimDriver, Stalls, check};
-use rt::{Instant, JoinHandle, Mesh, Runtime, sleep, spawn};
+use rt::{Instant, JoinHandle, Mesh, Runtime, sleep, spawn, timeout};
 
 const CORES: u16 = 4;
 const SHARDS: u32 = 8;
@@ -503,6 +503,57 @@ fn waits_as_long_as_asked() {
         freeing.await;
         leases.close();
         done.await;
+    });
+}
+
+#[test]
+fn a_last_token_that_comes_back_is_used_again_until_it_ends() {
+    with_single(async |leases| {
+        let taken = leases.take_token(&SLOW).await.expect("token");
+        leases.give_back(&SLOW, taken);
+        let again = leases.take_token_within(&SLOW, Duration::ZERO).await;
+        assert_eq!(again.expect("the same token"), taken);
+        sleep(LIFETIME).await;
+        leases.give_back(&SLOW, taken);
+        let late = leases.take_token_within(&SLOW, Duration::ZERO).await;
+        assert!(matches!(late, Err(Error::Busy)), "{late:?}");
+    });
+}
+
+#[test]
+fn a_long_wait_keeps_one_entry_for_each_waiter() {
+    with_single(async |leases| {
+        for _ in 0..LIMIT {
+            leases.take(&QUEUED).await.expect("slot");
+        }
+        for _ in 0..10 {
+            let leases = leases.clone();
+            drop(spawn(async move {
+                let wait = leases.take_within(&QUEUED, Duration::from_mins(5));
+                assert!(matches!(wait.await, Err(Error::Busy)));
+            }));
+        }
+        for _ in 0..4 {
+            sleep(Duration::from_mins(1)).await;
+            assert_eq!(leases.waiting(&QUEUED), 10);
+        }
+        sleep(Duration::from_mins(2)).await;
+        assert_eq!(leases.waiting(&QUEUED), 0);
+    });
+}
+
+#[test]
+fn a_wait_that_is_cut_leaves_no_entry() {
+    with_single(async |leases| {
+        for _ in 0..LIMIT {
+            leases.take(&QUEUED).await.expect("slot");
+        }
+        let wait = leases.take_within(&QUEUED, Duration::from_mins(5));
+        let cut = timeout(Duration::from_secs(1), wait).await;
+        assert!(cut.is_err());
+        assert_eq!(leases.waiting(&QUEUED), 0);
+        leases.free(&QUEUED, 1);
+        assert!(leases.take(&QUEUED).await.is_ok());
     });
 }
 

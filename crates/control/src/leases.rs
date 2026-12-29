@@ -200,7 +200,7 @@ struct Lease {
     blocked: bool,
     owe: u64,
     touched: Instant,
-    waiters: Vec<Sender<()>>,
+    waiters: BTreeMap<u64, Sender<()>>,
 }
 
 impl Lease {
@@ -218,7 +218,7 @@ impl Lease {
             blocked: false,
             owe: 0,
             touched: now,
-            waiters: Vec::new(),
+            waiters: BTreeMap::new(),
         }
     }
 
@@ -523,10 +523,25 @@ struct Inner<K> {
     dead: RefCell<BTreeMap<(IpAddr, IpAddr), Instant>>,
     opened: Cell<u16>,
     opening: Notify,
+    tickets: Cell<u64>,
 }
 
 pub struct Leases<K> {
     inner: Rc<Inner<K>>,
+}
+
+struct Waiter<'a, K: Ord> {
+    leases: &'a Leases<K>,
+    key: &'a K,
+    ticket: u64,
+}
+
+impl<K: Ord> Drop for Waiter<'_, K> {
+    fn drop(&mut self) {
+        if let Some(lease) = self.leases.inner.leases.borrow_mut().get_mut(self.key) {
+            lease.waiters.remove(&self.ticket);
+        }
+    }
 }
 
 impl<K> Clone for Leases<K> {
@@ -557,6 +572,7 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
             dead: RefCell::new(BTreeMap::new()),
             opened: Cell::new(0),
             opening: Notify::default(),
+            tickets: Cell::new(0),
         });
         let leases = Self { inner };
         let handler = leases.clone();
@@ -750,6 +766,12 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
     async fn take_as(&self, key: &K, wait: Duration, slot: bool) -> Result<Taken, Error> {
         let limits = (self.inner.limits)(key).ok_or(Error::Invalid("key"))?;
         let deadline = rt::now() + wait;
+        let waiter = Waiter {
+            leases: self,
+            key,
+            ticket: self.inner.tickets.get(),
+        };
+        self.inner.tickets.set(waiter.ticket + 1);
         loop {
             if self.blocked(key) {
                 return Err(Error::Blocked);
@@ -763,7 +785,7 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
             let until = {
                 let mut leases = self.inner.leases.borrow_mut();
                 let lease = leases.get_mut(key).expect("lease made by try_take");
-                lease.waiters.push(wake);
+                lease.waiters.insert(waiter.ticket, wake);
                 lease.wake_at(now).map_or(deadline, |at| at.min(deadline))
             };
             let wait = until.saturating_duration_since(now);
@@ -781,10 +803,12 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
             let Some(lease) = leases.get_mut(key) else {
                 return;
             };
-            if let Some(until) = taken.token
-                && let Some(batch) = lease.batches.iter_mut().find(|b| b.0 == until)
-            {
-                batch.1 += 1;
+            if let Some(until) = taken.token.filter(|until| *until > rt::now()) {
+                let at = lease.batches.partition_point(|b| b.0 < until);
+                match lease.batches.get_mut(at) {
+                    Some(batch) if batch.0 == until => batch.1 += 1,
+                    _ => lease.batches.insert(at, (until, 1)),
+                }
             }
         }
         if taken.slot {
@@ -830,6 +854,11 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
 
     pub fn granted(&self, key: &K) -> u64 {
         self.inner.owned.borrow().get(key).map_or(0, |o| o.granted)
+    }
+
+    pub fn waiting(&self, key: &K) -> usize {
+        let leases = self.inner.leases.borrow();
+        leases.get(key).map_or(0, |l| l.waiters.len())
     }
 
     pub fn stats(&self) -> LeaseStats {
@@ -1132,7 +1161,7 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
         if back > 0 {
             self.give_slots(key, back);
         }
-        for wake in waiters {
+        for wake in waiters.into_values() {
             let _ = wake.send(());
         }
     }
@@ -1261,7 +1290,7 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
             }
             std::mem::take(&mut lease.waiters)
         };
-        for wake in waiters {
+        for wake in waiters.into_values() {
             let _ = wake.send(());
         }
     }
