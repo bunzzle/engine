@@ -11,7 +11,7 @@ use keys::{
     Server, Settings, Vault, set_recovery,
 };
 use rt::sim::{Config, SimDriver};
-use rt::{Buf, Instant, Runtime, TcpListener, TcpStream, UnixListener, sleep, spawn};
+use rt::{Buf, Instant, JoinHandle, Runtime, TcpListener, TcpStream, UnixListener, sleep, spawn};
 
 const DIR: &str = "/keys";
 const DAY: u32 = 20_833;
@@ -1935,32 +1935,59 @@ fn signs_over_the_queue_bound_are_busy() {
     });
 }
 
+fn many_signs(client: &Rc<Client>) -> Vec<JoinHandle<Answer>> {
+    (0..20u8)
+        .map(|n| {
+            let client = Rc::clone(client);
+            let digest = [n; 32];
+            spawn(async move {
+                let request = sign(1, 1, DkimAlg::Ed25519Sha256, digest);
+                client.call(&request).await.expect("sign")
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn keys_are_made_and_loaded_while_signs_fill_their_limit() {
+    let ed = DkimAlg::Ed25519Sha256;
     let driver = Rc::new(SimDriver::new(27, quiet()));
-    run(&driver, async {
+    let blobs = run(&driver, async move {
         let server = start(Settings::default()).await;
         let client = Rc::new(client().await);
         created(&client, 1).await;
-        let ed = DkimAlg::Ed25519Sha256;
-        made(client.call(&dkim_new(1, 1, ed)).await.expect("new"));
+        let (_, first) = made(client.call(&dkim_new(1, 1, ed)).await.expect("new"));
+        let mut blobs = vec![first];
         for key in 2..10u32 {
-            let signs: Vec<_> = (0..20u8)
-                .map(|n| {
-                    let client = Rc::clone(&client);
-                    spawn(async move { client.call(&sign(1, 1, ed, [n; 32])).await })
-                })
-                .collect();
+            let signs = many_signs(&client);
             let making = Rc::clone(&client);
             let new = spawn(async move { making.call(&dkim_new(1, key, ed)).await });
-            made(new.await.expect("new"));
+            blobs.push(made(new.await.expect("new")).1);
             for signed in signs {
-                drop(signed.await.expect("sign"));
+                drop(signed.await);
             }
         }
         assert!(server.stats().dkim_busy > 0);
         let answer = client.call(&Request::Signing).await.expect("signing");
         assert!(matches!(answer, Answer::Signing { places: 4 }));
+        sleep(Duration::from_secs(2)).await;
+        blobs
+    });
+    let driver = Rc::new(SimDriver::with_disk(28, quiet(), driver.crash()));
+    run(&driver, async move {
+        let server = restarted().await;
+        let client = Rc::new(client().await);
+        for (key, blob) in (1..).zip(blobs) {
+            let busy = server.stats().dkim_busy;
+            let signs = many_signs(&client);
+            let loading = Rc::clone(&client);
+            let loaded = spawn(async move { loading.call(&load(1, key, ed, &blob)).await });
+            assert!(done(&loaded.await.expect("load")), "key {key}");
+            for signed in signs {
+                drop(signed.await);
+            }
+            assert!(key == 1 || server.stats().dkim_busy > busy);
+        }
     });
 }
 

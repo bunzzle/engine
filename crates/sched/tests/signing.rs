@@ -374,6 +374,33 @@ fn a_busy_key_server_is_asked_again_soon() {
 }
 
 #[test]
+fn a_key_server_that_stays_busy_does_not_hold_mail_past_the_limit() {
+    signing_test(2, (4, 0), JOB, async |signer, nodes| {
+        let mut ids = accept_many(&nodes[0], 1, 6).await;
+        ids.extend(accept_many(&nodes[1], 2, 6).await);
+        let accepted = now();
+        sleep(SIGNING_WAIT.saturating_sub(Duration::from_secs(1))).await;
+        assert!(signer.waits.borrow().is_empty());
+        while signer.waits.borrow().len() < ids.len() {
+            sleep(Duration::from_millis(10)).await;
+            let waited = now().saturating_duration_since(accepted);
+            assert!(
+                waited < SIGNING_WAIT + Duration::from_secs(1),
+                "waited {waited:?}"
+            );
+        }
+        for &wait in &*signer.waits.borrow() {
+            assert!((5_000..7_500).contains(&wait), "again after {wait}");
+        }
+        let stats = nodes[0].sched().signing_stats();
+        assert_eq!((stats.held, stats.waiting, stats.given_up), (0, 0, 12));
+        assert!(signer.sent.borrow().is_empty());
+        assert_eq!(nodes[0].spool().messages_of(1).len(), 6);
+        assert_eq!(nodes[1].spool().messages_of(2).len(), 6);
+    });
+}
+
+#[test]
 fn a_wait_for_a_signature_ends_after_its_limit() {
     signing_test(1, (1, 1), JOB, async |signer, nodes| {
         signer.job.set(Duration::from_secs(25));

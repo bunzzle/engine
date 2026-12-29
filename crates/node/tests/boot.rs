@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -823,6 +823,85 @@ fn queue_memory_is_reported_by_one_core_only() {
         expected[0] = 1 << 30;
         assert_eq!(values("bunzzle_queue_memory_limit_bytes{"), expected);
     });
+    stopped(&driver, node);
+}
+
+struct Held {
+    waiting: Arc<AtomicUsize>,
+    go: Arc<AtomicBool>,
+}
+
+impl Transport for Held {
+    async fn send(&self, attempt: Attempt) -> Vec<Answered> {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        while !self.go.load(Ordering::Relaxed) {
+            sleep(Duration::from_millis(1)).await;
+        }
+        match attempt.outgoing.prepare().await {
+            Ok(_) => Vec::new(),
+            Err(fault) => fault.answers(&attempt.recipients),
+        }
+    }
+}
+
+#[test]
+fn signing_is_reported_by_one_core_only() {
+    const MESSAGES: usize = 12;
+    let values = |text: &str| {
+        ["places", "waiting", "waited_total", "given_up_total"].map(|name| {
+            let name = format!("bunzzle_signing_{name}{{");
+            let lines = text.lines().filter(|line| line.starts_with(&name));
+            lines
+                .map(|line| line.rsplit(' ').next().expect("value"))
+                .map(|value| value.parse().expect("number"))
+                .collect::<Vec<usize>>()
+        })
+    };
+    let on_first = |value| {
+        let mut cores = vec![0; usize::from(CORES)];
+        cores[0] = value;
+        cores
+    };
+    let get = "GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let driver = created(50);
+    let (waiting, go) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
+    let held = (Arc::clone(&waiting), Arc::clone(&go));
+    let extra = format!("[admin]\nsocket = \"{ADMIN}\"\n");
+    let node = booted_with(&driver, config_with(7, &extra), CORES, move || Held {
+        waiting: Arc::clone(&held.0),
+        go: Arc::clone(&held.1),
+    });
+    let idle = node.machine.block_on(0, async move {
+        drop(serving().await);
+        let zone = dns_up().await;
+        let pool = admin::PoolSpec {
+            id: 1,
+            addresses: vec![("192.0.2.1".parse().expect("ip"), 1)],
+        };
+        let made = ask(admin::Request::PoolSet(pool)).await;
+        assert_eq!(made.0, admin::Code::Ok);
+        let secret = sender(&zone, 5, "example.org").await;
+        for n in 0..MESSAGES {
+            let reply = post(&secret, "ann@example.org", &[format!("a@held{n}.example")]).await;
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        }
+        while waiting.load(Ordering::Relaxed) < MESSAGES {
+            sleep(Duration::from_millis(1)).await;
+        }
+        sleep(Duration::from_secs(2)).await;
+        scrape(get).await
+    });
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    assert_eq!(values(&idle), [3 * threads, 0, 0, 0].map(on_first));
+    node.machine.pause(0, Duration::from_secs(5));
+    go.store(true, Ordering::Relaxed);
+    let full = node.machine.block_on(1, async move {
+        sleep(Duration::from_millis(1_500)).await;
+        scrape(get).await
+    });
+    let waiting = values(&full)[1][0];
+    assert!((1..=MESSAGES - 4).contains(&waiting), "{waiting} waiting");
+    assert_eq!(values(&full), [4, waiting, waiting, 0].map(on_first));
     stopped(&driver, node);
 }
 
