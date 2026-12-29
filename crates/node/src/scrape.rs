@@ -11,7 +11,7 @@ use http::{Event, Limits, Phase, Request, Response, Server, Status};
 use intake::{Conn, End, Guard, Listener, Reports};
 use metrics::{Board, Def, Kind, Slab, negotiate};
 use rt::{Instant, JoinHandle, Notify, TcpListener, now, sleep, spawn, timeout, wall_ms};
-use sched::{Keyring, Node, Transport};
+use sched::{Keyring, Node, SigningStats, Transport};
 
 use crate::Metrics;
 
@@ -216,6 +216,15 @@ impl Mx<'_> {
     }
 }
 
+fn write_signing(signing: SigningStats, slab: &Slab) {
+    let set = |id: Id, value: u64| slab.set(id as usize, value);
+    let wide = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+    set(Id::SigningPlaces, wide(signing.places));
+    set(Id::SigningWaiting, wide(signing.waiting));
+    set(Id::SigningWaited, signing.waited);
+    set(Id::SigningGivenUp, signing.given_up);
+}
+
 impl<T: Transport + 'static> Sources<'_, T> {
     fn write_memory(&self, slab: &Slab) {
         let set = |id: Id, value: u64| slab.set(id as usize, value);
@@ -224,16 +233,6 @@ impl<T: Transport + 'static> Sources<'_, T> {
         set(Id::QueueMemoryLimit, memory.limit);
         set(Id::QueueOverShare, memory.over_share);
         set(Id::QueueFull, memory.full);
-    }
-
-    fn write_signing(&self, slab: &Slab) {
-        let set = |id: Id, value: u64| slab.set(id as usize, value);
-        let wide = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
-        let signing = self.node.sched().signing_stats();
-        set(Id::SigningPlaces, wide(signing.places));
-        set(Id::SigningWaiting, wide(signing.waiting));
-        set(Id::SigningWaited, signing.waited);
-        set(Id::SigningGivenUp, signing.given_up);
     }
 
     fn write(&self, slab: &Slab) {
@@ -415,7 +414,7 @@ async fn publish<T: Transport + 'static>(
         sources.write(slab);
         if core == 0 {
             sources.write_memory(slab);
-            sources.write_signing(slab);
+            write_signing(sources.node.sched().signing_stats(), slab);
         }
         sources.write_tenants(board, core);
         slab.publish(wall_ms());
@@ -632,4 +631,30 @@ fn answer(scrape: &Scrape, request: &Request) -> Response {
     Response::new(Status::OK)
         .body(format.content_type(), text.into_bytes())
         .unwrap_or_else(|_| Response::new(Status::INTERNAL))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_numbers_are_written_under_their_names() {
+        let slab = Slab::new(CATALOG).expect("catalog");
+        let signing = SigningStats {
+            places: 1,
+            held: 2,
+            waiting: 3,
+            waited: 4,
+            given_up: 5,
+        };
+        write_signing(signing, &slab);
+        let value = |name| {
+            let index = CATALOG.iter().position(|def| def.name == name);
+            slab.get(index.expect("name"))
+        };
+        assert_eq!(value("signing_places"), Some(1));
+        assert_eq!(value("signing_waiting"), Some(3));
+        assert_eq!(value("signing_waited"), Some(4));
+        assert_eq!(value("signing_given_up"), Some(5));
+    }
 }

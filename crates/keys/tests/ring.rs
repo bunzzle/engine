@@ -2183,9 +2183,13 @@ fn a_ring_asks_for_the_signing_limit_again_after_a_reconnect() {
 
         network.set_reachable(at(1).ip(), false);
         network.reset_connection(at(1));
-        while ring.open(4, 1).await.is_err() {
-            sleep(Duration::from_millis(100)).await;
-        }
+        rt::timeout(Duration::from_secs(30), async {
+            while ring.open(4, 1).await.is_err() {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("connected again");
         sleep(Duration::from_millis(100)).await;
         assert_eq!(ring.signing_places(), Some(4));
     });
