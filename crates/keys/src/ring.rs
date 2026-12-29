@@ -365,6 +365,7 @@ struct Inner {
     refreshed: RefCell<HashMap<(u32, u32), Instant>>,
     gone: RefCell<HashMap<u32, u32>>,
     settling: Cell<bool>,
+    signing: Cell<Option<usize>>,
     stats: Cell<RingStats>,
 }
 
@@ -441,6 +442,7 @@ impl Ring {
                 refreshed: RefCell::new(HashMap::new()),
                 gone: RefCell::new(HashMap::new()),
                 settling: Cell::new(false),
+                signing: Cell::new(None),
                 stats: Cell::new(RingStats::default()),
             }),
         }
@@ -1209,6 +1211,10 @@ impl Ring {
         self.live(tenant, generation)
     }
 
+    pub fn signing_places(&self) -> Option<usize> {
+        self.inner.signing.get()
+    }
+
     pub async fn sign(
         &self,
         tenant: u32,
@@ -1473,6 +1479,7 @@ impl Ring {
         let next = match &connected {
             Ok(client) => {
                 self.count(|s| s.connects += 1);
+                self.ask_signing(client);
                 Link::Up(Rc::clone(client))
             }
             Err(_) => Link::Down {
@@ -1483,6 +1490,17 @@ impl Ring {
         *self.inner.link.borrow_mut() = next;
         drop(pending);
         connected
+    }
+
+    fn ask_signing(&self, client: &Rc<Client>) {
+        let (ring, client) = (self.clone(), Rc::clone(client));
+        rt::spawn(async move {
+            let deadline = ring.inner.settings.deadline;
+            let answer = client.call_within(&Request::Signing, deadline).await;
+            if let Ok(Answer::Signing { places }) = answer {
+                ring.inner.signing.set(usize::try_from(places).ok());
+            }
+        });
     }
 
     async fn join(&self) -> Result<Rc<Client>, Error> {

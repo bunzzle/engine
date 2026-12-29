@@ -19,6 +19,7 @@ use crate::pause::{NoteEnds, Pause, Unsaved};
 use crate::policy::{Answer, BACKOFF, Kind, clamp, delay};
 use crate::sealing::{Keys, Unsealable};
 use crate::sign::{Outgoing, Signing, expiry_events};
+use crate::signing::{SigningPlaces, SigningStats};
 use crate::start::Node;
 use crate::status::{HookReport, REPORT_CHUNK, Reports};
 use crate::transport::{Answered, Attempt, Bounced, Claimed, Destination, Transport};
@@ -212,6 +213,7 @@ struct Inner<T> {
     next_attempt: Cell<u64>,
     report_errors: Cell<ReportErrors>,
     unsaved: Unsaved,
+    places: SigningPlaces,
     refused: Cell<u64>,
     unreadable: Cell<u64>,
     unrouted: Cell<u64>,
@@ -303,6 +305,7 @@ impl<T: Transport + 'static> Sched<T> {
             next_attempt: Cell::new(0),
             report_errors: Cell::new(ReportErrors::default()),
             unsaved: ends.unsaved,
+            places: ends.signing,
             refused: Cell::new(0),
             unreadable: Cell::new(0),
             unrouted: Cell::new(0),
@@ -438,6 +441,10 @@ impl<T: Transport + 'static> Sched<T> {
         self.inner.signing.get().map_or(0, |s| s.unsigned())
     }
 
+    pub fn signing_stats(&self) -> SigningStats {
+        self.inner.places.stats()
+    }
+
     pub fn signed_cached(&self) -> usize {
         self.inner.signing.get().map_or(0, |s| s.cached())
     }
@@ -451,10 +458,11 @@ impl<T: Transport + 'static> Sched<T> {
     pub fn use_table(&self, table: Rc<RefCell<Table>>) {
         let _ = self.inner.table.set(Rc::clone(&table));
         if let Some(keys) = self.inner.keys.get() {
-            let _ = self
-                .inner
-                .signing
-                .set(Rc::new(Signing::new(Rc::clone(keys), table)));
+            let _ = self.inner.signing.set(Rc::new(Signing::new(
+                Rc::clone(keys),
+                table,
+                self.inner.places.clone(),
+            )));
         }
     }
 
