@@ -1499,6 +1499,41 @@ fn abuse_limits_refuse_at_connect_auth_and_data() {
 }
 
 #[test]
+fn a_tenant_with_an_open_upload_leaves_memory_for_others() {
+    let driver = Rc::new(SimDriver::with_disk(4, Config::default(), created(4)));
+    let cluster = started(&driver, 1).expect("start");
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        let tokens = prepare(&nodes).await;
+        let guard = guard(Limits {
+            budget: 2 * data_hold(&nodes[0]),
+            ..Limits::default()
+        });
+        let config = SessionConfig::new("mx1.example.net".into());
+        let listening = listen_with(&nodes[0], 4, config, guard.clone()).await;
+        let tls = client_config(simulated(104));
+        let mut clients = Vec::new();
+        for (token, from, answer) in [
+            (&tokens.first, "bounce@example.org", "354 "),
+            (&tokens.first, "bounce@example.org", "451 4.3.2 System busy"),
+            (&tokens.second, "bounce@example.net", "354 "),
+        ] {
+            let mut client = Smtp::connect(SUBMIT, &tls).await;
+            assert!(client.login(token).await.starts_with("235 "));
+            client.transaction(from, &["x@example.com"]).await;
+            let reply = client.command("DATA").await;
+            assert!(reply.starts_with(answer), "{reply}");
+            clients.push(client);
+        }
+        assert_eq!((guard.stats().busy, guard.stats().over_share), (0, 1));
+        drop(clients);
+        listening.close().await;
+        assert_eq!(guard.stats().reserved, 0);
+    });
+    cluster.stop();
+}
+
+#[test]
 fn a_full_queue_answers_451_and_keeps_the_accepted_recipients() {
     check(0..2, |seed| {
         let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));

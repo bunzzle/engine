@@ -2,7 +2,8 @@ use control::Grant;
 use crypto::{Ids, Sha256};
 use http::{Framing, Request, Response, Status};
 use intake::{
-    Envelope, Failure, Fault, Origin, Required, Reserved, Submission, data_hold, message_limit,
+    Denied, Envelope, Failure, Fault, Origin, Required, Reserved, Submission, data_hold,
+    message_limit,
 };
 use sched::{Begun, Draft, Node, Refusal, Ticket, Transport, domain_of};
 use smtp::{Decoder, Fault as LineFault};
@@ -145,20 +146,22 @@ impl<T: Transport + 'static, S: Source> Handler<'_, T, S> {
 
     fn hold(&self, bytes: usize) -> Result<Reserved, Problem> {
         let guard = &self.context.guard;
-        if bytes > guard.limits().budget {
-            return Err(Problem::too_large());
-        }
-        guard.reserve(bytes).ok_or_else(Problem::unavailable)
+        self.within(bytes)?;
+        guard
+            .reserve(Some(self.grant.tenant), bytes)
+            .map_err(denied)
     }
 
-    fn resize(&self, hold: &mut Reserved, bytes: usize) -> Result<(), Problem> {
+    fn within(&self, bytes: usize) -> Result<(), Problem> {
         if bytes > self.context.guard.limits().budget {
             return Err(Problem::too_large());
         }
-        if !hold.resize(bytes) {
-            return Err(Problem::unavailable());
-        }
         Ok(())
+    }
+
+    fn resize(&self, hold: &mut Reserved, bytes: usize) -> Result<(), Problem> {
+        self.within(bytes)?;
+        hold.resize(bytes).map_err(denied)
     }
 
     async fn submit(
@@ -179,7 +182,9 @@ impl<T: Transport + 'static, S: Source> Handler<'_, T, S> {
         if size as u64 > limit {
             return Err(Problem::too_large().into());
         }
-        self.resize(&mut hold, kept.saturating_add(size))?;
+        let bytes = kept.saturating_add(size);
+        self.within(bytes)?;
+        hold.finish(bytes).map_err(denied)?;
         let built = mime::build(&send.message, &boundary, size).map_err(mime_fault)?;
         for piece in built.chunks(smtp::CHUNK) {
             submission
@@ -205,9 +210,11 @@ impl<T: Transport + 'static, S: Source> Handler<'_, T, S> {
         let recipients = node.spool().limits().recipients as usize;
         let raw = send::envelope(&request.headers, recipients)?;
         let mut draft = self.draft(&raw.sender, &raw.recipients).await?;
-        let Some(_hold) = self.context.guard.reserve(data_hold(node)) else {
-            return Err(Problem::unavailable().close().into());
-        };
+        let tenant = Some(self.grant.tenant);
+        let guard = &self.context.guard;
+        let _hold = guard
+            .reserve(tenant, data_hold(node))
+            .map_err(|reason| denied(reason).close())?;
         let mut submission = self.open(&mut draft).await?;
         self.source.start(request, limit)?;
         let mut lines = Decoder::chunks(limit);
@@ -386,6 +393,13 @@ fn line_fault(lines: &Decoder) -> Result<(), Problem> {
 pub(crate) fn media(value: &[u8]) -> String {
     let end = value.iter().position(|&b| b == b';').unwrap_or(value.len());
     String::from_utf8_lossy(value[..end].trim_ascii()).to_ascii_lowercase()
+}
+
+fn denied(reason: Denied) -> Problem {
+    match reason {
+        Denied::Full => Problem::unavailable(),
+        Denied::Share => Problem::rate_limited(),
+    }
 }
 
 pub(crate) fn refusal(refusal: Refusal) -> Problem {

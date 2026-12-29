@@ -362,7 +362,8 @@ impl<T: Transport + 'static> Session<'_, T> {
         let Some(tx) = self.tx.as_mut() else {
             return Err(reply::SEQUENCE);
         };
-        let hold = self.guard.reserve(self.hold).ok_or(BUSY)?;
+        let tenant = self.grant.map(|grant| grant.tenant);
+        let hold = self.guard.reserve(tenant, self.hold).map_err(|_| BUSY)?;
         let shards = self.node.spool().shards();
         let shard = *shards
             .get(self.shard % shards.len().max(1))

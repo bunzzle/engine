@@ -449,7 +449,7 @@ impl<T: Transport + 'static> Session<'_, T> {
     async fn forward(&mut self, owner: u16, open: Open) -> Result<Response, Stop> {
         let context = self.context;
         let size = usize::try_from(chunk(&context.node)).unwrap_or(usize::MAX);
-        let Some(_hold) = context.guard.reserve(size.saturating_mul(2)) else {
+        let Ok(_hold) = context.guard.reserve(None, size.saturating_mul(2)) else {
             return Err(Problem::unavailable().close().into());
         };
         let request = open.request.clone();
