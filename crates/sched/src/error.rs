@@ -45,6 +45,7 @@ pub enum Refusal {
     Recipients,
     Message,
     Busy,
+    Full,
     Keys,
     Signer,
     Failed,
@@ -52,7 +53,7 @@ pub enum Refusal {
 
 impl Refusal {
     pub fn temporary(self) -> bool {
-        matches!(self, Self::Busy | Self::Keys | Self::Failed)
+        matches!(self, Self::Busy | Self::Full | Self::Keys | Self::Failed)
     }
 }
 
@@ -67,6 +68,7 @@ impl fmt::Display for Refusal {
             Self::Recipients => "too many recipients",
             Self::Message => "message does not match its recipients",
             Self::Busy => "over the limit, try again later",
+            Self::Full => "the queue is full, try again later",
             Self::Keys => "tenant keys unavailable, try again later",
             Self::Signer => "signing key not found",
             Self::Failed => "temporary failure",

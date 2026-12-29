@@ -69,6 +69,7 @@ impl Plan {
         guard: [u8; 16],
     ) -> Self {
         let cores = config.cores;
+        let meshes = Meshes::limited(cores, config.queue);
         let board = config
             .metrics
             .as_ref()
@@ -81,7 +82,7 @@ impl Plan {
             key_group: Group::default(),
             guard,
             roots: None,
-            meshes: Meshes::new(cores),
+            meshes,
             guards: Mesh::new(cores),
             mx_guards: Mesh::new(cores),
             orders: Mesh::new(cores),

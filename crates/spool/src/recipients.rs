@@ -8,7 +8,7 @@ use store::{
 };
 
 use crate::error::Error;
-use crate::intake::{MessageId, Spool};
+use crate::intake::{Closed, MessageId, Spool};
 use crate::items::{HeadClear, STATE_BASE, STATE_CLEAR, Stamp, StateClear, state_item};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,7 +355,7 @@ impl Table {
             .insert((shard, message), Entry::new(tenant, head, expiry));
     }
 
-    fn remove(&mut self, key: (u16, u64)) -> Option<(u32, u64)> {
+    fn remove(&mut self, key: (u16, u64)) -> Option<Closed> {
         let entry = self.messages.remove(&key)?;
         self.expiries.remove(&(entry.expiry, key.0, key.1));
         if let Some(count) = self.days.get_mut(&entry.day) {
@@ -364,18 +364,37 @@ impl Table {
                 self.days.remove(&entry.day);
             }
         }
-        let closed = u64::from(entry.recipients - entry.finals);
-        Some((entry.tenant, self.close(entry.tenant, closed)))
+        let open = u64::from(entry.recipients - entry.finals);
+        self.close(entry.tenant, open);
+        Some(Closed {
+            tenant: entry.tenant,
+            open,
+            gone: Some(entry.recipients),
+        })
     }
 
-    fn close(&mut self, tenant: u32, closed: u64) -> u64 {
+    fn close(&mut self, tenant: u32, closed: u64) -> Option<Closed> {
         if let Some(open) = self.open.get_mut(&tenant) {
             *open = open.saturating_sub(closed);
             if *open == 0 {
                 self.open.remove(&tenant);
             }
         }
-        closed
+        (closed > 0).then_some(Closed {
+            tenant,
+            open: closed,
+            gone: None,
+        })
+    }
+
+    pub(crate) fn kept(&self) -> Vec<(u32, u64, u64)> {
+        let mut kept: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        for entry in self.messages.values() {
+            let (messages, recipients) = kept.entry(entry.tenant).or_default();
+            *messages += 1;
+            *recipients += u64::from(entry.recipients);
+        }
+        kept.into_iter().map(|(t, (m, r))| (t, m, r)).collect()
     }
 
     pub(crate) fn counts(&self) -> Vec<(u32, u64)> {
@@ -890,7 +909,7 @@ impl Spool {
                         entry.states.insert(report.recipient, next);
                     }
                     let tenant = entry.tenant;
-                    closed = Some((tenant, table.close(tenant, finals)));
+                    closed = table.close(tenant, finals);
                     Ok(Done::Kept)
                 }
                 Err(e) => Err(e),
@@ -900,8 +919,8 @@ impl Spool {
                 entry.answered(&merge.calls, answer.is_ok());
             }
             drop(table);
-            if let Some((tenant, count)) = closed.filter(|c| c.1 > 0) {
-                self.closed(tenant, count);
+            if let Some(closed) = closed {
+                self.closed(closed);
             }
             let waiters = merge.calls.iter().map(|c| &c.waiter).chain(&merge.ending);
             for waiter in waiters {

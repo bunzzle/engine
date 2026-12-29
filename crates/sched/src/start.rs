@@ -19,6 +19,7 @@ use crate::error::Error;
 use crate::events::{self, KIND_EVENT};
 use crate::finder::Query;
 use crate::inbound::{self, Reports as ReportService};
+use crate::memory::{QUEUE_MEMORY, QueueMemory, queue_cost};
 use crate::message::{self, MESSAGE_LIMIT, MessagePage};
 use crate::node::{Config, Sched};
 use crate::pause::{NoteEnds, NoteMesh};
@@ -43,10 +44,15 @@ pub struct Meshes {
     reports: Mesh<inbound::Ask>,
     steps: Mesh<()>,
     desks: Mesh<Desk>,
+    memory: QueueMemory,
 }
 
 impl Meshes {
     pub fn new(cores: u16) -> Self {
+        Self::limited(cores, QUEUE_MEMORY)
+    }
+
+    pub fn limited(cores: u16, memory: u64) -> Self {
         Self {
             config: Mesh::new(cores),
             names: Mesh::new(cores),
@@ -57,6 +63,7 @@ impl Meshes {
             reports: Mesh::new(cores),
             steps: Mesh::new(cores),
             desks: Mesh::new(cores),
+            memory: QueueMemory::new(memory),
         }
     }
 
@@ -71,6 +78,7 @@ impl Meshes {
             reports: self.reports.take(core)?,
             steps: self.steps.take(core)?,
             desks: self.desks.take(core)?,
+            memory: self.memory.clone(),
         })
     }
 }
@@ -85,6 +93,7 @@ pub struct Links {
     reports: Ends<inbound::Ask>,
     steps: Ends<()>,
     desks: Ends<Desk>,
+    memory: QueueMemory,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +122,7 @@ pub(crate) struct Inner<T> {
     pub(crate) sched: Sched<T>,
     pub(crate) queues: Queues,
     pub(crate) leases: Leases<u32>,
+    pub(crate) memory: QueueMemory,
     pub(crate) table: Rc<RefCell<Table>>,
     pub(crate) suppressions: Suppressions,
     pub(crate) desks: Rc<Desks<T>>,
@@ -231,8 +241,7 @@ impl<T: Transport + 'static> Node<T> {
         );
         let (records, cursored) = system::restore_all(&parts, found, &changes).await;
 
-        let (leases, leases_done) =
-            start_leases(links.leases, &table, &spool, settings.naming.shards);
+        let (leases, ended) = start_leases(links.leases, &table, &spool, &links.memory, &settings);
 
         let (sched, sched_done) = Sched::start(
             links.sched,
@@ -260,6 +269,7 @@ impl<T: Transport + 'static> Node<T> {
             sched,
             queues,
             leases,
+            memory: links.memory,
             table,
             suppressions,
             desks,
@@ -277,7 +287,7 @@ impl<T: Transport + 'static> Node<T> {
             records,
         });
         attach(&inner);
-        index_done.extend([config_done, names_done, leases_done, sched_done, desks_done]);
+        index_done.extend([config_done, names_done, ended, sched_done, desks_done]);
         index_done.push(maintain(Rc::downgrade(&inner), ticker));
         index_done.push(drop_deleted(Rc::downgrade(&inner), deletions));
         let running = Running {
@@ -354,6 +364,10 @@ impl<T: Transport + 'static> Node<T> {
 
     pub fn queues(&self) -> &Queues {
         &self.inner.queues
+    }
+
+    pub fn memory(&self) -> &QueueMemory {
+        &self.inner.memory
     }
 
     pub fn leases(&self) -> &Leases<u32> {
@@ -819,8 +833,10 @@ fn start_leases(
     ends: Ends<Ask<u32>>,
     table: &Rc<RefCell<Table>>,
     spool: &spool::Spool,
-    shards: u32,
+    memory: &QueueMemory,
+    settings: &Settings,
 ) -> (Leases<u32>, JoinHandle<()>) {
+    let shards = settings.naming.shards;
     let cores = ends.cores();
     let rules = Rc::clone(table);
     let (leases, done) = Leases::start(
@@ -829,8 +845,18 @@ fn start_leases(
         move |tenant| rules.borrow().tenant(*tenant).map(|t| t.limits.into()),
     );
     leases.restore(spool.open_counts());
-    let freed = leases.clone();
-    spool.on_close(move |tenant, count| freed.free(&tenant, count));
+    for (tenant, messages, recipients) in spool.kept() {
+        memory.restore(tenant, queue_cost(messages, recipients));
+    }
+    let (freed, memory) = (leases.clone(), memory.clone());
+    spool.on_close(move |closed| {
+        if closed.open > 0 {
+            freed.free(&closed.tenant, closed.open);
+        }
+        if let Some(recipients) = closed.gone {
+            memory.release(closed.tenant, queue_cost(1, u64::from(recipients)));
+        }
+    });
     (leases, done)
 }
 

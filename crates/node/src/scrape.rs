@@ -44,11 +44,16 @@ catalog! {
     Failed: Counter, "tenant_recipients_failed", "Recipient attempts of the tenant answered as failed";
     Deferred: Counter, "tenant_recipients_deferred", "Recipient attempts of the tenant answered as deferred";
     Later: Counter, "tenant_recipients_later", "Recipient attempts of the tenant put back for later";
+    Memory: Gauge, "tenant_queue_memory_bytes", "Queue memory counted for the tenant on all cores, reported by core 0";
 }
 
 catalog! {
     Id, CATALOG;
     QueueRecipients: Gauge, "queue_recipients", "Recipients waiting in delivery lanes";
+    QueueMemory: Gauge, "queue_memory_bytes", "Queue memory counted for all tenants on all cores, reported by core 0";
+    QueueMemoryLimit: Gauge, "queue_memory_limit_bytes", "Most queue memory the node counts before it refuses new mail, reported by core 0";
+    QueueOverShare: Counter, "queue_over_share", "Recipients refused because their tenant was over its share of the queue memory, reported by core 0";
+    QueueFull: Counter, "queue_full", "Recipients refused because the queue memory was full, reported by core 0";
     AttemptsOverdue: Gauge, "attempts_overdue", "Delivery attempts running past their bound";
     MessagesExpired: Counter, "messages_expired", "Messages expired before delivery";
     AttemptsUnrouted: Counter, "attempts_unrouted", "Delivery attempts that found no route";
@@ -207,6 +212,15 @@ impl Mx<'_> {
 }
 
 impl<T: Transport + 'static> Sources<'_, T> {
+    fn write_memory(&self, slab: &Slab) {
+        let set = |id: Id, value: u64| slab.set(id as usize, value);
+        let memory = self.node.memory().stats();
+        set(Id::QueueMemory, memory.used);
+        set(Id::QueueMemoryLimit, memory.limit);
+        set(Id::QueueOverShare, memory.over_share);
+        set(Id::QueueFull, memory.full);
+    }
+
     fn write(&self, slab: &Slab) {
         self.mx.write(slab);
         let set = |id: Id, value: u64| slab.set(id as usize, value);
@@ -321,6 +335,9 @@ impl<T: Transport + 'static> Sources<'_, T> {
             set(TenantId::Failed, stats.answers.failed);
             set(TenantId::Deferred, stats.answers.deferred);
             set(TenantId::Later, stats.answers.later);
+            if core == 0 {
+                set(TenantId::Memory, self.node.memory().held(*tenant));
+            }
         }
     }
 }
@@ -380,6 +397,9 @@ async fn publish<T: Transport + 'static>(
 ) {
     loop {
         sources.write(slab);
+        if core == 0 {
+            sources.write_memory(slab);
+        }
         sources.write_tenants(board, core);
         slab.publish(wall_ms());
         sleep(interval).await;

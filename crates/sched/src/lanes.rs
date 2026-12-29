@@ -5,15 +5,11 @@ use spool::MessageId;
 
 pub type QueueId = u32;
 
-const ENTRY_BYTES: usize = 96;
-const RANGE_BYTES: usize = 8;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub active: u32,
     pub queue: u32,
     pub batch: u32,
-    pub bytes: usize,
 }
 
 impl Default for Limits {
@@ -22,7 +18,6 @@ impl Default for Limits {
             active: 20_000,
             queue: 100,
             batch: 100,
-            bytes: 256 << 20,
         }
     }
 }
@@ -37,10 +32,6 @@ pub struct Entry {
 impl Entry {
     fn count(&self) -> u32 {
         self.recipients.iter().map(|r| r.end - r.start).sum()
-    }
-
-    fn bytes(&self) -> usize {
-        ENTRY_BYTES + RANGE_BYTES * self.recipients.len()
     }
 }
 
@@ -96,7 +87,6 @@ pub struct Lanes {
     seq: u64,
     active: u32,
     recipients: u64,
-    bytes: usize,
 }
 
 impl Lanes {
@@ -110,7 +100,6 @@ impl Lanes {
             seq: 0,
             active: 0,
             recipients: 0,
-            bytes: 0,
         }
     }
 
@@ -134,14 +123,6 @@ impl Lanes {
         self.queues.values().map(|q| q.entries.len()).sum()
     }
 
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub fn over_budget(&self) -> bool {
-        self.bytes > self.limits.bytes
-    }
-
     pub fn queues(&self, tenant: u32) -> Vec<QueueId> {
         self.tenants
             .get(&tenant)
@@ -160,7 +141,6 @@ impl Lanes {
         }
         let seq = self.next_seq();
         self.recipients += u64::from(count);
-        self.bytes += entry.bytes();
         let state = self.queues.entry(queue).or_insert_with(|| Queue {
             tenant,
             entries: BTreeMap::new(),
@@ -284,16 +264,12 @@ impl Lanes {
                 break;
             }
             let entry = first.get_mut();
-            let before = entry.bytes();
             let taken = split(&mut entry.recipients, want);
             let n: u32 = taken.iter().map(|r| r.end - r.start).sum();
             let message = entry.message;
             let forced = entry.forced;
             if entry.recipients.is_empty() {
                 first.remove();
-                self.bytes -= before;
-            } else {
-                self.bytes = self.bytes - before + entry.bytes();
             }
             want -= n;
             count += n;

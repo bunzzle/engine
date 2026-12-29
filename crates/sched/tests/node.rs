@@ -416,7 +416,6 @@ fn config() -> sched::Config {
             active: 60,
             queue: 12,
             batch: 7,
-            ..Limits::default()
         },
         slack: SLACK,
         ..sched::Config::new(u32::from(SHARDS))

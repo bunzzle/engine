@@ -17,6 +17,7 @@ mod intake;
 mod json;
 mod keyring;
 mod lanes;
+mod memory;
 mod message;
 mod node;
 mod normal;
@@ -59,6 +60,7 @@ pub use intake::{Draft, domain_of};
 pub use json::{event_json, kind_name as event_kind_name};
 pub use keyring::Keyring;
 pub use lanes::{Entry, Lanes, Limits, QueueId, Take, Waiting, ranges};
+pub use memory::{Hold, MemoryStats, QUEUE_MEMORY, QueueMemory, queue_cost, share};
 pub use message::{MESSAGE_LIMIT, MessagePage, MessageRecipient};
 pub use node::{
     AnswerStats, Arrival, Claim, Config, Note, ReportErrors, Route, Sched, TenantStats, queue_core,

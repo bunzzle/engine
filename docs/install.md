@@ -298,6 +298,34 @@ Install the new files as in step 3, then load them without a restart:
 sudo systemctl reload bunzzle
 ```
 
+## Limit the queue
+
+Mail that waits for delivery uses memory. When the queue reaches its limit, `bunzzle` refuses new mail and asks the sender to try again later. Accepted mail stays in the queue and is delivered. The default limit is 1 GiB. Change it in `/etc/bunzzle/bunzzle.toml` and restart the service:
+
+```toml
+[queue]
+memory = "2GiB"
+```
+
+Each message counts as 2,000 bytes plus 3,000 bytes for each recipient. The size of the message does not matter, because its content is on the disk. A message counts until it is finished for all its recipients. 1 GiB holds about 214,000 messages with one recipient each.
+
+The limit is for the queue, not for the whole process. Leave memory for connections, open deliveries and the data file:
+
+- The engine keeps recent changes to the data file in memory, up to about 250 MB.
+- Many deliveries at the same time to many different domains need the most memory, for example after a restart with a long queue. Plan 400 MB for each CPU core of the engine, in addition to the limit.
+
+If you set a limit below what is waiting, no mail is lost. New mail is refused until enough mail has left.
+
+All tenants use the queue together. A tenant can use at most four times the memory that is still free:
+
+- One tenant alone can fill 80% of the queue.
+- A second tenant that comes later gets 16% at first. It gets more as mail of the first tenant leaves.
+- Tenants that fill the queue at the same time and at the same speed get the same share. A faster tenant gets more.
+
+When several large tenants fill the queue one after another, little room is left for others. To keep room, give a large tenant its own limit of waiting recipients when you create it, for example `tenant create 2 1 queued=50000`.
+
+A refused sender sees `451` over SMTP. Over HTTP it sees `429` when the tenant is over its share, or `503` when the queue is full. The metrics `bunzzle_queue_memory_bytes`, `bunzzle_queue_memory_limit_bytes`, `bunzzle_queue_over_share_total` and `bunzzle_queue_full_total` show the use and the refusals.
+
 ## Delete a tenant
 
 Suspend the tenant, then delete it. Name one of its domains. A wrong tenant number is then refused, unless that tenant has the same domain:

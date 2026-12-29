@@ -3,6 +3,7 @@ use spool::Message;
 use store::IndexRecord;
 
 use crate::error::Refusal;
+use crate::memory::Hold;
 use crate::node::Arrival;
 use crate::requests::{Begun, Ticket};
 use crate::sealing::DayHold;
@@ -17,6 +18,7 @@ pub struct Draft {
     queues: Vec<u32>,
     taken: Vec<Taken>,
     leases: Leases<u32>,
+    memory: Hold,
     holds: Vec<DayHold>,
 }
 
@@ -71,6 +73,7 @@ impl<T: Transport + 'static> Node<T> {
             queues: Vec::new(),
             taken: Vec::new(),
             leases: self.inner.leases.clone(),
+            memory: self.inner.memory.hold(tenant),
             holds: Vec::new(),
         })
     }
@@ -127,11 +130,21 @@ impl<T: Transport + 'static> Node<T> {
     }
 
     async fn named(&self, draft: &mut Draft, domain: Box<str>) -> Result<u32, Refusal> {
-        let inner = &self.inner;
-        if draft.queues.len() >= inner.settings.spool.recipients as usize {
+        let count = draft.queues.len();
+        if count >= self.inner.settings.spool.recipients as usize {
             return Err(Refusal::Recipients);
         }
         self.current(draft)?;
+        draft.memory.add()?;
+        let queue = self.queued(draft, domain).await;
+        if queue.is_err() {
+            draft.memory.keep_only(count as u64);
+        }
+        queue
+    }
+
+    async fn queued(&self, draft: &mut Draft, domain: Box<str>) -> Result<u32, Refusal> {
+        let inner = &self.inner;
         let taken = match inner.leases.take(&draft.tenant).await {
             Ok(taken) => taken,
             Err(control::Error::Busy | control::Error::Blocked) => return Err(Refusal::Busy),
@@ -220,6 +233,7 @@ impl<T: Transport + 'static> Node<T> {
             }
         }
         draft.taken.clear();
+        draft.memory.settle(draft.queues.len() as u64);
         self.inner.sched.tenant_accepted(draft.tenant);
         self.inner.sched.enqueue(arrival);
         Ok(())

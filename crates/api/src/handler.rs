@@ -397,6 +397,7 @@ pub(crate) fn refusal(refusal: Refusal) -> Problem {
         Refusal::Suppressed => Problem::refused(Vec::new()),
         Refusal::Busy => Problem::rate_limited(),
         Refusal::Conflict
+        | Refusal::Full
         | Refusal::Message
         | Refusal::Keys
         | Refusal::Signer

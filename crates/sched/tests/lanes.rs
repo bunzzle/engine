@@ -25,7 +25,6 @@ fn limits(active: u32, queue: u32, batch: u32) -> Limits {
         active,
         queue,
         batch,
-        ..Limits::default()
     }
 }
 
@@ -137,19 +136,14 @@ fn retry_now_makes_waiting_entries_due() {
 }
 
 #[test]
-fn lane_bytes_are_counted_and_returned() {
-    let mut lanes = Lanes::new(Limits {
-        bytes: 1_000,
-        ..Limits::default()
-    });
+fn lanes_are_empty_after_everything_is_taken_and_done() {
+    let mut lanes = Lanes::new(Limits::default());
     for n in 0..20 {
         lanes.enqueue(1, 1, entry(n, 0..1), 0, 0);
     }
-    assert!(lanes.over_budget());
     while let Some(take) = lanes.next(0) {
         lanes.done(take.queue, take.count, 0);
     }
-    assert_eq!(lanes.bytes(), 0);
     assert_eq!(lanes.entries(), 0);
     assert_eq!(lanes.recipients(), 0);
     assert_eq!(lanes.queues(1), Vec::<u32>::new());
@@ -253,7 +247,6 @@ fn model(seed: u64) {
     let total: usize = due.values().map(BTreeMap::len).sum();
     assert_eq!(taken.len(), total, "seed {seed}: every recipient taken");
     assert!(taken.values().all(|n| *n == 1), "seed {seed}: taken twice");
-    assert_eq!(lanes.bytes(), 0);
     assert_eq!(lanes.active(), 0);
     assert!((0..3).all(|t| lanes.tenant_recipients(t) == 0));
 }

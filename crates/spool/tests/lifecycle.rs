@@ -261,9 +261,22 @@ async fn work(spool: Spool, shards: Vec<u16>, steps: u64, seed: u64, model: Shar
     let mut rng = Rng(seed ^ u64::from(shards[0]) << 32);
     let mut live: Vec<MessageId> = Vec::new();
     let closed: Rc<RefCell<BTreeMap<u32, u64>>> = Rc::default();
+    let gone: Rc<RefCell<BTreeMap<u32, (u64, u64)>>> = Rc::default();
+    let mut kept: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
     let mut opened: BTreeMap<u32, u64> = BTreeMap::new();
-    let closing = Rc::clone(&closed);
-    spool.on_close(move |tenant, n| *closing.borrow_mut().entry(tenant).or_default() += n);
+    let (closing, going) = (Rc::clone(&closed), Rc::clone(&gone));
+    spool.on_close(move |closed| {
+        *closing.borrow_mut().entry(closed.tenant).or_default() += closed.open;
+        if let Some(recipients) = closed.gone {
+            let mut going = going.borrow_mut();
+            let (messages, all) = going.entry(closed.tenant).or_default();
+            *messages += 1;
+            *all += u64::from(recipients);
+        }
+    });
+    for (tenant, messages, recipients) in spool.kept() {
+        kept.insert(tenant, (messages, recipients));
+    }
     for (tenant, n) in spool.open_counts() {
         *opened.entry(tenant).or_default() += n;
     }
@@ -276,6 +289,9 @@ async fn work(spool: Spool, shards: Vec<u16>, steps: u64, seed: u64, model: Shar
                     assert!(spool.recipient(id, count - 1).is_some());
                     let tenant = model.borrow().tenants[&key(id)];
                     *opened.entry(tenant).or_default() += u64::from(count);
+                    let (messages, recipients) = kept.entry(tenant).or_default();
+                    *messages += 1;
+                    *recipients += u64::from(count);
                     model.borrow_mut().accepted.insert(key(id), count);
                     live.push(id);
                 }
@@ -304,6 +320,15 @@ async fn work(spool: Spool, shards: Vec<u16>, steps: u64, seed: u64, model: Shar
         .filter(|(_, n)| *n > 0)
         .collect();
     assert_eq!(spool.open_counts(), left, "open counts against closes");
+    let left: Vec<(u32, u64, u64)> = kept
+        .iter()
+        .map(|(tenant, (messages, recipients))| {
+            let (m, r) = gone.borrow().get(tenant).copied().unwrap_or_default();
+            (*tenant, messages - m, recipients - r)
+        })
+        .filter(|(_, messages, _)| *messages > 0)
+        .collect();
+    assert_eq!(spool.kept(), left, "kept messages against gone ones");
     assert_eq!(spool.open_counts(), recount(&spool, &model.borrow()));
     true
 }

@@ -307,6 +307,15 @@ fn started_with_key_settings(
     cores: u16,
     key_settings: RingSettings,
 ) -> Option<Cluster> {
+    started_limited(driver, cores, key_settings, sched::QUEUE_MEMORY)
+}
+
+fn started_limited(
+    driver: &Rc<SimDriver>,
+    cores: u16,
+    key_settings: RingSettings,
+    memory: u64,
+) -> Option<Cluster> {
     let machine = Machine::new(Rc::clone(driver), usize::from(cores) + 1, Stalls::default());
     let setup = Setup {
         cores,
@@ -324,7 +333,7 @@ fn started_with_key_settings(
     let replacement_vault = Rc::default();
     let keys = keys_up(&machine, Rc::clone(&replacement_vault));
     let seen = Rc::new(Seen::default());
-    let meshes = Arc::new(Meshes::new(cores));
+    let meshes = Arc::new(Meshes::limited(cores, memory));
     let mut tasks = Vec::new();
     for start in booted.starts {
         let index = start.index();
@@ -1484,6 +1493,52 @@ fn abuse_limits_refuse_at_connect_auth_and_data() {
                 owner.open == 0 && owner.tenant_open == 0
             })
             .await;
+        });
+        cluster.stop();
+    });
+}
+
+#[test]
+fn a_full_queue_answers_451_and_keeps_the_accepted_recipients() {
+    check(0..2, |seed| {
+        let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+        let cluster = started_limited(&driver, 2, RingSettings::new(1), 80_000).expect("start");
+        let nodes = cluster.nodes.clone();
+        cluster.seen.hold.set(true);
+        cluster.run(async move {
+            let tokens = prepare(&nodes).await;
+            let listening = listen_on(&nodes[0], seed).await;
+            let tls = client_config(simulated(seed + 100));
+            let mut first = Smtp::connect(SUBMIT, &tls).await;
+            assert!(first.login(&tokens.first).await.starts_with("235 "));
+            let mut second = Smtp::connect(IMPLICIT, &tls).await;
+            assert!(second.login(&tokens.second).await.starts_with("235 "));
+            let to = ["a@example.com", "b@example.com", "c@example.com"];
+            let memory = nodes[1].memory().clone();
+            for sent in 1..=5 {
+                first.transaction("bounce@example.org", &to).await;
+                let reply = first.data(&message("ann@example.org", "", 500, seed)).await;
+                assert!(reply.starts_with("250 2.0.0 "), "{reply}");
+                assert_eq!(memory.stats().used, sched::queue_cost(sent, 3 * sent));
+            }
+            let replies = first.transaction("bounce@example.org", &to).await;
+            let codes: Vec<&str> = replies.iter().map(|r| &r[..9]).collect();
+            assert_eq!(codes, ["250 2.1.0", "250 2.1.5", "250 2.1.5", "451 4.3.0"]);
+            let reply = first.data(&message("ann@example.org", "", 500, seed)).await;
+            assert!(reply.starts_with("250 2.0.0 "), "{reply}");
+            assert_eq!(memory.held(1), sched::queue_cost(6, 17));
+            let replies = first.transaction("bounce@example.org", &to[..1]).await;
+            assert!(replies[1].starts_with("451 4.3.0"), "{replies:?}");
+
+            let replies = second.transaction("bounce@example.net", &to).await;
+            let codes: Vec<&str> = replies.iter().map(|r| &r[..9]).collect();
+            assert_eq!(codes, ["250 2.1.0", "250 2.1.5", "250 2.1.5", "250 2.1.5"]);
+            assert_eq!(memory.held(2), sched::queue_cost(1, 3));
+            assert!(second.command("RSET").await.starts_with("250 "));
+            assert_eq!(memory.held(2), 0);
+            drop((first, second));
+            listening.close().await;
+            assert_eq!(memory.stats().used, sched::queue_cost(6, 17));
         });
         cluster.stop();
     });

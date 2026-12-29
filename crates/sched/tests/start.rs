@@ -17,8 +17,8 @@ use rt::sim::{Config, Disk, Faults, Machine, SimDriver, Stalls, check};
 use rt::{JoinHandle, Runtime, sleep, spawn, timeout};
 use sched::{
     Answer, Answered, Attempt, Batched, Bounced, Clock, Draft, Keys, Kind, Limits, Meshes, Node,
-    OwnStats, Parts, QueueDone, QueueRefusal, Reason, Refusal, Running, SITE_PAGE, Settings,
-    SiteRow, Suppression, Transport, Unsealable, Unwrapped,
+    OwnStats, Parts, QUEUE_MEMORY, QueueDone, QueueRefusal, Reason, Refusal, Running, SITE_PAGE,
+    Settings, SiteRow, Suppression, Transport, Unsealable, Unwrapped, queue_cost,
 };
 use spool::{Body, Head, HeadClear, Message, MessageId, SLICE, Slice};
 use store::{Client, DataFile, Options, SLOT_SIZE, Setup, boot};
@@ -86,6 +86,8 @@ struct World {
     recovered: Vec<(Pair, Option<Suppression>)>,
     before_suspend: BTreeMap<Pair, Option<Suppression>>,
     unread: u64,
+    memory: Option<u64>,
+    most: u64,
 }
 
 type Shared = Rc<RefCell<World>>;
@@ -390,7 +392,6 @@ fn settings() -> Settings {
                 active: 60,
                 queue: 12,
                 batch: 25,
-                ..Limits::default()
             },
             slack: SLACK,
             ..sched::Config::new(u32::from(SHARDS))
@@ -551,6 +552,9 @@ async fn intake(node: Node<Simulated>, shards: Vec<u16>, driver: Rc<SimDriver>, 
                 if limit > 0 && open_total(&world, tenant) > limit {
                     world.over += 1;
                 }
+                let stats = node.memory().stats();
+                world.over += u64::from(stats.used > stats.limit);
+                world.most = world.most.max(stats.used);
             }
             Err(refusal) => {
                 world
@@ -760,7 +764,8 @@ fn start(
     world: &Shared,
     cores: u16,
 ) -> Option<(Vec<Running>, Vec<Vec<u16>>)> {
-    let meshes = std::sync::Arc::new(Meshes::new(cores));
+    let memory = world.borrow().memory.unwrap_or(QUEUE_MEMORY);
+    let meshes = std::sync::Arc::new(Meshes::limited(cores, memory));
     let mut tasks = Vec::new();
     for start in starts {
         let index = start.index();
@@ -805,6 +810,7 @@ fn start(
         runnings.push(running);
         shards.push(owned);
     }
+    assert_eq!(miscounted(&world.nodes), 0, "queue memory after the start");
     Some((runnings, shards))
 }
 
@@ -858,9 +864,23 @@ fn spawn_tasks(
     tasks
 }
 
+fn miscounted(nodes: &[Node<Simulated>]) -> u64 {
+    let mut counted: BTreeMap<u32, u64> = BTreeMap::new();
+    for (tenant, messages, recipients) in nodes.iter().flat_map(|n| n.spool().kept()) {
+        *counted.entry(tenant).or_default() += queue_cost(messages, recipients);
+    }
+    let Some(node) = nodes.first() else { return 0 };
+    let held = |tenant| node.memory().held(tenant);
+    let of = |tenant| counted.get(&tenant).copied().unwrap_or(0);
+    let wrong = TENANTS.into_iter().filter(|t| held(*t) != of(*t)).count();
+    let all: u64 = counted.values().sum();
+    wrong as u64 + u64::from(node.memory().stats().used != all)
+}
+
 fn observe(nodes: &[Node<Simulated>], finished: bool) -> Session {
     let mut session = Session {
         finished,
+        leaked: miscounted(nodes),
         ..Session::default()
     };
     for node in nodes {
@@ -1147,8 +1167,15 @@ fn one_session(seed: u64, cores: u16) {
     );
 }
 
-fn restart(seed: u64, cores: u16) {
-    let world: Shared = Rc::default();
+fn some_cores(seed: u64) -> u16 {
+    if seed.is_multiple_of(2) { 2 } else { 4 }
+}
+
+fn restart(seed: u64, cores: u16, memory: Option<u64>) {
+    let world: Shared = Rc::new(RefCell::new(World {
+        memory,
+        ..World::default()
+    }));
     let config = Config {
         halt_after: Some(2_000 + seed * 7_919 % 6_000),
         faults: Faults {
@@ -1185,7 +1212,87 @@ fn intake_names_limits_and_delivers_on_four_cores() {
 
 #[test]
 fn start_order_restores_everything_after_a_crash() {
-    check(0..6, |seed| restart(seed, 2 + 2 * u16::from(seed % 2 == 1)));
+    check(0..6, |seed| {
+        restart(seed, some_cores(seed), None);
+    });
+}
+
+const TIGHT: u64 = 1_000_000;
+
+#[test]
+fn a_full_queue_refuses_new_mail_and_loses_none() {
+    let refused = Cell::new(0);
+    check(0..4, |seed| {
+        let driver = Rc::new(SimDriver::with_disk(seed, Config::default(), created(seed)));
+        let world: Shared = Rc::new(RefCell::new(World {
+            memory: Some(TIGHT),
+            ..World::default()
+        }));
+        let run = session(&driver, &world, some_cores(seed), HORIZON, |_| {});
+        let world = world.borrow();
+        verify(seed, &world, &run);
+        assert!(world.most > 0 && world.most <= TIGHT, "seed {seed}");
+        let busy = |kind| world.refusals.get(kind).copied().unwrap_or(0);
+        refused.set(refused.get() + busy("Full") + busy("Busy"));
+    });
+    assert!(refused.get() > 0);
+}
+
+#[test]
+fn a_full_queue_is_counted_again_after_a_crash() {
+    check(0..4, |seed| restart(seed, some_cores(seed), Some(TIGHT)));
+}
+
+async fn fill(nodes: &[Node<Simulated>], tenant: u32) -> (Vec<Draft>, Refusal) {
+    let mut drafts = Vec::new();
+    loop {
+        let node = &nodes[drafts.len() % nodes.len()];
+        let mut draft = node.draft(tenant, None).expect("draft");
+        match node.recipient(&mut draft, "one@example.org").await {
+            Ok(_) => drafts.push(draft),
+            Err(refusal) => return (drafts, refusal),
+        }
+    }
+}
+
+#[test]
+fn all_cores_share_one_queue_memory_and_one_share_per_tenant() {
+    let driver = Rc::new(SimDriver::with_disk(8, Config::default(), created(8)));
+    let limit = Some(100 * queue_cost(1, 1));
+    limited_cores(&driver, limit, true, |nodes, shard| async move {
+        let memory = nodes[0].memory().clone();
+        let (first, refusal) = fill(&nodes, 1).await;
+        assert_eq!((first.len(), refusal), (80, Refusal::Busy));
+        let (second, refusal) = fill(&nodes, 2).await;
+        assert_eq!((second.len(), refusal), (16, Refusal::Busy));
+        assert_eq!(nodes[1].memory().stats(), memory.stats());
+        assert_eq!(nodes[0].leases().used(&2), 8);
+        drop(first);
+        assert_eq!(memory.stats().used, memory.held(2));
+
+        let node = &nodes[0];
+        let mut draft = node.draft(1, None).expect("draft");
+        for r in 0..3 {
+            let to = format!("r{r}@example.org");
+            node.recipient(&mut draft, &to).await.expect("room");
+        }
+        let id = node.spool().id(shard).await.expect("id");
+        let message = message(id, &draft, node.sched().clock().now());
+        node.accept(draft, message).await.expect("accepted");
+        assert_eq!(memory.held(1), queue_cost(1, 3));
+        node.spool().cancel(id).await.expect("cancelled");
+        assert_eq!(memory.held(1), 0);
+
+        let mut wide = node.draft(1, None).expect("draft");
+        let mut refusal = None;
+        while refusal.is_none() {
+            refusal = node.recipient(&mut wide, "a@example.org").await.err();
+        }
+        drop((second, wide));
+        assert_eq!(memory.stats().used, 0);
+        assert!(refusal.is_some_and(Refusal::temporary));
+        assert!(Refusal::Full.temporary());
+    });
 }
 
 async fn refusals(nodes: Vec<Node<Simulated>>, shard: u16) {
@@ -1236,6 +1343,18 @@ async fn refusals(nodes: Vec<Node<Simulated>>, shard: u16) {
     assert_eq!(node.leases().used(&2), 10);
     drop(draft);
     assert_eq!(node.leases().used(&2), 0);
+
+    let mut draft = node.draft(3, None).expect("draft");
+    let refused = loop {
+        if let Err(refused) = node.recipient(&mut draft, "x@b.example").await {
+            break refused;
+        }
+    };
+    let named = draft.queues().len() as u64;
+    assert!(refused == Refusal::Busy && named > 0);
+    assert_eq!(node.memory().held(3), queue_cost(1, named));
+    drop(draft);
+    assert_eq!(node.memory().held(3), 0);
 
     let mut draft = node.draft(3, None).expect("draft");
     node.write(tenant(3, 100, State::Suspended))
@@ -1374,7 +1493,19 @@ where
     Fut: Future<Output = T> + 'static,
     T: 'static,
 {
-    let world: Shared = Rc::default();
+    limited_cores(driver, None, stop, check)
+}
+
+fn limited_cores<F, Fut, T>(driver: &Rc<SimDriver>, memory: Option<u64>, stop: bool, check: F) -> T
+where
+    F: FnOnce(Vec<Node<Simulated>>, u16) -> Fut + 'static,
+    Fut: Future<Output = T> + 'static,
+    T: 'static,
+{
+    let world: Shared = Rc::new(RefCell::new(World {
+        memory,
+        ..World::default()
+    }));
     let machine = Machine::new(Rc::clone(driver), 3, Stalls::default());
     let setup_store = Setup {
         cores: 2,

@@ -20,6 +20,7 @@ pub struct Config {
     pub tls: Tls,
     pub session: intake::Config,
     pub limits: intake::Limits,
+    pub queue: u64,
     pub mx: intake::Limits,
     pub listen: Vec<Listen>,
     pub api: Option<Api>,
@@ -126,6 +127,10 @@ pub fn parse(text: &str) -> Result<Config, Error> {
     if let Some(table) = root.table("guard") {
         guard(table, &mut limits, 1 << 20)?;
     }
+    let queue = match root.table("queue") {
+        Some(table) => queue(table)?,
+        None => sched::QUEUE_MEMORY,
+    };
     let mut mx = intake::Limits::default();
     if let Some(table) = root.table("mx") {
         guard(table, &mut mx, intake::HOLD as u64)?;
@@ -170,6 +175,7 @@ pub fn parse(text: &str) -> Result<Config, Error> {
         tls,
         session,
         limits,
+        queue,
         mx,
         listen,
         api,
@@ -606,6 +612,13 @@ fn guard(mut table: Table, limits: &mut intake::Limits, floor: u64) -> Result<()
     limits.budget = size(&mut table, "budget", floor, 1 << 40, limits.budget)?;
     limits.ask = duration(&mut table, "ask", limits.ask)?;
     table.finish()
+}
+
+fn queue(mut table: Table) -> Result<u64, Error> {
+    let default = usize::try_from(sched::QUEUE_MEMORY).unwrap_or(usize::MAX);
+    let memory = size(&mut table, "memory", 16 << 20, 1 << 40, default)?;
+    table.finish()?;
+    Ok(memory as u64)
 }
 
 fn listen(tables: Vec<Table>) -> Result<Vec<Listen>, Error> {
