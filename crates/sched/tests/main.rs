@@ -5,5 +5,6 @@ mod memory;
 mod node;
 mod policy;
 mod report;
+mod signing;
 mod start;
 mod tenancy;

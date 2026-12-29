@@ -76,6 +76,7 @@ pub enum Request {
         lock: [u8; 8],
         after: u32,
     },
+    Signing,
 }
 
 pub enum Answer {
@@ -112,6 +113,9 @@ pub enum Answer {
         mac: Secret<32>,
     },
     Export(Exported),
+    Signing {
+        places: u32,
+    },
     Refused(Error),
 }
 
@@ -314,6 +318,7 @@ impl Request {
             ),
             Self::Recovery => frame(out, 13, id, &[]),
             Self::Export { lock, after } => frame(out, 14, id, &[lock, &after.to_le_bytes()]),
+            Self::Signing => frame(out, 15, id, &[]),
         }
     }
 
@@ -440,6 +445,7 @@ impl Request {
                 lock: r.array()?,
                 after: r.u32()?,
             },
+            15 => Self::Signing,
             _ => return Err(Error::Bad),
         };
         r.end()?;
@@ -541,6 +547,7 @@ impl Answer {
                     &[&next, &named, &tenants, &sealed, &page.sealed],
                 );
             }
+            Self::Signing { places } => frame(out, 0x88, id, &[&places.to_le_bytes()]),
             Self::Refused(error) => frame(out, 0xff, id, &[&[refusal_code(*error)]]),
         }
     }
@@ -625,6 +632,7 @@ impl Answer {
                 },
                 sealed: r.bytes()?,
             }),
+            0x88 => Self::Signing { places: r.u32()? },
             0xff => Self::Refused(refusal(r.u8()?)),
             _ => return Err(Error::Bad),
         };
@@ -650,6 +658,7 @@ impl Answer {
             Self::Signature(signature) => 2 + signature.len(),
             Self::Recovery { .. } => 64,
             Self::Export(page) => 8 + 8 * page.tenants.len() + page.sealed.len(),
+            Self::Signing { .. } => 4,
             Self::Refused(_) => 1,
         }
     }
@@ -771,6 +780,7 @@ mod tests {
                 lock: [4; 8],
                 after: 5,
             },
+            Request::Signing,
         ]
     }
 
@@ -853,6 +863,7 @@ mod tests {
                 tenants: vec![(8, 9), (u32::MAX, 1)],
                 sealed: vec![7; 3_300],
             }),
+            Answer::Signing { places: 16 },
             Answer::Refused(Error::Busy),
             Answer::Refused(Error::Conflict),
             Answer::Refused(Error::Recovery),

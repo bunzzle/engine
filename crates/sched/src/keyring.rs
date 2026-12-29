@@ -838,6 +838,10 @@ impl Keys for Keyring {
         })
     }
 
+    fn signing_places(&self) -> Option<usize> {
+        self.ring.signing_places()
+    }
+
     fn sign(
         &self,
         tenant: u32,

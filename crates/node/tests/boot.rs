@@ -600,7 +600,18 @@ fn metrics_are_served_for_every_core() {
         assert!(text.contains("bunzzle_queue_over_share_total{core=\"0\"} 0\n"));
         assert!(text.contains("bunzzle_queue_full_total{core=\"0\"} 0\n"));
         assert!(text.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
         for core in 0..CORES {
+            let places = if core == 0 { 3 * threads } else { 0 };
+            for (name, value) in [
+                ("places", places),
+                ("waiting", 0),
+                ("waited_total", 0),
+                ("given_up_total", 0),
+            ] {
+                let line = format!("bunzzle_signing_{name}{{core=\"{core}\"}} {value}\n");
+                assert!(text.contains(&line), "{line}");
+            }
             assert!(text.contains(&format!("bunzzle_core_up{{core=\"{core}\"}} 1\n")));
             assert!(text.contains(&format!("bunzzle_queue_recipients{{core=\"{core}\"}} 0\n")));
         }

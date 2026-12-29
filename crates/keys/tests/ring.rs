@@ -204,6 +204,7 @@ enum Fake {
         finish: Rc<Cell<Option<rt::Receiver<()>>>>,
     },
     DelaysRetention,
+    Signs(u32),
     CrossesMidnight(Rc<SimDriver>),
     CrossesForceTime(Rc<SimDriver>),
 }
@@ -304,6 +305,10 @@ async fn fake(host: u8, keys: (Secret<16>, Secret<16>), mode: Fake) -> Rc<Cell<u
                             {
                                 Answer::Key(Secret::new([9; 32]))
                             }
+                            Ok(Request::Signing) => match &mode {
+                                Fake::Signs(places) => Answer::Signing { places: *places },
+                                _ => Answer::Refused(Error::Bad),
+                            },
                             Ok(Request::Unwrap { .. }) => {
                                 hold_unwrap(&mode, &stream, id);
                                 continue;
@@ -2134,6 +2139,59 @@ fn hello_finished_after_a_group_failure_keeps_no_naming_keys() {
         })
         .await
         .expect("late hello test timed out");
+    });
+}
+
+#[test]
+fn a_ring_learns_the_signing_limit_and_works_with_a_server_that_has_none() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    run(&driver, async {
+        let settings_with = |signers| Settings {
+            signers,
+            ..Settings::default()
+        };
+        let _server = serve_with_settings("/signing", 1, settings_with(3)).await;
+        let ring = Ring::new(hosts(&[1]).0, settings());
+        assert_eq!(ring.signing_places(), None);
+        ring.hello().await.expect("hello");
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(ring.signing_places(), Some(12));
+
+        let naming = (Secret::new([1; 16]), Secret::new([2; 16]));
+        let closed = fake(2, naming, Fake::Answers(DAY, 2)).await;
+        let old = Ring::new(hosts(&[2]).0, settings());
+        old.hello().await.expect("hello");
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(old.signing_places(), None);
+        old.open(4, 1).await.expect("still connected");
+        assert_eq!((closed.get(), old.stats().connects), (0, 1));
+    });
+}
+
+#[test]
+fn a_ring_asks_for_the_signing_limit_again_after_a_reconnect() {
+    let driver = Rc::new(SimDriver::new(4, quiet()));
+    let network = Rc::clone(&driver);
+    run(&driver, async move {
+        let naming = || (Secret::new([1; 16]), Secret::new([2; 16]));
+        let _first = fake(1, naming(), Fake::Signs(12)).await;
+        let _second = fake(2, naming(), Fake::Signs(4)).await;
+        let ring = Ring::new(hosts(&[1, 2]).0, settings());
+        ring.hello().await.expect("hello");
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(ring.signing_places(), Some(12));
+
+        network.set_reachable(at(1).ip(), false);
+        network.reset_connection(at(1));
+        rt::timeout(Duration::from_secs(30), async {
+            while ring.open(4, 1).await.is_err() {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("connected again");
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(ring.signing_places(), Some(4));
     });
 }
 

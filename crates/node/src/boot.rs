@@ -69,7 +69,8 @@ impl Plan {
         guard: [u8; 16],
     ) -> Self {
         let cores = config.cores;
-        let meshes = Meshes::limited(cores, config.queue);
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let meshes = Meshes::limited(cores, config.queue).with_signing(3 * threads);
         let board = config
             .metrics
             .as_ref()
