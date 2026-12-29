@@ -1126,6 +1126,50 @@ fn a_slow_upload_leaves_memory_for_other_tenants() {
 }
 
 #[test]
+fn a_started_upload_is_refused_when_others_take_the_memory() {
+    let cluster = started(5, 1);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        let tokens = prepare(&nodes).await;
+        let large = text_body_of(700_000);
+        let budget = 3 * held_by(&nodes[0], large.len());
+        let first = held_by(&nodes[0], 65_536);
+        let guard = guard_with(Limits {
+            budget,
+            ..Limits::default()
+        });
+        let forwards = Mesh::new(2);
+        let ends = forwards.take(0).expect("ends");
+        let config = ApiConfig::new("mx1.example.net".into());
+        let ports = serve_guarded(&nodes[0], 5, config, ends, &guard).await;
+        let request = post(&tokens.first, &large);
+        let start = request.len() - large.len() + 27;
+        for (free, status, code) in [(650_000, 429, "rate_limited"), (100, 503, "unavailable")] {
+            let before = stored(&nodes).len();
+            let mut upload = Http::plain().await;
+            upload.send(&request[..start]).await;
+            until("reserved", || guard.stats().reserved >= first).await;
+            let taken = budget - guard.stats().reserved - free;
+            let others = guard.reserve(Some(99), taken).expect("others");
+            upload.try_send(&request[start..]).await;
+            let reply = upload.reply().await.expect("reply");
+            assert_eq!((reply.status, reply.code().as_str()), (status, code));
+            assert!(upload.closed().await);
+            assert_eq!(guard.stats().reserved, taken);
+            assert_eq!(stored(&nodes).len(), before);
+            drop(others);
+            let mut again = Http::plain().await;
+            again.send(&request).await;
+            again.reply().await.expect("reply").id();
+            assert_eq!(stored(&nodes).len(), before + 1);
+        }
+        assert_eq!(guard.stats().reserved, 0);
+        ports.close().await;
+    });
+    cluster.stop();
+}
+
+#[test]
 fn small_messages_fit_a_small_budget_and_larger_ones_are_too_large() {
     let cluster = started(5, 1);
     let nodes = cluster.nodes.clone();
