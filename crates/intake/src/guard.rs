@@ -160,7 +160,7 @@ impl Reserved {
         let inner = &self.inner;
         let more = bytes.saturating_sub(self.bytes);
         if more > 0 {
-            inner.fits(sharer, more, 1)?;
+            inner.fits(sharer, more)?;
         }
         inner.count(self.tenant, |held| {
             held.bytes = held.bytes - self.bytes + bytes;
@@ -243,9 +243,19 @@ impl Guard {
         })
     }
 
+    pub fn largest(&self) -> usize {
+        let budget = self.inner.limits.budget;
+        usize::try_from(share(budget as u64, 0)).map_or(budget, |most| most.min(budget))
+    }
+
+    pub fn room(&self, tenant: u32, bytes: usize) -> Result<(), Denied> {
+        self.inner.fits(Some(tenant), bytes)
+    }
+
     pub fn reserve(&self, tenant: Option<u32>, bytes: usize) -> Result<Reserved, Denied> {
         let inner = &self.inner;
-        inner.fits(tenant, bytes, 0)?;
+        let again = tenant.filter(|tenant| inner.uploads.borrow().contains_key(tenant));
+        inner.fits(again, bytes)?;
         inner.count(tenant, |held| {
             held.open += 1;
             held.bytes += bytes;
@@ -326,18 +336,17 @@ impl Guard {
 }
 
 impl Inner {
-    fn fits(&self, tenant: Option<u32>, more: usize, own: usize) -> Result<(), Denied> {
+    fn fits(&self, sharer: Option<u32>, more: usize) -> Result<(), Denied> {
         let free = self.limits.budget.saturating_sub(self.reserved.get());
         if more > free {
             self.busy.set(self.busy.get() + 1);
             return Err(Denied::Full);
         }
-        let uploads = self.uploads.borrow();
-        let held = tenant.and_then(|tenant| uploads.get(&tenant).copied());
-        let Some(held) = held.filter(|held| held.open > own) else {
+        let Some(tenant) = sharer else {
             return Ok(());
         };
-        if more as u64 > share(free as u64, held.bytes as u64) {
+        let held = self.uploads.borrow().get(&tenant).map_or(0, |u| u.bytes);
+        if more as u64 > share(free as u64, held as u64) {
             self.over_share.set(self.over_share.get() + 1);
             return Err(Denied::Share);
         }

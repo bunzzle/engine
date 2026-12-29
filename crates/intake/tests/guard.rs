@@ -326,7 +326,7 @@ fn a_tenant_with_many_uploads_leaves_memory_for_others() {
 }
 
 #[test]
-fn one_upload_may_use_all_the_memory_and_a_second_one_only_a_share() {
+fn an_upload_grows_only_within_the_share_of_its_tenant() {
     let limits = Limits {
         budget: 1_000,
         ..Limits::default()
@@ -335,22 +335,36 @@ fn one_upload_may_use_all_the_memory_and_a_second_one_only_a_share() {
     machine.block_on(0, async move {
         let guard = &guards[0];
         let mut large = guard.reserve(Some(1), 100).expect("large");
-        assert!(large.resize(1_000).is_ok());
-        assert!(guard.reserve(Some(2), 1).is_err());
-        assert_eq!((guard.stats().busy, guard.stats().over_share), (1, 0));
+        assert_eq!(guard.largest(), 800);
+        assert_eq!(guard.room(1, 701), Err(Denied::Share));
+        assert_eq!(guard.room(1, 1_000), Err(Denied::Full));
+        assert!(guard.room(1, 700).is_ok());
+        assert_eq!(guard.stats().reserved, 100);
+        assert_eq!(large.resize(801), Err(Denied::Share));
+        assert!(large.resize(800).is_ok());
+        let first = guard.reserve(Some(2), 200).expect("all that is free");
+        assert!(guard.reserve(Some(3), 1).is_err());
+        assert_eq!((guard.stats().busy, guard.stats().over_share), (2, 2));
+        drop(first);
         assert!(large.resize(600).is_ok());
         assert!(guard.reserve(Some(1), 201).is_err());
         let mut small = guard.reserve(Some(1), 200).expect("in the share");
         assert!(large.resize(601).is_err());
-        assert_eq!((guard.stats().busy, guard.stats().over_share), (1, 2));
+        assert_eq!((guard.stats().busy, guard.stats().over_share), (2, 4));
         assert_eq!(large.finish(801), Err(Denied::Full));
         assert!(large.finish(800).is_ok() && large.finish(600).is_ok());
         assert_eq!(guard.stats().reserved, 800);
         let mut other = guard.reserve(Some(2), 10).expect("other");
-        assert!(other.resize(200).is_ok());
+        assert!(other.resize(161).is_err() && other.resize(160).is_ok());
         drop(large);
-        assert!(small.resize(800).is_ok());
+        assert!(small.resize(673).is_err() && small.resize(672).is_ok());
+        assert!(small.finish(840).is_ok());
         assert_eq!(guard.stats().reserved, 1_000);
         assert!(guard.reserve(None, 1).is_err());
+        drop((small, other));
+        for tenant in [1, 2] {
+            assert!(guard.reserve(Some(tenant), 1_000).is_ok());
+        }
+        assert_eq!(guard.stats().reserved, 0);
     });
 }
