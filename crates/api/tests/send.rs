@@ -1100,6 +1100,7 @@ fn a_slow_upload_leaves_memory_for_other_tenants() {
         let mut upload = Http::plain().await;
         let mut sent = 0;
         for (until_byte, held) in [
+            (head, held_by(&nodes[0], 65_536)),
             (head + 27, held_by(&nodes[0], 65_536)),
             (head + 300_000, held_by(&nodes[0], 365_536)),
             (request.len() - 1, need),
@@ -1119,6 +1120,38 @@ fn a_slow_upload_leaves_memory_for_other_tenants() {
         let stats = guard.stats();
         assert_eq!((stats.reserved, stats.busy, stats.over_share), (0, 0, 0));
         assert!(stats.peak <= budget);
+        ports.close().await;
+    });
+    cluster.stop();
+}
+
+#[test]
+fn small_messages_fit_a_small_budget_and_larger_ones_are_too_large() {
+    let cluster = started(5, 1);
+    let nodes = cluster.nodes.clone();
+    cluster.run(async move {
+        let tokens = prepare(&nodes).await;
+        let small = text_body_of(60_000);
+        let large = text_body_of(100_000);
+        let need = held_by(&nodes[0], large.len());
+        let guard = guard_with(Limits {
+            budget: need + large.len() + 1_000,
+            ..Limits::default()
+        });
+        assert!(guard.largest() < held_by(&nodes[0], small.len()));
+        let forwards = Mesh::new(2);
+        let ends = forwards.take(0).expect("ends");
+        let config = ApiConfig::new("mx1.example.net".into());
+        let ports = serve_guarded(&nodes[0], 5, config, ends, &guard).await;
+
+        let mut http = Http::plain().await;
+        http.post(&tokens.first, &small).await.id();
+        http.try_send(&post(&tokens.first, &large)).await;
+        let reply = http.reply().await.expect("reply");
+        assert_eq!((reply.status, reply.code().as_str()), (413, "too_large"));
+        assert!(http.closed().await);
+        let stats = guard.stats();
+        assert_eq!((stats.reserved, stats.busy, stats.over_share), (0, 0, 0));
         ports.close().await;
     });
     cluster.stop();

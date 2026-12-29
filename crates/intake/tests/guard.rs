@@ -361,5 +361,10 @@ fn an_upload_grows_only_within_the_share_of_its_tenant() {
         assert!(small.finish(840).is_ok());
         assert_eq!(guard.stats().reserved, 1_000);
         assert!(guard.reserve(None, 1).is_err());
+        drop((small, other));
+        for tenant in [1, 2] {
+            assert!(guard.reserve(Some(tenant), 1_000).is_ok());
+        }
+        assert_eq!(guard.stats().reserved, 0);
     });
 }
