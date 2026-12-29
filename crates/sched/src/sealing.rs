@@ -108,6 +108,10 @@ pub trait Keys: KeySource {
         Box::pin(async { Err(KeyError::Unavailable) })
     }
 
+    fn signing_places(&self) -> Option<usize> {
+        None
+    }
+
     fn sign(
         &self,
         _tenant: u32,

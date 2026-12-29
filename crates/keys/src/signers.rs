@@ -122,6 +122,10 @@ impl Signers {
         4 * self.threads.max(1)
     }
 
+    pub fn limit_with_reserve(&self) -> usize {
+        self.limit() + self.threads.max(1)
+    }
+
     pub(crate) fn submit(&self, job: Job, done: impl FnOnce(Done) + Send + 'static) {
         match &self.queue {
             Some(queue) => {
@@ -155,7 +159,7 @@ mod tests {
     fn threads_sign_every_job_and_stop_on_drop() {
         let key = Arc::new(DkimKey::generate(DkimAlg::Ed25519Sha256).expect("key"));
         let signers = Signers::new(3);
-        assert_eq!(signers.limit(), 12);
+        assert_eq!((signers.limit(), signers.limit_with_reserve()), (12, 15));
         let (sent, results) = mpsc::channel();
         for n in 0..30u8 {
             let sent = sent.clone();

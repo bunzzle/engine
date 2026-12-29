@@ -84,6 +84,7 @@ impl Transport for Idle {
                 seen.faults.borrow_mut().push(match fault {
                     Fault::Unopened { .. } => "unopened",
                     Fault::Keys => "keys",
+                    Fault::Busy => "busy",
                     Fault::Signer(_) => "signer",
                     Fault::Format(_) => "format",
                     Fault::Recipients(_) => "recipients",

@@ -7,6 +7,7 @@ use rt::{Ends, Mesh};
 use store::Changes;
 
 use crate::node::Note;
+use crate::signing::{SIGNING_PLACES, SigningPlaces};
 
 #[derive(Clone)]
 pub(crate) struct Unsaved(Arc<[AtomicU64]>);
@@ -32,6 +33,7 @@ impl Unsaved {
 pub struct NoteMesh {
     notes: Mesh<Note>,
     unsaved: Unsaved,
+    pub(crate) signing: SigningPlaces,
 }
 
 impl NoteMesh {
@@ -39,6 +41,7 @@ impl NoteMesh {
         Self {
             notes: Mesh::new(cores),
             unsaved: Unsaved::new(cores),
+            signing: SigningPlaces::new(SIGNING_PLACES),
         }
     }
 
@@ -46,6 +49,7 @@ impl NoteMesh {
         Some(NoteEnds {
             notes: self.notes.take(core)?,
             unsaved: self.unsaved.clone(),
+            signing: self.signing.clone(),
         })
     }
 }
@@ -53,6 +57,7 @@ impl NoteMesh {
 pub struct NoteEnds {
     pub(crate) notes: Ends<Note>,
     pub(crate) unsaved: Unsaved,
+    pub(crate) signing: SigningPlaces,
 }
 
 #[derive(Clone)]

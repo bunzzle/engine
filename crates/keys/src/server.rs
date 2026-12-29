@@ -353,6 +353,9 @@ impl Core {
                 version,
             } => self.hook(tenant, generation, hook, version),
             Request::Recovery => self.recovery().await,
+            Request::Signing => Answer::Signing {
+                places: u32::try_from(self.signers.limit()).unwrap_or(u32::MAX),
+            },
             Request::Export { lock, after } => self.export(lock, after).await,
             Request::Delete { tenant, generation } => {
                 self.dkim
@@ -553,7 +556,11 @@ impl Core {
         id: (u32, u32, u32),
         blob: Option<Arc<[u8]>>,
     ) -> Option<Answer> {
-        if self.jobs >= self.signers.limit() {
+        let limit = match job {
+            Job::Sign { .. } => self.signers.limit(),
+            Job::New { .. } | Job::Load { .. } => self.signers.limit_with_reserve(),
+        };
+        if self.jobs >= limit {
             self.stats.borrow_mut().dkim_busy += 1;
             return Some(Answer::Refused(Error::Busy));
         }

@@ -1936,6 +1936,35 @@ fn signs_over_the_queue_bound_are_busy() {
 }
 
 #[test]
+fn keys_are_made_and_loaded_while_signs_fill_their_limit() {
+    let driver = Rc::new(SimDriver::new(27, quiet()));
+    run(&driver, async {
+        let server = start(Settings::default()).await;
+        let client = Rc::new(client().await);
+        created(&client, 1).await;
+        let ed = DkimAlg::Ed25519Sha256;
+        made(client.call(&dkim_new(1, 1, ed)).await.expect("new"));
+        for key in 2..10u32 {
+            let signs: Vec<_> = (0..20u8)
+                .map(|n| {
+                    let client = Rc::clone(&client);
+                    spawn(async move { client.call(&sign(1, 1, ed, [n; 32])).await })
+                })
+                .collect();
+            let making = Rc::clone(&client);
+            let new = spawn(async move { making.call(&dkim_new(1, key, ed)).await });
+            made(new.await.expect("new"));
+            for signed in signs {
+                drop(signed.await.expect("sign"));
+            }
+        }
+        assert!(server.stats().dkim_busy > 0);
+        let answer = client.call(&Request::Signing).await.expect("signing");
+        assert!(matches!(answer, Answer::Signing { places: 4 }));
+    });
+}
+
+#[test]
 fn a_sign_queued_before_a_delete_returns_no_signature() {
     let driver = Rc::new(SimDriver::new(25, quiet()));
     run(&driver, async {

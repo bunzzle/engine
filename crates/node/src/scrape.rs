@@ -58,6 +58,10 @@ catalog! {
     MessagesExpired: Counter, "messages_expired", "Messages expired before delivery";
     AttemptsUnrouted: Counter, "attempts_unrouted", "Delivery attempts that found no route";
     AttemptsUnreadable: Counter, "attempts_unreadable", "Delivery attempts skipped because the message could not be read";
+    SigningPlaces: Gauge, "signing_places", "Messages all cores may sign at the same time, reported by core 0";
+    SigningWaiting: Gauge, "signing_waiting", "Messages waiting to be signed on all cores, reported by core 0";
+    SigningWaited: Counter, "signing_waited", "Messages that waited to be signed on all cores, reported by core 0";
+    SigningGivenUp: Counter, "signing_given_up", "Messages put back because signing took too long on all cores, reported by core 0";
     SigningFaults: Counter, "signing_faults", "Signing attempts refused for a message format fault";
     SuppressionsBounced: Counter, "suppressions_bounced", "Recipients suppressed after a mailbox-level hard failure";
     SuppressionsBounceFailed: Counter, "suppressions_bounce_failed", "Mailbox-level hard failures that could not be suppressed";
@@ -220,6 +224,16 @@ impl<T: Transport + 'static> Sources<'_, T> {
         set(Id::QueueMemoryLimit, memory.limit);
         set(Id::QueueOverShare, memory.over_share);
         set(Id::QueueFull, memory.full);
+    }
+
+    fn write_signing(&self, slab: &Slab) {
+        let set = |id: Id, value: u64| slab.set(id as usize, value);
+        let wide = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+        let signing = self.node.sched().signing_stats();
+        set(Id::SigningPlaces, wide(signing.places));
+        set(Id::SigningWaiting, wide(signing.waiting));
+        set(Id::SigningWaited, signing.waited);
+        set(Id::SigningGivenUp, signing.given_up);
     }
 
     fn write(&self, slab: &Slab) {
@@ -401,6 +415,7 @@ async fn publish<T: Transport + 'static>(
         sources.write(slab);
         if core == 0 {
             sources.write_memory(slab);
+            sources.write_signing(slab);
         }
         sources.write_tenants(board, core);
         slab.publish(wall_ms());

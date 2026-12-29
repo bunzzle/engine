@@ -161,12 +161,22 @@ impl Keys for Toy {
     }
 
     fn dkim_new(&self, _: u32, _: u32, _: u32, _: DkimAlg) -> Made<'_> {
+        if SIGNER.with_borrow(Option::is_some) {
+            return Box::pin(async { Ok((vec![1; 32], vec![2; 16])) });
+        }
         let made =
             RETURN_PROBE.with_borrow(|probe| probe.as_ref().map(|_| (vec![1; 32], vec![2; 16])));
         Box::pin(std::future::ready(made.ok_or(KeyError::Unavailable)))
     }
 
-    fn sign(&self, _: u32, _: u32, _: u32, _: DkimAlg, _: [u8; 32]) -> Signed<'_> {
+    fn signing_places(&self) -> Option<usize> {
+        SIGNER.with_borrow(|signer| signer.as_ref().map(|s| s.places))
+    }
+
+    fn sign(&self, tenant: u32, _: u32, _: u32, _: DkimAlg, _: [u8; 32]) -> Signed<'_> {
+        if let Some(signer) = SIGNER.with_borrow(Clone::clone) {
+            return Box::pin(async move { signer.sign(tenant).await });
+        }
         let signature = RETURN_PROBE.with_borrow(|probe| probe.as_ref().map(|_| vec![3; 64]));
         Box::pin(std::future::ready(signature.ok_or(KeyError::Unavailable)))
     }
@@ -240,6 +250,98 @@ impl Keys for Toy {
 
 pub(crate) struct Idle;
 
+pub(crate) struct Signer {
+    pub(crate) places: usize,
+    pub(crate) limit: usize,
+    pub(crate) job: Cell<Duration>,
+    pub(crate) down: Cell<bool>,
+    pub(crate) jobs: Cell<usize>,
+    pub(crate) most: Cell<usize>,
+    pub(crate) refused: Cell<usize>,
+    pub(crate) calls: RefCell<Vec<(u32, rt::Instant)>>,
+    pub(crate) sent: RefCell<Vec<(MessageId, u32, u32, rt::Instant)>>,
+    pub(crate) waits: RefCell<Vec<u64>>,
+    free_at: Cell<Option<rt::Instant>>,
+}
+
+struct Job<'a>(&'a Cell<usize>);
+
+impl Drop for Job<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+impl Signer {
+    pub(crate) fn install(places: usize, limit: usize, job: Duration) -> Rc<Self> {
+        let signer = Rc::new(Self {
+            places,
+            limit,
+            job: Cell::new(job),
+            down: Cell::default(),
+            jobs: Cell::default(),
+            most: Cell::default(),
+            refused: Cell::default(),
+            calls: RefCell::default(),
+            sent: RefCell::default(),
+            waits: RefCell::default(),
+            free_at: Cell::default(),
+        });
+        SIGNER.set(Some(Rc::clone(&signer)));
+        signer
+    }
+
+    pub(crate) fn remove() {
+        SIGNER.set(None);
+    }
+
+    async fn sign(&self, tenant: u32) -> Result<Vec<u8>, KeyError> {
+        let now = rt::now();
+        self.calls.borrow_mut().push((tenant, now));
+        if self.down.get() {
+            sleep(self.job.get()).await;
+            return Err(KeyError::Unavailable);
+        }
+        if self.jobs.get() >= self.limit {
+            self.refused.set(self.refused.get() + 1);
+            return Err(KeyError::Busy);
+        }
+        self.jobs.set(self.jobs.get() + 1);
+        self.most.set(self.most.get().max(self.jobs.get()));
+        let _working = Job(&self.jobs);
+        let start = self.free_at.get().map_or(now, |at| at.max(now));
+        self.free_at.set(Some(start + self.job.get()));
+        rt::sleep_until(start + self.job.get()).await;
+        Ok(vec![3; 64])
+    }
+
+    async fn send(&self, attempt: Attempt) -> Vec<Answered> {
+        let prepared = attempt.outgoing.prepare().await;
+        if let Err(fault) = prepared {
+            let answers = fault.answers(&attempt.recipients);
+            self.waits
+                .borrow_mut()
+                .extend(answers.iter().filter_map(|a| match a.answer {
+                    Answer::Later(wait) => Some(wait),
+                    _ => None,
+                }));
+            return answers;
+        }
+        let answered = |c: &sched::Claimed| {
+            let sent = (attempt.message, attempt.tenant, c.recipient, rt::now());
+            self.sent.borrow_mut().push(sent);
+            Answered {
+                recipient: c.recipient,
+                answer: Answer::Delivered,
+                reply: Vec::new(),
+                event: None,
+                bounced: None,
+            }
+        };
+        attempt.recipients.iter().map(answered).collect()
+    }
+}
+
 thread_local! {
     static RESTORED: RefCell<Option<Vec<Restore>>> = const { RefCell::new(None) };
     static TICKS: Cell<u32> = const { Cell::new(0) };
@@ -250,6 +352,7 @@ thread_local! {
     static UNWRAP_DOWN: Cell<bool> = const { Cell::new(false) };
     static LISTED: RefCell<BTreeMap<[u8; 16], Vec<String>>> = const { RefCell::new(BTreeMap::new()) };
     static RETURN_PROBE: RefCell<Option<ReturnProbe>> = const { RefCell::new(None) };
+    static SIGNER: RefCell<Option<Rc<Signer>>> = const { RefCell::new(None) };
     static OUTGOING: Cell<Option<OutgoingProbe>> = const { Cell::new(None) };
 }
 
@@ -390,6 +493,9 @@ impl Transport for Idle {
             observe.outgoing.set(Some(attempt.outgoing));
             observe.ready.send(()).expect("outgoing observer");
             return Vec::new();
+        }
+        if let Some(signer) = SIGNER.with_borrow(Clone::clone) {
+            return signer.send(attempt).await;
         }
         answer(attempt).await
     }
@@ -541,7 +647,7 @@ fn started_tuned(
     .expect("start")
 }
 
-fn started_with_keys(driver: &Rc<SimDriver>, cores: u16) -> Cluster {
+pub(crate) fn started_with_keys(driver: &Rc<SimDriver>, cores: u16) -> Cluster {
     try_started(driver, cores, 0, None, true, &settings_named(NAMING)).expect("start")
 }
 
@@ -582,7 +688,7 @@ fn keyring_with_batches(retention: u16, settings: RingSettings, batches: BatchSe
     Keyring::new(Ring::new(connect, settings), retention, batches)
 }
 
-async fn keys_listening() {
+pub(crate) async fn keys_listening() {
     for _ in 0..100 {
         if TcpStream::connect(KEYS_AT).await.is_ok() {
             return;
@@ -1607,7 +1713,7 @@ pub(crate) async fn accept_listed(
 ) -> (MessageId, [u8; spool::WRAP]) {
     let (draft, message) = listed_with_head(
         node,
-        shard,
+        (1, shard),
         addresses,
         expiry,
         &[1; 10],
@@ -1622,14 +1728,14 @@ pub(crate) async fn accept_listed(
 
 async fn listed_with_head(
     node: &Node<Idle>,
-    shard: u16,
+    (tenant, shard): (u32, u16),
     addresses: &[&str],
     expiry: u64,
     envelope: &[u8],
     headers: &[u8],
     chained: bool,
 ) -> (Draft, Message) {
-    let mut draft = node.draft(1, None).expect("draft");
+    let mut draft = node.draft(tenant, None).expect("draft");
     for address in addresses {
         node.recipient(&mut draft, address)
             .await
@@ -1676,7 +1782,7 @@ async fn listed_with_head(
         .expect("slice");
     let message = Message {
         id,
-        tenant: 1,
+        tenant,
         head,
         body,
         slices: vec![slice],
@@ -1684,6 +1790,42 @@ async fn listed_with_head(
     let listed = addresses.iter().map(|a| (*a).to_owned()).collect();
     LISTED.with_borrow_mut(|l| l.insert(id.bytes(), listed));
     (draft, message)
+}
+
+pub(crate) async fn signing_keys(nodes: &[Node<Idle>], tenants: &[u32]) {
+    let control = control_of(nodes);
+    for &id in tenants {
+        configure(nodes, vec![tenant(id, 1, State::Active)]).await;
+        let alg = DkimAlg::Ed25519Sha256;
+        let key = control.dkim_new(id, alg, "example.org", "s1").await;
+        dkim_everywhere(nodes, id, key.expect("dkim").id).await;
+    }
+}
+
+pub(crate) async fn accept_signed(node: &Node<Idle>, tenant: u32, addresses: &[&str]) -> MessageId {
+    let alg = DkimAlg::Ed25519Sha256;
+    let key = (1..100).find(|&key| node.table().dkim(tenant, key).is_some());
+    let envelope = Envelope {
+        sender: "sender@example.org".to_owned(),
+        signatures: vec![(key.expect("key"), alg)],
+        ..Envelope::default()
+    };
+    let envelope = envelope.encode().expect("envelope");
+    let headers = pending_headers(alg, "example.org", "s1", b"From: sender@example.org\r\n");
+    let shard = owned_shard(node).await;
+    let (draft, message) = listed_with_head(
+        node,
+        (tenant, shard),
+        addresses,
+        u64::MAX / 2,
+        &envelope,
+        &headers,
+        false,
+    )
+    .await;
+    let id = message.id;
+    node.accept(draft, message).await.expect("accept");
+    id
 }
 
 const RETURN_SENDER: &str = "sender@news.example.org";
@@ -1781,7 +1923,7 @@ fn prepared_return_with_outage(
             answering(&nodes);
             let (draft, message) = listed_with_head(
                 node,
-                shard,
+                (1, shard),
                 addresses,
                 u64::MAX / 2,
                 &envelope,
@@ -2311,7 +2453,7 @@ fn test_held_keys(
             let shard = owned_shard(node).await;
             let (draft, message) = listed_with_head(
                 node,
-                shard,
+                (1, shard),
                 &["one@example.net"],
                 u64::MAX / 2,
                 &envelope,

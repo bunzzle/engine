@@ -1,9 +1,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::rc::Rc;
+use std::time::Duration;
 
 use control::{Table, tenant_keys};
 use crypto::{Ids, Opener as ChunkOpener, Wrap};
+use rt::{Receiver, Sender};
 use spool::{Chunks, Event, MessageId, Opened, Pinned, SLICE, Source, Spool, Stored};
 
 use crate::dkim::{sign, signer};
@@ -13,10 +16,14 @@ use crate::pause::Pause;
 use crate::policy::Answer;
 use crate::returns::{RETURN_PREFIX, fits, return_sender};
 use crate::sealing::{Keys, Opener, Unsealable, opener};
+use crate::signing::{SigningPlace, SigningPlaces};
 use crate::transport::{Answered, Claimed};
 
 pub const SIGNED_BYTES: usize = 16 << 20;
 pub const KEYS_WAIT: u64 = 30_000;
+pub const SIGNING_WAIT: Duration = Duration::from_secs(60);
+const SIGNING_AGAIN: u64 = 5_000;
+const BUSY_PAUSE: u64 = 20;
 const SIGNER_GONE: &[u8] = b"550 5.7.1 Signing key removed";
 const UNSIGNABLE: &[u8] = b"554 5.3.0 Stored message cannot be signed";
 const UNREADABLE: &[u8] = b"554 5.3.0 Stored recipients cannot be read";
@@ -100,6 +107,7 @@ pub enum Fault {
         day: u32,
     },
     Keys,
+    Busy,
     Signer(Opener),
     Format(Opener),
     Recipients(Opener),
@@ -120,7 +128,8 @@ impl Fault {
                 },
                 None,
             ),
-            Self::Keys => (Answer::Later(KEYS_WAIT), None),
+            Self::Keys => (Answer::Later(spread(KEYS_WAIT, claimed)), None),
+            Self::Busy => (Answer::Later(spread(SIGNING_AGAIN, claimed)), None),
             Self::Signer(opener) => (Answer::Failed, Some((opener, SIGNER_GONE))),
             Self::Format(opener) => (Answer::Failed, Some((opener, UNSIGNABLE))),
             Self::Recipients(opener) => (Answer::Failed, Some((opener, UNREADABLE))),
@@ -140,18 +149,43 @@ impl Fault {
     }
 }
 
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn spread(wait: u64, claimed: &[Claimed]) -> u64 {
+    let seed = claimed.first().map_or(0, |c| c.stamp.write);
+    wait + mix(seed) % (wait / 2)
+}
+
+fn busy_pause(place: &SigningPlace, tries: u64) -> Duration {
+    let longer = mix(place.ticket() ^ (tries << 48)) % (3 * BUSY_PAUSE);
+    Duration::from_millis(BUSY_PAUSE + longer)
+}
+
 pub(crate) struct Signing {
     keys: Rc<dyn Keys>,
     table: Rc<RefCell<Table>>,
+    places: SigningPlaces,
+    followers: RefCell<BTreeMap<MessageId, Vec<Sender<Told>>>>,
     cache: RefCell<Cache>,
     unsigned: Cell<u64>,
 }
 
 impl Signing {
-    pub(crate) fn new(keys: Rc<dyn Keys>, table: Rc<RefCell<Table>>) -> Self {
+    pub(crate) fn new(
+        keys: Rc<dyn Keys>,
+        table: Rc<RefCell<Table>>,
+        places: SigningPlaces,
+    ) -> Self {
         Self {
             keys,
             table,
+            places,
+            followers: RefCell::default(),
             cache: RefCell::new(Cache::default()),
             unsigned: Cell::new(0),
         }
@@ -266,6 +300,141 @@ impl Cache {
     }
 }
 
+type Told = Result<(), Unsigned>;
+
+#[derive(Clone, Copy)]
+enum Unsigned {
+    Gone,
+    Signer,
+    Format,
+    Keys,
+    Busy,
+}
+
+struct Leader<'a> {
+    signing: &'a Signing,
+    id: MessageId,
+}
+
+impl Leader<'_> {
+    fn tell(self, told: Told) {
+        let followers = self.signing.followers.borrow_mut().remove(&self.id);
+        for follower in followers.unwrap_or_default() {
+            let _ = follower.send(told);
+        }
+    }
+}
+
+impl Drop for Leader<'_> {
+    fn drop(&mut self) {
+        self.signing.followers.borrow_mut().remove(&self.id);
+    }
+}
+
+impl Signing {
+    fn lead(&self, id: MessageId) -> Result<Leader<'_>, Receiver<Told>> {
+        match self.followers.borrow_mut().entry(id) {
+            Entry::Vacant(free) => {
+                free.insert(Vec::new());
+                Ok(Leader { signing: self, id })
+            }
+            Entry::Occupied(mut followers) => {
+                let (tell, told) = rt::channel();
+                followers.get_mut().push(tell);
+                Err(told)
+            }
+        }
+    }
+}
+
+async fn signatures(
+    signing: &Signing,
+    stored: &Stored,
+    generation: u32,
+    envelope: &Envelope,
+    fields: &[dkim::Field<'_>],
+) -> Result<Fields, Unsigned> {
+    loop {
+        if let Some(signed) = signing.cache.borrow_mut().get(stored.id) {
+            return Ok(signed);
+        }
+        match signing.lead(stored.id) {
+            Ok(leader) => {
+                let signed = sign_all(signing, stored, generation, envelope, fields).await;
+                if let Ok(signed) = &signed {
+                    let mut cache = signing.cache.borrow_mut();
+                    cache.put(stored.id, Rc::clone(signed));
+                }
+                leader.tell(signed.as_ref().map(|_| ()).map_err(|unsigned| *unsigned));
+                return signed;
+            }
+            Err(mut told) => {
+                if let Some(Err(unsigned)) = told.recv().await {
+                    return Err(unsigned);
+                }
+            }
+        }
+    }
+}
+
+async fn sign_all(
+    signing: &Signing,
+    stored: &Stored,
+    generation: u32,
+    envelope: &Envelope,
+    fields: &[dkim::Field<'_>],
+) -> Result<Fields, Unsigned> {
+    if let Some(places) = signing.keys.signing_places() {
+        signing.places.resize(places);
+    }
+    let end = rt::now() + SIGNING_WAIT;
+    let entered = rt::timeout(SIGNING_WAIT, signing.places.enter(stored.tenant)).await;
+    if signing.keys.forgotten(stored.tenant, generation) {
+        return Err(Unsigned::Gone);
+    }
+    let Ok(place) = entered else {
+        signing.places.give_up();
+        return Err(Unsigned::Busy);
+    };
+    let owner = (stored.tenant, generation);
+    let mut signed = Vec::with_capacity(envelope.signatures.len());
+    for (at, (key, _)) in (1..).zip(&envelope.signatures) {
+        let digest = dkim::digest(fields, at).map_err(|_| Unsigned::Format)?;
+        let signature = signature(signing, owner, *key, digest, (&place, end)).await?;
+        signed.push(dkim::signed(fields[at].raw(), &signature).map_err(|_| Unsigned::Format)?);
+    }
+    Ok(signed.into())
+}
+
+async fn signature(
+    signing: &Signing,
+    (tenant, generation): (u32, u32),
+    key: u32,
+    digest: [u8; 32],
+    (place, end): (&SigningPlace, rt::Instant),
+) -> Result<Vec<u8>, Unsigned> {
+    let mut tries = 0;
+    loop {
+        let signature = sign(&signing.table, &*signing.keys, tenant, key, digest).await;
+        if signing.keys.forgotten(tenant, generation) {
+            return Err(Unsigned::Gone);
+        }
+        match signature {
+            Ok(signature) => return Ok(signature),
+            Err(Refusal::Signer) => return Err(Unsigned::Signer),
+            Err(Refusal::Busy) if rt::now() < end => {
+                tries += 1;
+                rt::sleep(busy_pause(place, tries)).await;
+            }
+            Err(Refusal::Busy) => {
+                signing.places.give_up();
+                return Err(Unsigned::Busy);
+            }
+            Err(_) => return Err(Unsigned::Keys),
+        }
+    }
+}
+
 async fn prepare(
     signing: &Signing,
     stored: &Stored,
@@ -273,7 +442,7 @@ async fn prepare(
     wanted: &[u32],
     pause: Pause,
 ) -> Result<Prepared, Fault> {
-    let (keys, table, cache) = (&*signing.keys, &*signing.table, &signing.cache);
+    let (keys, table) = (&*signing.keys, &*signing.table);
     let unopened = |fault, generation| Fault::Unopened {
         fault,
         generation,
@@ -313,30 +482,13 @@ async fn prepare(
         Err(None) => return Err(Fault::Recipients(opener)),
     };
     let count = envelope.signatures.len();
-    let cached = cache.borrow_mut().get(stored.id);
-    let signed = if let Some(signed) = cached {
-        signed
-    } else {
-        let mut signed = Vec::with_capacity(count);
-        for (at, (key, _)) in (1..=count).zip(&envelope.signatures) {
-            let Ok(digest) = dkim::digest(&fields, at) else {
-                return Err(Fault::Format(opener));
-            };
-            let signature = sign(table, keys, stored.tenant, *key, digest).await;
-            check_forgotten()?;
-            let signature = match signature {
-                Ok(signature) => signature,
-                Err(Refusal::Signer) => return Err(Fault::Signer(opener)),
-                Err(_) => return Err(Fault::Keys),
-            };
-            let Ok(field) = dkim::signed(fields[at].raw(), &signature) else {
-                return Err(Fault::Format(opener));
-            };
-            signed.push(field);
-        }
-        let signed: Rc<[Vec<u8>]> = signed.into();
-        cache.borrow_mut().put(stored.id, Rc::clone(&signed));
-        signed
+    let signed = match signatures(signing, stored, generation, &envelope, &fields).await {
+        Ok(signed) => signed,
+        Err(Unsigned::Gone) => return Err(unopened(Unsealable::Gone, generation)),
+        Err(Unsigned::Signer) => return Err(Fault::Signer(opener)),
+        Err(Unsigned::Format) => return Err(Fault::Format(opener)),
+        Err(Unsigned::Keys) => return Err(Fault::Keys),
+        Err(Unsigned::Busy) => return Err(Fault::Busy),
     };
     let rewritten = rewrite_sender(signing, stored, generation, &mut envelope, &recipients).await;
     check_forgotten()?;

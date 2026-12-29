@@ -67,6 +67,12 @@ impl Meshes {
         }
     }
 
+    #[must_use]
+    pub fn with_signing(self, places: usize) -> Self {
+        self.sched.signing.resize(places);
+        self
+    }
+
     pub fn take(&self, core: u16) -> Option<Links> {
         Some(Links {
             config: self.config.take(core)?,
