@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use control::{KIND_RPT, KIND_STS, Leases, Rate, Signal};
 use dns::{Found, Name, Record, Type};
-use rt::{Ends, Instant, JoinHandle, now, timeout, wall_ms};
+use rt::{Ends, Instant, JoinHandle, now, sleep, timeout, wall_ms};
 use sched::{
     Answer, Answered, Attempt, Body, Bounced, Destination, Envelope, EventBody, EventKind, Kind,
     OwnStats, Prepared, Recipient, ReportMail, Reported, Required, Restore, Ret, SiteRow,
@@ -22,6 +22,7 @@ use tls::{Connector, Observed, Refusal, Tlsa, Verify};
 use crate::address::{Bind, Local, Own, Rule};
 use crate::classify;
 use crate::conn::{Conn, Lost, left};
+use crate::crowded::Crowded;
 use crate::dane::{self, Dane};
 use crate::gzip::gzip;
 use crate::mail::{MAX_JSON, report_mail};
@@ -39,7 +40,6 @@ const ADDRESSES: usize = 10;
 const LOOKUP: Duration = Duration::from_secs(30);
 const CHUNK: usize = 64 * 1024;
 const DEAD_MOST: usize = 10_000;
-const CROWDED_MOST: usize = 10_000;
 const TEMPORARY: Answer = Answer::Deferred(Kind::Temporary);
 
 const NO_EGRESS: &[u8] = b"451 4.3.0 No egress address";
@@ -64,6 +64,7 @@ const TOO_BIG: &[u8] = b"552 5.3.4 Message too big for the receiving server";
 const UNSAFE: &[u8] = b"550 5.1.3 Address cannot be sent";
 
 pub struct Message<'a> {
+    pub tenant: u32,
     pub envelope: &'a Envelope,
     pub recipients: &'a [(u32, Recipient)],
     pub header: Header<'a>,
@@ -122,7 +123,7 @@ pub struct Deliver<D, L = Bind> {
     last: Cell<Option<IpAddr>>,
     dead: RefCell<BTreeMap<(IpAddr, IpAddr), Instant>>,
     capped: RefCell<BTreeMap<IpAddr, Instant>>,
-    crowded: RefCell<BTreeMap<Remote, Instant>>,
+    crowded: Crowded,
     ehlo: Vec<u8>,
     helo: Vec<u8>,
     random: Cell<u64>,
@@ -217,6 +218,11 @@ enum Tried {
     Done(Vec<Outcome>),
 }
 
+enum Place {
+    Link(Link),
+    Slot(Option<Slot>),
+}
+
 enum Stopped {
     Warming,
     Unsigned(Unsigned),
@@ -265,7 +271,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
             last: Cell::new(None),
             dead: RefCell::new(BTreeMap::new()),
             capped: RefCell::new(BTreeMap::new()),
-            crowded: RefCell::new(BTreeMap::new()),
+            crowded: Crowded::default(),
             ehlo,
             helo,
             random: Cell::new(seed | 1),
@@ -276,6 +282,10 @@ impl<D: Dns, L: Local> Deliver<D, L> {
 
     pub fn pooled(&self) -> usize {
         self.pool.len()
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.pool.waiting()
     }
 
     pub fn dead_hosts(&self) -> usize {
@@ -708,7 +718,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         end: Instant,
         key: &Key,
         (need, scope): (&Need, &Scope),
-        remote: &Remote,
+        (tenant, remote): (u32, &Remote),
         slot: &mut Option<Slot>,
     ) -> Result<Link, Tried> {
         if self.is_dead(key.egress, key.remote) {
@@ -719,11 +729,14 @@ impl<D: Dns, L: Local> Deliver<D, L> {
             return Err(Tried::Busy);
         }
         if slot.is_none() {
-            let Ok(taken) = self.slot(remote, end).await else {
-                self.mark_crowded(remote);
-                return Err(Tried::Busy);
-            };
-            *slot = taken;
+            match self.place(end, key, remote, tenant).await {
+                Ok(Place::Link(link)) => return Ok(link),
+                Ok(Place::Slot(taken)) => *slot = taken,
+                Err(()) => {
+                    self.mark_crowded(remote);
+                    return Err(Tried::Busy);
+                }
+            }
         } else if let Some(leases) = &self.leases {
             match leases
                 .take_token_within(remote, left(end, self.settings.wait))
@@ -798,26 +811,17 @@ impl<D: Dns, L: Local> Deliver<D, L> {
     }
 
     fn mark_crowded(&self, remote: &Remote) {
-        let now = now();
-        let mut crowded = self.crowded.borrow_mut();
-        if crowded.len() >= CROWDED_MOST {
-            crowded.retain(|_, until| *until > now);
-        }
-        if crowded.len() < CROWDED_MOST || crowded.contains_key(remote) {
-            crowded.insert(remote.clone(), now + 3 * self.settings.wait);
-        }
+        let until = now() + 3 * self.settings.wait;
+        self.crowded.mark(remote, until);
     }
 
     fn is_crowded(&self, key: &Key, rule: Option<&Site>, remote: &Remote) -> bool {
-        let crowded = self.crowded.borrow();
-        if crowded.is_empty() {
+        if self.crowded.is_empty() {
             return false;
         }
-        let now = now();
-        let marked = |remote| crowded.get(remote).is_some_and(|until| *until > now);
-        marked(remote)
-            || rule.is_some_and(|rule| rule.rate.is_some())
-                && marked(&Remote::Send(key.egress, key.site.clone()))
+        let rated = rule.is_some_and(|rule| rule.rate.is_some());
+        let send = || Remote::Send(key.egress, key.site.clone());
+        self.crowded.holds(remote) || rated && self.crowded.holds(&send())
     }
 
     async fn sign<'a>(
@@ -922,15 +926,15 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         } else {
             self.reuse(key, *end).await
         };
-        let mut link = match reused {
-            Some(link) => {
-                drop(slot.take());
-                link
-            }
-            None => match self.fresh(*end, key, (need, scope), remote, slot).await {
+        let mut link = if let Some(link) = reused {
+            drop(slot.take());
+            link
+        } else {
+            let from = (message.tenant, remote);
+            match self.fresh(*end, key, (need, scope), from, slot).await {
                 Ok(link) => link,
                 Err(tried) => return tried,
-            },
+            }
         };
         let ready = self.ready(end, key, rule, &mut link, message).await;
         let (header, mut transaction) = match ready {
@@ -985,7 +989,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
             .and_then(|rule| rule.reuse)
             .unwrap_or(self.settings.reuse);
         if finished && transaction.reusable() && !closing && link.used < reuse {
-            self.pool.park(key.clone(), link).await;
+            self.pool.pass(key.clone(), remote, link).await;
         } else if finished && !closing {
             link.conn.quit().await;
         }
@@ -994,24 +998,63 @@ impl<D: Dns, L: Local> Deliver<D, L> {
 
     async fn reuse(&self, key: &Key, end: Instant) -> Option<Link> {
         loop {
-            let mut link = self.pool.take(key)?;
-            link.conn.renew(end);
-            let rset = command(&mut link.conn, client::RSET, self.settings.timeouts.rset).await;
-            if rset.is_ok_and(|r| r.code / 100 == 2) {
+            let link = self.pool.take(key)?;
+            if let Some(link) = self.fit(link, end).await {
                 return Some(link);
             }
         }
     }
 
-    async fn slot(&self, remote: &Remote, end: Instant) -> Result<Option<Slot>, ()> {
+    async fn fit(&self, mut link: Link, end: Instant) -> Option<Link> {
+        link.conn.renew(end);
+        let rset = command(&mut link.conn, client::RSET, self.settings.timeouts.rset).await;
+        rset.is_ok_and(|r| r.code / 100 == 2).then_some(link)
+    }
+
+    async fn place(
+        &self,
+        end: Instant,
+        key: &Key,
+        remote: &Remote,
+        tenant: u32,
+    ) -> Result<Place, ()> {
         let Some(leases) = &self.leases else {
-            return Ok(None);
+            return Ok(Place::Slot(None));
         };
-        match leases
-            .take_within(remote, left(end, self.settings.wait))
-            .await
-        {
-            Ok(taken) if taken.slot => Ok(Some(Slot::new(leases.clone(), remote.clone()))),
+        let until = now() + left(end, self.settings.wait);
+        loop {
+            let waiting = self.pool.wait(remote, key, tenant);
+            let link = loop {
+                let left = until.saturating_duration_since(now());
+                let first = waiting.is_first();
+                let slot = async {
+                    if first {
+                        return self.slot(leases, remote, left).await;
+                    }
+                    sleep(left).await;
+                    Err(())
+                };
+                match waiting.or(slot).await {
+                    Ok(Some(link)) => break link,
+                    Ok(None) => {}
+                    Err(slot) => return slot.map(Place::Slot),
+                }
+            };
+            drop(waiting);
+            if let Some(link) = self.fit(link, end).await {
+                return Ok(Place::Link(link));
+            }
+        }
+    }
+
+    async fn slot(
+        &self,
+        leases: &Leases<Remote>,
+        remote: &Remote,
+        wait: Duration,
+    ) -> Result<Option<Slot>, ()> {
+        match leases.take_within(remote, wait).await {
+            Ok(taken) if taken.slot => Ok(Some(self.pool.slot(leases.clone(), remote.clone()))),
             Ok(_) | Err(control::Error::Invalid(_)) => Ok(None),
             Err(_) => Err(()),
         }
@@ -1493,8 +1536,7 @@ impl<D: Dns, L: Local> Transport for Deliver<D, L> {
     }
 
     async fn tick(&self) {
-        let now = now();
-        self.crowded.borrow_mut().retain(|_, until| *until > now);
+        self.crowded.prune();
         if self.owners.due() {
             let taken = self.results.take();
             if self.settings.tlsrpt {
@@ -1539,6 +1581,7 @@ impl<D: Dns, L: Local> Transport for Deliver<D, L> {
         );
         let mut body = mem::replace(&mut prepared.body, Body::Inline(Vec::new()));
         let message = Message {
+            tenant,
             envelope: &prepared.envelope,
             recipients: &prepared.recipients,
             header: Header::Prepared(&prepared),

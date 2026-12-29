@@ -255,6 +255,7 @@ async fn send<L: Local>(
         .collect();
     let mut body = Body::Inline(body.to_vec());
     let message = Message {
+        tenant: 1,
         envelope,
         recipients: &recipients,
         header: Header::Signed(HEADER),
@@ -290,7 +291,23 @@ fn commands(seen: &Rc<RefCell<Seen>>) -> Vec<String> {
 }
 
 #[derive(Default)]
-struct DeliveryKeys(Cell<Option<(u32, u32)>>);
+struct DeliveryKeys {
+    gone: Cell<Option<(u32, u32)>>,
+    signed: RefCell<Vec<u32>>,
+    size: Cell<usize>,
+    work: Cell<Duration>,
+    down: Cell<bool>,
+}
+
+impl DeliveryKeys {
+    fn signed(&self, tenant: u32) -> usize {
+        self.signed
+            .borrow()
+            .iter()
+            .filter(|t| **t == tenant)
+            .count()
+    }
+}
 
 impl KeySource for DeliveryKeys {
     fn get(&self, tenant: u32, generation: u32) -> Option<TenantKeys> {
@@ -311,19 +328,26 @@ impl KeySource for DeliveryKeys {
 
 impl Keys for DeliveryKeys {
     fn forget(&self, tenant: u32, generation: u32) {
-        self.0.set(Some((tenant, generation)));
+        self.gone.set(Some((tenant, generation)));
     }
 
     fn forgotten(&self, tenant: u32, generation: u32) -> bool {
-        self.0.get() == Some((tenant, generation))
+        self.gone.get() == Some((tenant, generation))
     }
 
     fn dkim_new(&self, _: u32, _: u32, _: u32, _: DkimAlg) -> Made<'_> {
         Box::pin(async { Ok((vec![1; 32], vec![2; 16])) })
     }
 
-    fn sign(&self, _: u32, _: u32, _: u32, _: DkimAlg, _: [u8; 32]) -> Signed<'_> {
-        Box::pin(async { Ok(vec![3; 64]) })
+    fn sign(&self, tenant: u32, _: u32, _: u32, _: DkimAlg, _: [u8; 32]) -> Signed<'_> {
+        self.signed.borrow_mut().push(tenant);
+        Box::pin(async {
+            if self.down.get() {
+                return Err(KeyError::Unavailable);
+            }
+            sleep(self.work.get()).await;
+            Ok(vec![3; self.size.get().max(64)])
+        })
     }
 
     fn batch(&self, tenant: u32, generation: u32, shard: u16, id: u64) -> Batched<'_> {
@@ -355,7 +379,7 @@ impl Keys for DeliveryKeys {
 }
 
 struct ObservedDelivery {
-    deliver: Deliver<Zone, Owns>,
+    deliver: Rc<Deliver<Zone, Owns>>,
     answers: Sender<Vec<Answered>>,
 }
 
@@ -373,32 +397,43 @@ async fn enqueue_delivery(node: &Node<ObservedDelivery>) {
 }
 
 struct Sending {
+    tenant: u32,
+    key: u32,
     envelope: Vec<u8>,
     headers: Vec<u8>,
 }
 
 async fn prepare_sender(node: &Node<ObservedDelivery>) -> Sending {
+    prepare_tenant(node, 1).await
+}
+
+fn tenant(id: u32, state: State) -> Object {
+    Object::Tenant(Tenant {
+        id,
+        generation: 1,
+        state,
+        default_pool: 1,
+        pools: vec![1],
+        limits: control::Limits::default(),
+    })
+}
+
+async fn prepare_tenant(node: &Node<ObservedDelivery>, id: u32) -> Sending {
     node.write(Object::Pool(Pool {
         id: 1,
         addresses: vec![(EGRESS, 1)],
     }))
     .await
     .expect("pool");
-    node.write(Object::Tenant(Tenant {
-        id: 1,
-        generation: 1,
-        state: State::Active,
-        default_pool: 1,
-        pools: vec![1],
-        limits: control::Limits::default(),
-    }))
-    .await
-    .expect("tenant");
+    node.write(tenant(id, State::Active)).await.expect("tenant");
 
     let alg = DkimAlg::Ed25519Sha256;
     let domain = "sender.example";
     let selector = "s1";
-    let key = node.dkim_new(1, alg, domain, selector).await.expect("dkim");
+    let key = node
+        .dkim_new(id, alg, domain, selector)
+        .await
+        .expect("dkim");
     let envelope = Envelope {
         signatures: vec![(key.id, alg)],
         ..envelope()
@@ -419,11 +454,16 @@ async fn prepare_sender(node: &Node<ObservedDelivery>) -> Sending {
     )
     .expect("unsigned signature");
     let headers = [b"Received: by test\r\n".as_slice(), &signature, from].concat();
-    Sending { envelope, headers }
+    Sending {
+        tenant: id,
+        key: key.id,
+        envelope,
+        headers,
+    }
 }
 
 async fn enqueue_to(node: &Node<ObservedDelivery>, sender: &Sending, addresses: &[&str]) {
-    let mut draft = node.draft(1, None).expect("draft");
+    let mut draft = node.draft(sender.tenant, None).expect("draft");
     let mut recipients = Vec::new();
     for &address in addresses {
         node.recipient(&mut draft, address)
@@ -456,7 +496,7 @@ async fn enqueue_to(node: &Node<ObservedDelivery>, sender: &Sending, addresses: 
         .expect("seal recipients");
     let message = spool::Message {
         id: sealing.id(),
-        tenant: 1,
+        tenant: sender.tenant,
         head,
         body,
         slices: vec![slice],
@@ -473,6 +513,10 @@ type Delivering = (
 );
 
 async fn delivering(keys: Rc<DeliveryKeys>, zone: Zone) -> Delivering {
+    delivering_by(keys, Rc::new(deliverer(zone, settings()))).await
+}
+
+async fn delivering_by(keys: Rc<DeliveryKeys>, deliver: Rc<Deliver<Zone, Owns>>) -> Delivering {
     let options = Options {
         journal_size: 8 * SLOT_SIZE,
         region_size: 8 * SLOT_SIZE,
@@ -514,10 +558,7 @@ async fn delivering(keys: Rc<DeliveryKeys>, zone: Zone) -> Delivering {
     let (answers, observed) = channel();
     let parts = sched::Parts {
         keys,
-        transport: ObservedDelivery {
-            deliver: deliverer(zone, settings()),
-            answers,
-        },
+        transport: ObservedDelivery { deliver, answers },
         clock: sched::Clock::at(rt::wall_ms(), now()),
     };
     let links = sched::Meshes::new(1).take(0).expect("links");
@@ -698,6 +739,7 @@ fn a_message_of_a_gone_tenant_is_never_ended() {
             };
             let mut body = Body::Inline(vec![b'a'; size]);
             let message = Message {
+                tenant: 1,
                 envelope: &envelope(),
                 recipients: &[(0, recipient)],
                 header: Header::Signed(HEADER),
@@ -854,6 +896,293 @@ fn a_delete_waits_for_space_and_then_drops_the_rest_of_the_mail() {
         assert_eq!(state_of(&node), Some(State::Deleted));
         node.close();
         drop(running.stop().await);
+    });
+}
+
+struct Shared {
+    node: Node<ObservedDelivery>,
+    running: Running,
+    answers: Receiver<Vec<Answered>>,
+    keys: Rc<DeliveryKeys>,
+    deliver: Rc<Deliver<Zone, Owns>>,
+    leases: Leases<Remote>,
+    seen: Rc<RefCell<Seen>>,
+    senders: [Sending; 2],
+}
+
+const LARGE: usize = 0;
+const SMALL: usize = 1;
+
+impl Shared {
+    async fn start(script: Script, sites: Vec<Site>, deadline: Duration) -> Self {
+        let seen = serve(MX1, script);
+        let (leases, _) = limits(Mesh::new(1).take(0).expect("ends"), 1, &sites, &[], [7; 16]);
+        let mut settings = settings();
+        settings.sites = sites;
+        settings.deadline = deadline;
+        let deliver = Rc::new(limited(one_mx(MX1), settings, Some(leases.clone())));
+        let keys = Rc::new(DeliveryKeys::default());
+        let started = delivering_by(Rc::clone(&keys), Rc::clone(&deliver)).await;
+        let (node, running, _, answers, _) = started;
+        let senders = [
+            prepare_tenant(&node, 1).await,
+            prepare_tenant(&node, 2).await,
+        ];
+        Self {
+            node,
+            running,
+            answers,
+            keys,
+            deliver,
+            leases,
+            seen,
+            senders,
+        }
+    }
+
+    async fn enqueue(&self, sender: usize, name: &str, count: usize) {
+        let address = format!("{name}@example.com");
+        for _ in 0..count {
+            enqueue_to(&self.node, &self.senders[sender], &[&address]).await;
+        }
+    }
+
+    fn sent(&self, name: &str) -> usize {
+        let to = format!("RCPT TO:<{name}@example.com>");
+        let seen = self.seen.borrow();
+        seen.commands.iter().filter(|c| c.starts_with(&to)).count()
+    }
+
+    fn ended(&self) -> usize {
+        self.seen.borrow().bodies.len()
+    }
+
+    async fn stop(self) {
+        self.node.close();
+        drop(self.running.stop().await);
+        sleep(Duration::from_secs(6)).await;
+        drop(self.answers);
+        assert_eq!(self.deliver.waiting(), 0);
+    }
+}
+
+fn slow_receiver(millis: u64) -> Script {
+    let mut script = Script::new(&["PIPELINING"]);
+    script.done_wait = Duration::from_millis(millis);
+    script
+}
+
+const DEADLINE: Duration = Duration::from_mins(9);
+
+#[test]
+fn mail_without_a_free_connection_is_not_signed_again() {
+    run(async {
+        let sites = vec![site_rule(None, None, None)];
+        let shared = Shared::start(slow_receiver(200_000), sites, DEADLINE).await;
+        shared.keys.size.set(1024 * 1024);
+        shared.enqueue(LARGE, "a", 30).await;
+        sleep(Duration::from_secs(20)).await;
+        let first = shared.keys.signed(1);
+        assert!(first <= 30, "{first} signatures in the first round");
+        sleep(Duration::from_secs(150)).await;
+        assert_eq!((shared.ended(), shared.keys.signed(1)), (1, first));
+        while shared.deliver.waiting() < 29 {
+            sleep(Duration::from_millis(100)).await;
+        }
+        let site = Remote::Site(EGRESS, "example".into());
+        assert_eq!(shared.leases.waiting(&site), 1);
+        assert_eq!(shared.ended(), 1);
+        while shared.ended() < 2 {
+            sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!((shared.sent("a"), shared.keys.signed(1)), (2, first + 1));
+        shared.stop().await;
+    });
+}
+
+#[test]
+fn tenants_take_turns_for_the_connections_of_a_receiver() {
+    for (reuse, turn) in [(None, 700), (Some(1), 1500)] {
+        run(async move {
+            let sites = vec![site_rule(None, None, reuse)];
+            let shared = Shared::start(slow_receiver(100), sites, DEADLINE).await;
+            shared.enqueue(LARGE, "large", 400).await;
+            sleep(Duration::from_secs(8)).await;
+            for sent in 1..=10 {
+                let large = shared.sent("large");
+                shared.enqueue(SMALL, "small", 1).await;
+                sleep(Duration::from_millis(turn)).await;
+                assert_eq!(shared.sent("small"), sent, "reuse {reuse:?}");
+                assert!(shared.sent("large") > large, "reuse {reuse:?}");
+            }
+            while !shared.node.spool().messages().is_empty() {
+                sleep(Duration::from_secs(1)).await;
+            }
+            assert_eq!((shared.sent("large"), shared.sent("small")), (400, 10));
+            let connections = shared.seen.borrow().connections;
+            assert!(reuse.is_some() || connections < 10, "{connections}");
+            shared.stop().await;
+        });
+    }
+}
+
+#[test]
+fn a_cut_delivery_hands_its_connection_to_the_next_one() {
+    run(async {
+        let seen = serve(MX1, slow_receiver(2_000));
+        let (leases, _) = limits(Mesh::new(1).take(0).expect("ends"), 1, &[], &[], [7; 16]);
+        let deliver = Rc::new(limited(one_mx(MX1), settings(), Some(leases)));
+        let start = now();
+        let send =
+            |deliver: Rc<Deliver<Zone, Owns>>| async move { simple(&deliver, "example.com").await };
+        let first = spawn(send(Rc::clone(&deliver)));
+        sleep(Duration::from_millis(100)).await;
+        let mut second = Box::pin(send(Rc::clone(&deliver)));
+        let waits = timeout(Duration::from_millis(100), &mut second).await;
+        assert!(waits.is_err());
+        let third = spawn(send(Rc::clone(&deliver)));
+        assert_eq!(answers(&first.await), [Answer::Delivered]);
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!((deliver.waiting(), deliver.pooled()), (2, 0));
+        drop(second);
+        assert_eq!(answers(&third.await), [Answer::Delivered]);
+        let took = now().saturating_duration_since(start);
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert_eq!((deliver.waiting(), deliver.pooled()), (0, 1));
+        assert_eq!(seen.borrow().connections, 1);
+    });
+}
+
+#[test]
+fn a_connection_without_more_mail_makes_room_for_another_domain() {
+    run(async {
+        let zone = one_mx(MX1);
+        zone.set("example.net", Type::Mx, mx(&[(10, "mx.example.com")]));
+        let seen = serve(MX1, slow_receiver(1_000));
+        let (leases, _) = limits(Mesh::new(1).take(0).expect("ends"), 1, &[], &[], [7; 16]);
+        let deliver = Rc::new(limited(zone, settings(), Some(leases)));
+        let start = now();
+        let other = Rc::clone(&deliver);
+        let first = spawn(async move { simple(&other, "example.com").await });
+        sleep(Duration::from_millis(500)).await;
+        let second = simple(&deliver, "example.net").await;
+        let took = now().saturating_duration_since(start);
+        assert_eq!(answers(&second), [Answer::Delivered]);
+        assert_eq!(answers(&first.await), [Answer::Delivered]);
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        assert_eq!((seen.borrow().connections, deliver.pooled()), (2, 1));
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lost {
+    Tenant,
+    Active,
+    Key,
+}
+
+#[test]
+fn signed_mail_is_not_sent_after_its_tenant_or_key_is_gone() {
+    for lost in [Lost::Tenant, Lost::Active, Lost::Key] {
+        run(async move {
+            let shared = Shared::start(slow_receiver(4_000), Vec::new(), DEADLINE).await;
+            shared.enqueue(LARGE, "large", 1).await;
+            sleep(Duration::from_secs(1)).await;
+            shared.enqueue(SMALL, "small", 1).await;
+            sleep(Duration::from_secs(1)).await;
+            assert_eq!((shared.keys.signed(2), shared.deliver.waiting()), (1, 1));
+            let node = &shared.node;
+            match lost {
+                Lost::Tenant => drop(node.delete_tenant(2).await.expect("delete")),
+                Lost::Active => {
+                    let suspended = tenant(2, State::Suspended);
+                    node.write(suspended).await.expect("suspend");
+                }
+                Lost::Key => {
+                    let key = shared.senders[SMALL].key;
+                    node.dkim_remove(2, key).await.expect("remove");
+                }
+            }
+            sleep(Duration::from_mins(3)).await;
+            assert_eq!((shared.sent("small"), shared.ended()), (0, 1), "{lost:?}");
+            let kept = node.spool().messages().len();
+            assert_eq!(kept, usize::from(lost == Lost::Active), "{lost:?}");
+            if lost == Lost::Active {
+                node.write(tenant(2, State::Active)).await.expect("resume");
+                sleep(Duration::from_mins(1)).await;
+                assert_eq!((shared.sent("small"), shared.ended()), (1, 2));
+            }
+            shared.stop().await;
+        });
+    }
+}
+
+#[test]
+fn a_tenant_suspended_during_the_wait_for_the_rate_sends_nothing() {
+    run(async {
+        let sites = vec![site_rule(Some(1800), None, None)];
+        let shared = Shared::start(slow_receiver(0), sites, DEADLINE).await;
+        shared.enqueue(LARGE, "large", 1).await;
+        sleep(Duration::from_millis(300)).await;
+        shared.enqueue(SMALL, "small", 1).await;
+        sleep(Duration::from_millis(700)).await;
+        assert_eq!((shared.ended(), shared.keys.signed(2)), (1, 1));
+        assert_eq!((shared.deliver.waiting(), shared.deliver.pooled()), (0, 0));
+        let suspended = tenant(2, State::Suspended);
+        shared.node.write(suspended).await.expect("suspend");
+        sleep(Duration::from_mins(1)).await;
+        assert_eq!((shared.sent("small"), shared.keys.signed(2)), (0, 1));
+        assert_eq!(shared.node.spool().messages().len(), 1);
+        shared.stop().await;
+    });
+}
+
+#[test]
+fn a_failed_signature_gives_back_the_connection_and_the_rate() {
+    run(async {
+        let mut rule = site_rule(Some(1), None, None);
+        rule.burst = 2;
+        let shared = Shared::start(slow_receiver(12_000), vec![rule], DEADLINE).await;
+        shared.enqueue(SMALL, "first", 1).await;
+        sleep(Duration::from_millis(100)).await;
+        shared.enqueue(SMALL, "next", 1).await;
+        sleep(Duration::from_secs(8)).await;
+        shared.keys.down.set(true);
+        shared.enqueue(LARGE, "large", 1).await;
+        sleep(Duration::from_millis(3500)).await;
+        assert_eq!((shared.keys.signed(1), shared.deliver.waiting()), (0, 2));
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!((shared.keys.signed(1), shared.sent("large")), (1, 0));
+        assert_eq!((shared.sent("first"), shared.sent("next")), (1, 1));
+        assert_eq!(shared.seen.borrow().connections, 1);
+        shared.stop().await;
+    });
+}
+
+#[test]
+fn the_time_for_signing_is_not_taken_from_the_delivery() {
+    run(async {
+        let deadline = Duration::from_secs(20);
+        let mut shared = Shared::start(slow_receiver(6_000), Vec::new(), deadline).await;
+        shared.keys.work.set(Duration::from_secs(30));
+        shared.enqueue(SMALL, "first", 1).await;
+        let answers = shared.answers.recv().await.expect("answers");
+        assert_eq!(answers[0].answer, Answer::Delivered);
+        shared.keys.work.set(Duration::ZERO);
+        shared.enqueue(LARGE, "a", 2).await;
+        sleep(Duration::from_secs(7)).await;
+        assert_eq!(shared.sent("a"), 1);
+        shared.keys.work.set(Duration::from_secs(30));
+        shared.enqueue(LARGE, "b", 1).await;
+        while !shared.node.spool().messages().is_empty() {
+            sleep(Duration::from_secs(1)).await;
+        }
+        while let Some(answers) = shared.answers.try_recv() {
+            let answer = answers[0].answer;
+            assert!(!matches!(answer, Answer::Deferred(_)), "{answer:?}");
+        }
+        assert_eq!((shared.keys.signed(1), shared.ended()), (3, 4));
+        shared.stop().await;
     });
 }
 
@@ -2895,10 +3224,10 @@ fn concurrent_deliveries_share_one_policy_fetch() {
         let zone = zone();
         sts(&zone, "1");
         let deliver = verifying(zone, strict());
-        let (mut a, b) = both(
+        let (mut a, b) = Box::pin(both(
             simple(&deliver, "example.com"),
             simple(&deliver, "example.com"),
-        )
+        ))
         .await;
         a.extend(b);
         (a, first, requests)

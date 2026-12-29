@@ -10,6 +10,7 @@ use rt::{Ends, JoinHandle, sleep, spawn};
 use smtp::client::Capabilities;
 
 use crate::conn::Conn;
+use crate::line::{Freed, Lines, Waiting};
 use crate::settings::{Site, Warmup};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -85,17 +86,13 @@ fn owner(key: &[u8; 16], remote: &Remote, cores: u16) -> u16 {
 pub(crate) struct Slot {
     leases: Leases<Remote>,
     remote: Remote,
-}
-
-impl Slot {
-    pub(crate) fn new(leases: Leases<Remote>, remote: Remote) -> Self {
-        Self { leases, remote }
-    }
+    freed: Freed,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         self.leases.free(&self.remote, 1);
+        self.freed.wake(&self.remote);
     }
 }
 
@@ -146,6 +143,7 @@ impl Parked {
 
 pub(crate) struct Pool {
     parked: Rc<RefCell<Parked>>,
+    pub(crate) lines: Lines,
     idle: Duration,
     most: usize,
 }
@@ -154,6 +152,7 @@ impl Pool {
     pub(crate) fn new(idle: Duration, most: usize) -> Self {
         Self {
             parked: Rc::default(),
+            lines: Lines::default(),
             idle,
             most,
         }
@@ -161,6 +160,22 @@ impl Pool {
 
     pub(crate) fn len(&self) -> usize {
         self.parked.borrow().count
+    }
+
+    pub(crate) fn waiting(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub(crate) fn wait<'a>(&'a self, remote: &'a Remote, key: &'a Key, tenant: u32) -> Waiting<'a> {
+        self.lines.enter(remote, key, tenant)
+    }
+
+    pub(crate) fn slot(&self, leases: Leases<Remote>, remote: Remote) -> Slot {
+        Slot {
+            leases,
+            remote,
+            freed: self.lines.freed(),
+        }
     }
 
     pub(crate) fn take(&self, key: &Key) -> Option<Link> {
@@ -206,7 +221,24 @@ impl Pool {
             .map(|key| key.egress)
     }
 
+    pub(crate) async fn pass(&self, key: Key, remote: &Remote, link: Link) {
+        let Some(link) = self.lines.offer(&key, link) else {
+            return;
+        };
+        if self.lines.waits(remote) {
+            link.conn.quit().await;
+        } else {
+            self.keep(key, link).await;
+        }
+    }
+
     pub(crate) async fn park(&self, key: Key, link: Link) {
+        if let Some(link) = self.lines.offer(&key, link) {
+            self.keep(key, link).await;
+        }
+    }
+
+    async fn keep(&self, key: Key, link: Link) {
         let id = {
             let mut parked = self.parked.borrow_mut();
             if parked.count >= self.most {

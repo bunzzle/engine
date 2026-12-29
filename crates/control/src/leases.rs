@@ -803,7 +803,7 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
             let Some(lease) = leases.get_mut(key) else {
                 return;
             };
-            if let Some(until) = taken.token.filter(|until| *until > rt::now()) {
+            if let Some(until) = taken.token {
                 let at = lease.batches.partition_point(|b| b.0 < until);
                 match lease.batches.get_mut(at) {
                     Some(batch) if batch.0 == until => batch.1 += 1,

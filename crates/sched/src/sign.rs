@@ -113,7 +113,16 @@ impl Prepared {
                 }
             };
         }
+        self.allowed()?;
         Ok(self.header())
+    }
+
+    fn allowed(&self) -> Result<(), Unsigned> {
+        if self.forgotten() {
+            return Err(Unsigned::Gone);
+        }
+        let signatures = &self.envelope.signatures;
+        self.signing.signers(self.tenant, signatures)
     }
 
     async fn signed(&self, section: &[u8], turn: Turn<'_>) -> Result<Option<Vec<u8>>, Unsigned> {
@@ -122,14 +131,9 @@ impl Prepared {
         let fields = dkim::parse(section).map_err(|_| Unsigned::Format)?;
         let owner = (self.tenant, self.opener.generation());
         let wanted = (self.id, owner, signatures.as_slice(), fields.as_slice());
-        let signed = self.signing.signatures(wanted, turn).await?;
-        if self.forgotten() {
-            return Err(Unsigned::Gone);
-        }
-        let Some(signed) = signed else {
+        let Some(signed) = self.signing.signatures(wanted, turn).await? else {
             return Ok(None);
         };
-        self.signing.signers(self.tenant, signatures)?;
         let mut header = Vec::with_capacity(section.len() + 512 * count);
         header.extend_from_slice(fields[0].raw());
         for field in signed.iter() {
@@ -161,7 +165,7 @@ impl Prepared {
     }
 
     pub fn begin(&self) -> bool {
-        !self.forgotten() && self.pause.begin()
+        self.allowed().is_ok() && self.pause.begin()
     }
 }
 
