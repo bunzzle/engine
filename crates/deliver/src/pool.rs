@@ -10,7 +10,7 @@ use rt::{Ends, JoinHandle, sleep, spawn};
 use smtp::client::Capabilities;
 
 use crate::conn::Conn;
-use crate::line::{Freed, Lines, Waiting};
+use crate::line::{Freed, Lines, Passed, Waiting};
 use crate::settings::{Site, Warmup};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -222,13 +222,14 @@ impl Pool {
     }
 
     pub(crate) async fn pass(&self, key: Key, remote: &Remote, link: Link) {
-        if !self.lines.others(remote, &key) {
-            return self.park(key, link).await;
+        match self.lines.pass(remote, &key, link) {
+            Passed::Taken => {}
+            Passed::Kept(link) => self.keep(key, link).await,
+            Passed::Ended(link) => drop(spawn(async move {
+                let link = link;
+                link.conn.quit().await;
+            })),
         }
-        drop(spawn(async move {
-            let link = link;
-            link.conn.quit().await;
-        }));
     }
 
     pub(crate) async fn park(&self, key: Key, link: Link) {

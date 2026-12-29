@@ -228,7 +228,7 @@ enum Stopped {
     Unsigned(Unsigned),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Tokens {
     egress: Option<control::Taken>,
     send: Option<control::Taken>,
@@ -724,8 +724,9 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         if self.is_dead(key.egress, key.remote) {
             return Err(Tried::Next(DEAD.to_vec()));
         }
-        if self.leases.as_ref().is_some_and(|l| l.blocked(remote)) {
+        if self.is_paused(remote) {
             drop(slot.take());
+            self.mark_crowded(remote);
             return Err(Tried::Busy);
         }
         if slot.is_none() {
@@ -766,7 +767,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         end: Instant,
         key: &Key,
         rule: Option<&Site>,
-    ) -> Result<Option<control::Taken>, ()> {
+    ) -> Result<Option<control::Taken>, Tried> {
         let (Some(leases), Some(rule)) = (&self.leases, rule) else {
             return Ok(None);
         };
@@ -782,20 +783,9 @@ impl<D: Dns, L: Local> Deliver<D, L> {
             Err(control::Error::Invalid(_)) => Ok(None),
             Err(_) => {
                 self.mark_crowded(&send);
-                Err(())
+                Err(Tried::Busy)
             }
         }
-    }
-
-    async fn tokens(&self, end: Instant, key: &Key, rule: Option<&Site>) -> Result<Tokens, Tried> {
-        let Ok(egress) = self.warm_token(end, key.egress).await else {
-            return Err(Tried::Warming);
-        };
-        let Ok(send) = self.send_token(end, key, rule).await else {
-            self.give_back(key, Tokens { egress, send: None });
-            return Err(Tried::Busy);
-        };
-        Ok(Tokens { egress, send })
     }
 
     fn give_back(&self, key: &Key, tokens: Tokens) {
@@ -808,6 +798,11 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         if let Some(taken) = tokens.send {
             leases.give_back(&Remote::Send(key.egress, key.site.clone()), taken);
         }
+    }
+
+    fn is_paused(&self, remote: &Remote) -> bool {
+        let leases = self.leases.as_ref();
+        leases.is_some_and(|leases| leases.blocked(remote))
     }
 
     fn mark_crowded(&self, remote: &Remote) {
@@ -876,31 +871,43 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         &self,
         end: &mut Instant,
         key: &Key,
-        rule: Option<&Site>,
+        (rule, remote): (Option<&Site>, &Remote),
         link: &mut Link,
         message: &Message<'a>,
     ) -> Result<(&'a [u8], Transaction), Tried> {
         if message.envelope.required.requiretls && !link.caps.requiretls {
             return Err(Tried::Next(REQUIRETLS.to_vec()));
         }
-        let taken = match message.header.signed() {
-            Some(_) => None,
-            None => Some(self.tokens(*end, key, rule).await?),
-        };
-        let started = self.start(end, link, message).await;
-        if started.is_err()
-            && let Some(tokens) = taken
-        {
-            self.give_back(key, tokens);
+        let mut tokens = Tokens::default();
+        if message.header.signed().is_none() {
+            tokens.send = self.send_token(*end, key, rule).await?;
         }
-        let started = started?;
-        let tokens = match taken {
-            Some(tokens) => tokens,
-            None => self.tokens(*end, key, rule).await?,
+        let started = self.begin(end, key, rule, &mut tokens, (link, message));
+        let started = started.await;
+        if started.is_ok() && !self.is_paused(remote) && (message.begin)() {
+            return started;
+        }
+        self.give_back(key, tokens);
+        started.and(Err(Tried::Busy))
+    }
+
+    async fn begin<'a>(
+        &self,
+        end: &mut Instant,
+        key: &Key,
+        rule: Option<&Site>,
+        tokens: &mut Tokens,
+        (link, message): (&mut Link, &Message<'a>),
+    ) -> Result<(&'a [u8], Transaction), Tried> {
+        let started = self.start(end, link, message).await?;
+        let Ok(egress) = self.warm_token(*end, key.egress).await else {
+            return Err(Tried::Warming);
         };
-        if !(message.begin)() {
-            self.give_back(key, tokens);
-            return Err(Tried::Busy);
+        tokens.egress = egress;
+        let ended = |taken: &control::Taken| taken.token.is_some_and(|until| until <= now());
+        if tokens.send.as_ref().is_none_or(ended) {
+            tokens.send = None;
+            tokens.send = self.send_token(*end, key, rule).await?;
         }
         Ok(started)
     }
@@ -914,14 +921,14 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         slot: &mut Option<Slot>,
         message: &mut Message<'_>,
     ) -> Tried {
-        let paused = self.leases.as_ref().is_some_and(|l| l.blocked(remote));
-        if slot.is_none() && !paused && !self.is_dead(key.egress, key.remote) {
+        let away = self.is_paused(remote) || self.is_dead(key.egress, key.remote);
+        if slot.is_none() && !away {
             let first = Turn::First(&|| self.is_crowded(key, rule, remote));
             if let Err(tried) = self.sign(message.header, end, first).await {
                 return tried;
             }
         }
-        let reused = if paused {
+        let reused = if self.is_paused(remote) {
             None
         } else {
             self.reuse(key, *end).await
@@ -936,7 +943,8 @@ impl<D: Dns, L: Local> Deliver<D, L> {
                 Err(tried) => return tried,
             }
         };
-        let ready = self.ready(end, key, rule, &mut link, message).await;
+        let ready = self.ready(end, key, (rule, remote), &mut link, message);
+        let ready = ready.await;
         let (header, mut transaction) = match ready {
             Ok(ready) => ready,
             Err(tried) => {

@@ -521,6 +521,23 @@ fn a_last_token_that_comes_back_is_used_again_until_it_ends() {
 }
 
 #[test]
+fn tokens_that_come_back_are_used_in_the_order_they_end() {
+    with_single(async |leases| {
+        let first = leases.take_token(&RATED).await.expect("token");
+        let mut later = first;
+        while later.token == first.token {
+            sleep(Duration::from_millis(5)).await;
+            later = leases.take_token(&RATED).await.expect("token");
+        }
+        assert!(first.token < later.token);
+        leases.give_back(&RATED, later);
+        leases.give_back(&RATED, first);
+        let next = leases.take_token(&RATED).await;
+        assert_eq!(next.expect("token"), first);
+    });
+}
+
+#[test]
 fn a_long_wait_keeps_one_entry_for_each_waiter() {
     with_single(async |leases| {
         for _ in 0..LIMIT {

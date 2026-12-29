@@ -915,12 +915,19 @@ const SMALL: usize = 1;
 
 impl Shared {
     async fn start(script: Script, sites: Vec<Site>, deadline: Duration) -> Self {
+        Self::with(1, script, sites, deadline).await
+    }
+
+    async fn with(most: u32, script: Script, sites: Vec<Site>, deadline: Duration) -> Self {
+        let zone = one_mx(MX1);
+        zone.set("example.net", Type::Mx, mx(&[(10, "mx.example.com")]));
         let seen = serve(MX1, script);
-        let (leases, _) = limits(Mesh::new(1).take(0).expect("ends"), 1, &sites, &[], [7; 16]);
+        let ends = Mesh::new(1).take(0).expect("ends");
+        let (leases, _) = limits(ends, most, &sites, &[], [7; 16]);
         let mut settings = settings();
         settings.sites = sites;
         settings.deadline = deadline;
-        let deliver = Rc::new(limited(one_mx(MX1), settings, Some(leases.clone())));
+        let deliver = Rc::new(limited(zone, settings, Some(leases.clone())));
         let keys = Rc::new(DeliveryKeys::default());
         let started = delivering_by(Rc::clone(&keys), Rc::clone(&deliver)).await;
         let (node, running, _, answers, _) = started;
@@ -941,14 +948,22 @@ impl Shared {
     }
 
     async fn enqueue(&self, sender: usize, name: &str, count: usize) {
-        let address = format!("{name}@example.com");
+        self.enqueue_at(sender, &format!("{name}@example.com"), count)
+            .await;
+    }
+
+    async fn enqueue_at(&self, sender: usize, address: &str, count: usize) {
         for _ in 0..count {
-            enqueue_to(&self.node, &self.senders[sender], &[&address]).await;
+            enqueue_to(&self.node, &self.senders[sender], &[address]).await;
         }
     }
 
+    fn pause(&self, on: bool) {
+        assert!(self.deliver.pause_site(EGRESS, "example", on));
+    }
+
     fn sent(&self, name: &str) -> usize {
-        let to = format!("RCPT TO:<{name}@example.com>");
+        let to = format!("RCPT TO:<{name}@example.");
         let seen = self.seen.borrow();
         seen.commands.iter().filter(|c| c.starts_with(&to)).count()
     }
@@ -1024,6 +1039,155 @@ fn tenants_take_turns_for_the_connections_of_a_receiver() {
             shared.stop().await;
         });
     }
+}
+
+#[test]
+fn a_small_tenant_with_another_domain_does_not_wait_for_a_large_one() {
+    run(async {
+        let sites = vec![site_rule(None, None, None)];
+        let shared = Shared::start(slow_receiver(100), sites, DEADLINE).await;
+        shared.enqueue(LARGE, "large", 400).await;
+        sleep(Duration::from_secs(8)).await;
+        for sent in 1..=8 {
+            let large = shared.sent("large");
+            shared.enqueue_at(SMALL, "small@example.net", 1).await;
+            sleep(Duration::from_secs(5)).await;
+            assert_eq!(shared.sent("small"), sent);
+            assert!(shared.sent("large") > large + 10);
+        }
+        let connections = shared.seen.borrow().connections;
+        assert!(connections <= 20, "{connections}");
+        assert_eq!(shared.seen.borrow().most_open, 1);
+        shared.stop().await;
+    });
+}
+
+#[test]
+fn tenants_with_two_domains_share_a_receiver_with_few_connections() {
+    run(async {
+        let sites = vec![site_rule(None, None, None)];
+        let shared = Shared::start(slow_receiver(100), sites, DEADLINE).await;
+        shared.enqueue(LARGE, "a", 200).await;
+        shared.enqueue_at(SMALL, "b@example.net", 200).await;
+        while shared.sent("a") + shared.sent("b") < 200 {
+            sleep(Duration::from_millis(100)).await;
+        }
+        let (a, b) = (shared.sent("a"), shared.sent("b"));
+        assert!(a.min(b) >= 60, "{a} and {b}");
+        while !shared.node.spool().messages().is_empty() {
+            sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!((shared.sent("a"), shared.sent("b")), (200, 200));
+        let connections = shared.seen.borrow().connections;
+        assert!(connections <= 60, "{connections}");
+        shared.stop().await;
+    });
+}
+
+#[test]
+fn nothing_is_sent_to_a_paused_receiver_after_the_wait_for_a_signature() {
+    run(async {
+        let sites = vec![site_rule(None, None, None)];
+        let shared = Shared::with(5, slow_receiver(0), sites, DEADLINE).await;
+        shared.keys.work.set(Duration::from_millis(500));
+        shared.enqueue(LARGE, "a", 60).await;
+        sleep(Duration::from_secs(5)).await;
+        shared.pause(true);
+        sleep(Duration::from_millis(100)).await;
+        let sent = shared.sent("a");
+        assert!((10..50).contains(&sent), "{sent}");
+        assert!(shared.deliver.pooled() > 0);
+        sleep(Duration::from_mins(1)).await;
+        assert_eq!(shared.sent("a"), sent);
+        shared.pause(false);
+        sleep(Duration::from_mins(1)).await;
+        assert_eq!(shared.sent("a"), 60);
+        shared.stop().await;
+    });
+}
+
+#[test]
+fn a_connection_that_waits_for_a_signature_sends_nothing_after_a_pause() {
+    run(async {
+        let sites = vec![site_rule(None, None, None)];
+        let shared = Shared::start(slow_receiver(8_000), sites, DEADLINE).await;
+        shared.enqueue(LARGE, "first", 1).await;
+        sleep(Duration::from_millis(100)).await;
+        shared.enqueue(LARGE, "first", 1).await;
+        sleep(Duration::from_secs(6)).await;
+        shared.keys.work.set(Duration::from_secs(5));
+        shared.enqueue(SMALL, "small", 1).await;
+        while shared.keys.signed(2) == 0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!((shared.ended(), shared.deliver.pooled()), (1, 0));
+        shared.pause(true);
+        sleep(Duration::from_mins(1)).await;
+        assert_eq!((shared.sent("small"), shared.ended()), (0, 1));
+        shared.pause(false);
+        sleep(Duration::from_mins(1)).await;
+        assert_eq!((shared.sent("small"), shared.sent("first")), (1, 2));
+        shared.stop().await;
+    });
+}
+
+#[test]
+fn mail_is_not_signed_for_a_receiver_that_was_paused() {
+    run(async {
+        let sites = vec![site_rule(None, None, None)];
+        let shared = Shared::start(slow_receiver(100_000), sites, DEADLINE).await;
+        shared.enqueue(LARGE, "a", 1).await;
+        sleep(Duration::from_secs(1)).await;
+        shared.pause(true);
+        sleep(Duration::from_millis(100)).await;
+        shared.enqueue(LARGE, "a", 20).await;
+        sleep(Duration::from_mins(1)).await;
+        shared.pause(false);
+        sleep(Duration::from_secs(20)).await;
+        assert_eq!((shared.sent("a"), shared.keys.signed(1)), (1, 1));
+        sleep(Duration::from_secs(40)).await;
+        assert_eq!((shared.sent("a"), shared.keys.signed(1)), (2, 2));
+        shared.stop().await;
+    });
+}
+
+#[test]
+fn mail_without_a_free_rate_is_not_signed_again() {
+    run(async {
+        let sites = vec![site_rule(Some(60), None, None)];
+        let shared = Shared::with(20, slow_receiver(0), sites, DEADLINE).await;
+        shared.enqueue(LARGE, "a", 1).await;
+        sleep(Duration::from_secs(1)).await;
+        shared.keys.size.set(5 * 1024 * 1024);
+        shared.enqueue(LARGE, "b", 4).await;
+        sleep(Duration::from_secs(55)).await;
+        assert_eq!((shared.sent("a"), shared.sent("b")), (1, 0));
+        assert_eq!(shared.keys.signed(1), 5);
+        shared.stop().await;
+    });
+}
+
+#[test]
+fn slow_signatures_do_not_gather_mail_above_the_rate() {
+    run(async {
+        let sites = vec![site_rule(Some(1800), None, None)];
+        let shared = Shared::with(20, slow_receiver(0), sites, DEADLINE).await;
+        shared.enqueue(LARGE, "a", 5).await;
+        sleep(Duration::from_secs(8)).await;
+        shared.keys.work.set(Duration::from_secs(20));
+        shared.enqueue(SMALL, "b", 8).await;
+        sleep(Duration::from_secs(8)).await;
+        shared.keys.work.set(Duration::ZERO);
+        let mut sent = shared.sent("a") + shared.sent("b");
+        for second in 0..60 {
+            sleep(Duration::from_secs(1)).await;
+            let now = shared.sent("a") + shared.sent("b");
+            assert!(now <= sent + 1, "{} sent in second {second}", now - sent);
+            sent = now;
+        }
+        assert_eq!((shared.sent("a"), shared.sent("b")), (5, 8));
+        shared.stop().await;
+    });
 }
 
 #[test]

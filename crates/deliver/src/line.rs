@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
+use std::mem;
 use std::ops::Bound;
 use std::pin::pin;
 use std::rc::{Rc, Weak};
@@ -10,6 +11,8 @@ use rt::Notify;
 
 use crate::pool::{Key, Link, Remote};
 
+const SHARED_USES: u32 = 10;
+
 #[derive(Default)]
 struct Turns {
     waiting: BTreeSet<(u32, u64)>,
@@ -17,21 +20,34 @@ struct Turns {
 }
 
 impl Turns {
-    fn next(&mut self) -> Option<u64> {
+    fn peek(&self) -> Option<(u32, u64)> {
         let others = (Bound::Excluded((self.served, u64::MAX)), Bound::Unbounded);
-        let next = match self.waiting.range(others).next() {
-            Some(next) => *next,
-            None => *self.waiting.first()?,
-        };
+        let next = self.waiting.range(others).next();
+        next.or_else(|| self.waiting.first()).copied()
+    }
+
+    fn next(&mut self) -> Option<(u32, u64)> {
+        let next = self.peek()?;
         self.waiting.remove(&next);
         self.served = next.0;
-        Some(next.1)
+        Some(next)
+    }
+
+    fn has(&self, tenant: u32) -> bool {
+        let own = (tenant, 0)..=(tenant, u64::MAX);
+        self.waiting.range(own).next().is_some()
     }
 }
 
 struct Line {
-    first: u64,
+    first: (u32, u64),
     turns: Turns,
+}
+
+pub(crate) enum Passed {
+    Taken,
+    Kept(Link),
+    Ended(Link),
 }
 
 #[derive(Default)]
@@ -67,12 +83,6 @@ impl Lines {
         self.0.borrow().turns.len()
     }
 
-    pub(crate) fn others(&self, remote: &Remote, key: &Key) -> bool {
-        let book = self.0.borrow();
-        let same = book.links.get(key);
-        book.sites.contains_key(remote) && same.is_none_or(|same| same.waiting.is_empty())
-    }
-
     pub(crate) fn freed(&self) -> Freed {
         Freed(Rc::downgrade(&self.0))
     }
@@ -91,7 +101,7 @@ impl Lines {
         } else {
             let turns = Turns::default();
             let line = Line {
-                first: ticket,
+                first: (tenant, ticket),
                 turns,
             };
             book.sites.insert(remote.clone(), line);
@@ -111,13 +121,60 @@ impl Lines {
 
     pub(crate) fn offer(&self, key: &Key, link: Link) -> Option<Link> {
         let mut book = self.0.borrow_mut();
-        let next = book.links.get_mut(key).and_then(Turns::next);
-        let Some(turn) = next.and_then(|ticket| book.turns.get_mut(&ticket)) else {
+        book.offer(key, link)
+    }
+
+    pub(crate) fn pass(&self, remote: &Remote, key: &Key, link: Link) -> Passed {
+        let mut book = self.0.borrow_mut();
+        if !book.sites.contains_key(remote) {
+            return Passed::Kept(link);
+        }
+        if link.used >= SHARED_USES && book.yields(remote, key) {
+            return Passed::Ended(link);
+        }
+        book.offer(key, link).map_or(Passed::Taken, Passed::Ended)
+    }
+}
+
+impl Book {
+    fn wake(&self, ticket: u64) {
+        if let Some(turn) = self.turns.get(&ticket) {
+            turn.wake.notify();
+        }
+    }
+
+    fn offer(&mut self, key: &Key, link: Link) -> Option<Link> {
+        let next = self.links.get_mut(key).and_then(Turns::next);
+        let Some(turn) = next.and_then(|(_, ticket)| self.turns.get_mut(&ticket)) else {
             return Some(link);
         };
         turn.link = Some(link);
         turn.wake.notify();
         None
+    }
+
+    fn yields(&mut self, remote: &Remote, key: &Key) -> bool {
+        let same = self.links.get(key);
+        let served = |tenant| same.is_some_and(|same| same.has(tenant));
+        let Some(line) = self.sites.get_mut(remote) else {
+            return false;
+        };
+        if !served(line.first.0) {
+            return true;
+        }
+        let Some(next) = line.turns.peek() else {
+            return false;
+        };
+        line.turns.served = next.0;
+        if served(next.0) {
+            return false;
+        }
+        line.turns.waiting.remove(&next);
+        let before = mem::replace(&mut line.first, next);
+        line.turns.waiting.insert(before);
+        self.wake(before.1);
+        self.wake(next.1);
+        true
     }
 }
 
@@ -127,9 +184,8 @@ impl Freed {
             return;
         };
         let book = book.borrow();
-        let line = book.sites.get(remote);
-        if let Some(turn) = line.and_then(|line| book.turns.get(&line.first)) {
-            turn.wake.notify();
+        if let Some(line) = book.sites.get(remote) {
+            book.wake(line.first.1);
         }
     }
 }
@@ -138,7 +194,7 @@ impl Waiting<'_> {
     pub(crate) fn is_first(&self) -> bool {
         let book = self.lines.0.borrow();
         let line = book.sites.get(self.remote);
-        line.is_some_and(|line| line.first == self.ticket)
+        line.is_some_and(|line| line.first.1 == self.ticket)
     }
 
     pub(crate) async fn or<T>(&self, other: impl Future<Output = T>) -> Result<Option<Link>, T> {
@@ -160,13 +216,11 @@ impl Waiting<'_> {
         let book = &mut *book;
         let place = (self.tenant, self.ticket);
         if let Some(line) = book.sites.get_mut(self.remote) {
-            if line.first != self.ticket {
+            if line.first != place {
                 line.turns.waiting.remove(&place);
             } else if let Some(next) = line.turns.next() {
                 line.first = next;
-                if let Some(turn) = book.turns.get(&next) {
-                    turn.wake.notify();
-                }
+                book.wake(next.1);
             } else {
                 book.sites.remove(self.remote);
             }
@@ -206,18 +260,53 @@ mod tests {
         matches!(timeout(Duration::ZERO, wait).await, Ok(Ok(None)))
     }
 
-    #[test]
-    fn a_freed_connection_wakes_only_the_first_in_line() {
-        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let remote = Remote::Site(ip, "mx.example".into());
-        let key = Key {
-            egress: ip,
-            domain: "example.com".into(),
+    const IP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    fn to(domain: &str) -> Key {
+        Key {
+            egress: IP,
+            domain: domain.into(),
             site: "mx.example".into(),
             host: Name::parse("mx.example").expect("name"),
-            remote: ip,
+            remote: IP,
             level: Level::Any,
-        };
+        }
+    }
+
+    #[test]
+    fn a_tenant_with_another_domain_gets_its_turn() {
+        let remote = Remote::Site(IP, "mx.example".into());
+        let (key, other) = (to("example.com"), to("example.net"));
+        let driver = Rc::new(SimDriver::new(1, Config::default()));
+        Runtime::new(driver).block_on(async move {
+            let lines = Lines::default();
+            let yields = || lines.0.borrow_mut().yields(&remote, &key);
+            assert!(!yields());
+            let large = lines.enter(&remote, &key, 1);
+            assert!(!yields());
+            let more = lines.enter(&remote, &key, 1);
+            let small = lines.enter(&remote, &key, 2);
+            assert!(!yields() && !yields() && !yields());
+            let last = lines.enter(&remote, &other, 3);
+            assert!([yields(), yields(), yields()].contains(&true));
+            assert!(last.is_first() && !large.is_first());
+            assert!(woken(&last).await && woken(&large).await);
+            assert!(!woken(&small).await && !woken(&more).await);
+            assert!(yields() && last.is_first());
+            drop(last);
+            assert!(!yields() && !yields() && !yields());
+            drop((small, more));
+            assert!(large.is_first() && woken(&large).await);
+            drop(large);
+            let book = lines.0.borrow();
+            assert!(book.sites.is_empty() && book.links.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_freed_connection_wakes_only_the_first_in_line() {
+        let remote = Remote::Site(IP, "mx.example".into());
+        let key = to("example.com");
         let driver = Rc::new(SimDriver::new(1, Config::default()));
         Runtime::new(driver).block_on(async move {
             let ends = Mesh::new(1).take(0).expect("ends");
