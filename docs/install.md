@@ -316,6 +316,14 @@ The limit is for the queue, not for the whole process. Leave memory for connecti
 
 If you set a limit below what is waiting, no mail is lost. New mail is refused until enough mail has left.
 
+At the start, `bunzzle` first loads all waiting mail. Until this is done, it accepts and delivers nothing. The default time limit is 60 seconds. This is enough for a full queue with the default limit on a normal disk. Give it more time if you raise the queue limit, or if the disk does fewer than 3,000 reads each second. Set it in the `[node]` table:
+
+```toml
+boot_deadline = "10m"
+```
+
+When the time is too short, `journalctl -u bunzzle` shows `boot deadline passed`, and systemd starts the service again. No mail is lost. The next try is often faster, because the system still has a part of the data in memory.
+
 All tenants use the queue together. A tenant can use at most four times the memory that is still free:
 
 - One tenant alone can fill 80% of the queue.
