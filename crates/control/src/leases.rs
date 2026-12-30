@@ -1,5 +1,5 @@
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::rc::Rc;
 use std::time::Duration;
@@ -201,6 +201,7 @@ struct Lease {
     owe: u64,
     touched: Instant,
     waiters: BTreeMap<u64, Sender<()>>,
+    woken: BTreeSet<u64>,
 }
 
 impl Lease {
@@ -219,7 +220,26 @@ impl Lease {
             owe: 0,
             touched: now,
             waiters: BTreeMap::new(),
+            woken: BTreeSet::new(),
         }
+    }
+
+    fn wake_all(&mut self) -> BTreeMap<u64, Sender<()>> {
+        self.woken.extend(self.waiters.keys());
+        std::mem::take(&mut self.waiters)
+    }
+
+    fn surplus(&mut self) -> u64 {
+        if !self.recalled && !self.blocked {
+            return 0;
+        }
+        let kept = u64::try_from(self.woken.len()).unwrap_or(u64::MAX);
+        let back = self.free.saturating_sub(kept);
+        if back > 0 {
+            self.free -= back;
+            self.recalled = self.free > 0;
+        }
+        back
     }
 
     fn lapse(&mut self, now: Instant) -> u64 {
@@ -530,16 +550,25 @@ pub struct Leases<K> {
     inner: Rc<Inner<K>>,
 }
 
-struct Waiter<'a, K: Ord> {
+struct Waiter<'a, K: Ord + Clone + Send + 'static> {
     leases: &'a Leases<K>,
     key: &'a K,
     ticket: u64,
 }
 
-impl<K: Ord> Drop for Waiter<'_, K> {
+impl<K: Ord + Clone + Send + 'static> Drop for Waiter<'_, K> {
     fn drop(&mut self) {
-        if let Some(lease) = self.leases.inner.leases.borrow_mut().get_mut(self.key) {
+        let back = {
+            let mut leases = self.leases.inner.leases.borrow_mut();
+            let Some(lease) = leases.get_mut(self.key) else {
+                return;
+            };
             lease.waiters.remove(&self.ticket);
+            lease.woken.remove(&self.ticket);
+            lease.surplus()
+        };
+        if back > 0 {
+            self.leases.give_slots(self.key.clone(), back);
         }
     }
 }
@@ -782,12 +811,17 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
             }
             let (wake, mut woken) = channel();
             self.ask(key, limits, now, slot);
-            let until = {
+            let (until, back) = {
                 let mut leases = self.inner.leases.borrow_mut();
                 let lease = leases.get_mut(key).expect("lease made by try_take");
                 lease.waiters.insert(waiter.ticket, wake);
-                lease.wake_at(now).map_or(deadline, |at| at.min(deadline))
+                lease.woken.remove(&waiter.ticket);
+                let until = lease.wake_at(now).map_or(deadline, |at| at.min(deadline));
+                (until, lease.surplus())
             };
+            if back > 0 {
+                self.give_slots(key.clone(), back);
+            }
             let wait = until.saturating_duration_since(now);
             if now >= deadline || (timeout(wait, woken.recv()).await.is_err() && until >= deadline)
             {
@@ -832,12 +866,7 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
             let pay = lease.owe.min(lease.free);
             lease.owe = (lease.owe - pay).min(lease.used);
             lease.free -= pay;
-            if (lease.recalled || lease.blocked) && lease.free > 0 {
-                lease.recalled = false;
-                pay + std::mem::take(&mut lease.free)
-            } else {
-                pay
-            }
+            pay + lease.surplus()
         };
         if back > 0 {
             self.give_slots(key.clone(), back);
@@ -1246,7 +1275,7 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
             return;
         };
         let mut grants = Vec::new();
-        {
+        let others = {
             let mut owned = self.inner.owned.borrow_mut();
             let Some(entry) = owned.get_mut(key) else {
                 return;
@@ -1263,7 +1292,8 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
                 entry.probed(given);
                 grants.push((core, given));
             }
-        }
+            !entry.waiting.is_empty()
+        };
         for (core, given) in grants {
             self.send(
                 core,
@@ -1273,6 +1303,9 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
                     slots: Some(given),
                 },
             );
+            if others {
+                self.send(core, Ask::Recall { key: key.clone() });
+            }
         }
     }
 
@@ -1292,7 +1325,7 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
                 lease.slot_ask = None;
                 lease.free += slots;
             }
-            std::mem::take(&mut lease.waiters)
+            lease.wake_all()
         };
         for wake in waiters.into_values() {
             let _ = wake.send(());
@@ -1321,10 +1354,10 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
                 return;
             };
             lease.slot_size = (lease.slot_size / 2).max(1);
-            if lease.free == 0 {
-                lease.recalled = true;
-            }
-            std::mem::take(&mut lease.free)
+            let before = std::mem::replace(&mut lease.recalled, true);
+            let back = lease.surplus();
+            lease.recalled |= before;
+            back
         };
         if back > 0 {
             self.give_slots(key, back);

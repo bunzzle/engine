@@ -1,7 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::task::Poll;
+use std::thread;
 use std::time::Duration;
 
 use control::{
@@ -9,7 +13,7 @@ use control::{
     limit_core,
 };
 use rt::sim::{Config, Machine, SimDriver, Stalls, check};
-use rt::{Instant, JoinHandle, Mesh, Runtime, sleep, spawn, timeout};
+use rt::{Instant, JoinHandle, Mesh, Native, Peers, Runtime, sleep, spawn, timeout};
 
 const CORES: u16 = 4;
 const SHARDS: u32 = 8;
@@ -1242,4 +1246,384 @@ fn feedback_before_the_probe_slot_is_ignored() {
         );
         leases.take(&SITE).await.expect("probe slot");
     });
+}
+
+struct Owner {
+    peers: Peers<Ask<u32>>,
+    wanted: Rc<Cell<u64>>,
+    returned: Rc<Cell<u64>>,
+}
+
+impl Owner {
+    fn grant(&self, key: u32, slots: u64) {
+        let slots = Some(slots);
+        let tokens = None;
+        self.peers.send(1, Ask::Grant { key, tokens, slots });
+    }
+
+    fn recall(&self, key: u32) {
+        self.peers.send(1, Ask::Recall { key });
+    }
+
+    fn shed(&self, key: u32, slots: u64) {
+        self.peers.send(1, Ask::Shed { key, slots });
+    }
+
+    fn block(&self, key: u32) {
+        self.peers.send(1, Ask::Blocked { key, on: true });
+    }
+}
+
+fn with_owner(test: impl AsyncFnOnce(Leases<u32>, &Owner) + 'static) {
+    let sim = Rc::new(SimDriver::new(11, Config::default()));
+    Runtime::new(sim).block_on(async move {
+        let mesh = Mesh::<Ask<u32>>::new(2);
+        let (wanted, returned) = (Rc::<Cell<u64>>::default(), Rc::<Cell<u64>>::default());
+        let (asks, backs) = (Rc::clone(&wanted), Rc::clone(&returned));
+        let ends = mesh.take(0).expect("ends");
+        let (peers, heard) = ends.start(move |_, ask| match ask {
+            Ask::Want { slots, .. } => asks.set(asks.get() + slots.min(1)),
+            Ask::Return { slots, .. } => backs.set(backs.get() + slots),
+            _ => {}
+        });
+        let owner = Owner {
+            peers,
+            wanted,
+            returned,
+        };
+        let ends = mesh.take(1).expect("ends");
+        let (leases, done) = Leases::start(ends, |_| 0, |t| quota(*t));
+        test(leases.clone(), &owner).await;
+        leases.close();
+        owner.peers.close();
+        done.await;
+        heard.await;
+    });
+}
+
+async fn soon() {
+    sleep(Duration::from_millis(1)).await;
+}
+
+fn waits(leases: &Leases<u32>, key: u32) -> JoinHandle<Result<Taken, Error>> {
+    let leases = leases.clone();
+    spawn(async move { leases.take_within(&key, Duration::from_millis(50)).await })
+}
+
+async fn cut_when_woken<T>(call: impl Future<Output = T>) {
+    let mut call = Some(Box::pin(call));
+    let mut started = false;
+    poll_fn(|cx| {
+        if started {
+            drop(call.take());
+            return Poll::Ready(());
+        }
+        started = true;
+        let first = call.as_mut().expect("call").as_mut().poll(cx);
+        assert!(first.is_pending(), "the call waits");
+        Poll::Pending
+    })
+    .await;
+}
+
+#[test]
+fn a_woken_call_uses_its_slot_before_a_recall_takes_it() {
+    with_owner(async |leases, owner| {
+        let call = waits(&leases, QUEUED);
+        soon().await;
+        owner.grant(QUEUED, 1);
+        owner.recall(QUEUED);
+        call.await.expect("the granted slot");
+        soon().await;
+        assert_eq!((leases.used(&QUEUED), owner.returned.get()), (1, 0));
+        leases.free(&QUEUED, 1);
+        soon().await;
+        assert_eq!((leases.held(&QUEUED), owner.returned.get()), (0, 1));
+    });
+}
+
+#[test]
+fn a_recalled_slot_goes_back_when_the_woken_call_is_cut() {
+    with_owner(async |leases, owner| {
+        let waiting = leases.clone();
+        let cut = spawn(async move {
+            cut_when_woken(waiting.take_within(&QUEUED, Duration::from_millis(50))).await;
+        });
+        soon().await;
+        owner.grant(QUEUED, 1);
+        owner.recall(QUEUED);
+        cut.await;
+        soon().await;
+        assert_eq!((leases.held(&QUEUED), owner.returned.get()), (0, 1));
+        assert_eq!(leases.waiting(&QUEUED), 0);
+    });
+}
+
+#[test]
+fn a_recall_takes_free_slots_at_once_when_no_call_waits() {
+    with_owner(async |leases, owner| {
+        owner.grant(QUEUED, 2);
+        soon().await;
+        assert_eq!(leases.held(&QUEUED), 2);
+        owner.recall(QUEUED);
+        soon().await;
+        assert_eq!((leases.held(&QUEUED), owner.returned.get()), (0, 2));
+    });
+}
+
+#[test]
+fn a_recall_leaves_only_the_slots_of_woken_calls() {
+    with_owner(async |leases, owner| {
+        let calls = [waits(&leases, QUEUED), waits(&leases, QUEUED)];
+        soon().await;
+        owner.grant(QUEUED, 5);
+        owner.recall(QUEUED);
+        for call in calls {
+            call.await.expect("a granted slot");
+        }
+        soon().await;
+        assert_eq!((leases.used(&QUEUED), leases.held(&QUEUED)), (2, 2));
+        assert_eq!(owner.returned.get(), 3);
+        leases.free(&QUEUED, 1);
+        soon().await;
+        assert_eq!((leases.held(&QUEUED), owner.returned.get()), (1, 4));
+    });
+}
+
+#[test]
+fn a_call_for_a_token_leaves_a_recalled_slot() {
+    with_owner(async |leases, owner| {
+        let waiting = leases.clone();
+        let wait = Duration::from_millis(50);
+        let call = spawn(async move { waiting.take_token_within(&BOTH, wait).await });
+        soon().await;
+        owner.grant(BOTH, 1);
+        owner.recall(BOTH);
+        soon().await;
+        assert_eq!((leases.held(&BOTH), owner.returned.get()), (0, 1));
+        assert!(matches!(call.await, Err(Error::Busy)));
+    });
+}
+
+#[test]
+fn a_woken_call_without_a_token_gives_a_recalled_slot_back_and_waits() {
+    with_owner(async |leases, owner| {
+        let calls = [waits(&leases, BOTH), waits(&leases, BOTH)];
+        soon().await;
+        assert_eq!(owner.wanted.get(), 1);
+        owner.grant(BOTH, 1);
+        owner.recall(BOTH);
+        soon().await;
+        assert_eq!((leases.held(&BOTH), owner.returned.get()), (0, 1));
+        assert_eq!(owner.wanted.get(), 1, "no new request without a token");
+        for call in calls {
+            assert!(matches!(call.await, Err(Error::Busy)));
+        }
+    });
+}
+
+#[test]
+fn a_recall_during_a_use_takes_the_slot_after_it() {
+    with_owner(async |leases, owner| {
+        let call = waits(&leases, QUEUED);
+        soon().await;
+        owner.grant(QUEUED, 1);
+        call.await.expect("the granted slot");
+        owner.recall(QUEUED);
+        soon().await;
+        assert_eq!((leases.used(&QUEUED), owner.returned.get()), (1, 0));
+        owner.grant(QUEUED, 1);
+        owner.recall(QUEUED);
+        soon().await;
+        assert_eq!((leases.held(&QUEUED), owner.returned.get()), (1, 1));
+        leases.free(&QUEUED, 1);
+        soon().await;
+        assert_eq!((leases.held(&QUEUED), owner.returned.get()), (0, 2));
+    });
+}
+
+#[test]
+fn a_recall_that_comes_late_takes_the_next_slot_after_one_use() {
+    with_owner(async |leases, owner| {
+        owner.grant(QUEUED, 1);
+        owner.recall(QUEUED);
+        soon().await;
+        assert_eq!((leases.held(&QUEUED), owner.returned.get()), (0, 1));
+        owner.recall(QUEUED);
+        let call = waits(&leases, QUEUED);
+        soon().await;
+        owner.grant(QUEUED, 1);
+        call.await.expect("the granted slot");
+        soon().await;
+        assert_eq!((leases.used(&QUEUED), owner.returned.get()), (1, 1));
+        leases.free(&QUEUED, 1);
+        soon().await;
+        assert_eq!((leases.held(&QUEUED), owner.returned.get()), (0, 2));
+    });
+}
+
+#[test]
+fn a_smaller_window_takes_the_slot_of_a_woken_call() {
+    with_owner(async |leases, owner| {
+        let call = waits(&leases, QUEUED);
+        soon().await;
+        owner.grant(QUEUED, 1);
+        owner.shed(QUEUED, 1);
+        soon().await;
+        assert_eq!((leases.held(&QUEUED), owner.returned.get()), (0, 1));
+        assert!(matches!(call.await, Err(Error::Busy)));
+    });
+}
+
+#[test]
+fn a_block_takes_the_slot_of_a_woken_call_once() {
+    with_owner(async |leases, owner| {
+        let call = waits(&leases, QUEUED);
+        soon().await;
+        owner.grant(QUEUED, 1);
+        owner.recall(QUEUED);
+        owner.block(QUEUED);
+        assert!(matches!(call.await, Err(Error::Blocked)));
+        soon().await;
+        assert_eq!((leases.held(&QUEUED), owner.returned.get()), (0, 1));
+    });
+}
+
+const SAME_INSTANT: u64 = 20_000;
+const CONTENDED: Duration = Duration::from_secs(2);
+
+fn few(slots: u64, rate: Rate) -> Quota {
+    Quota {
+        rate,
+        burst: 1,
+        queued: slots,
+        window: None,
+    }
+}
+
+fn contended(seed: u64, (cores, calls): (u16, usize), limits: Quota, stalls: Stalls) {
+    let slots = limits.queued;
+    let sim = Rc::new(SimDriver::new(seed, Config::default()));
+    let machine = Machine::new(Rc::clone(&sim), usize::from(cores), stalls);
+    let mesh = Arc::new(Mesh::<Ask<u32>>::new(cores));
+    let still = Rc::new(Cell::new((Instant::from_nanos(0), 0)));
+    let mut all = Vec::new();
+    let mut done = Vec::new();
+    for core in 0..cores {
+        let ends = mesh.take(core).expect("ends");
+        let still = Rc::clone(&still);
+        let watched = move |_: &u32| {
+            let (at, count) = still.get();
+            let count = if at == rt::now() { count + 1 } else { 0 };
+            still.set((rt::now(), count));
+            assert!(count < SAME_INSTANT, "slots go around without a use");
+            Some(limits)
+        };
+        let (leases, handle) = machine.block_on(usize::from(core), async move {
+            Leases::start(ends, |_| 0, watched)
+        });
+        all.push(leases);
+        done.push(handle);
+    }
+    let in_use = Rc::new(Cell::new(0));
+    let mut tasks = Vec::new();
+    for (core, leases) in all.iter().enumerate() {
+        let last = Rc::new(Cell::new(Instant::from_nanos(0)));
+        for _ in 0..calls {
+            let (leases, in_use, last) = (leases.clone(), Rc::clone(&in_use), Rc::clone(&last));
+            let sim = Rc::clone(&sim);
+            tasks.push(machine.spawn_on(core, async move {
+                let end = Instant::from_nanos(0) + CONTENDED;
+                while rt::now() < end {
+                    let wait = Duration::from_micros(200 + sim.random() % 400_000);
+                    let cut = Duration::from_micros(200 + sim.random() % 400_000);
+                    let taken = timeout(cut, leases.take_within(&1, wait)).await;
+                    let gap = rt::now().min(end).saturating_duration_since(last.get());
+                    let fair = gap < LIFETIME || limits.rate != Rate::NONE;
+                    assert!(fair, "core {core} had no slot for {gap:?}");
+                    if matches!(taken, Ok(Ok(_))) {
+                        in_use.set(in_use.get() + 1);
+                        assert!(in_use.get() <= slots, "more slots in use than the limit");
+                        last.set(rt::now());
+                        sleep(Duration::from_micros(sim.random() % 2_000)).await;
+                        in_use.set(in_use.get() - 1);
+                        leases.free(&1, 1);
+                    }
+                }
+            }));
+        }
+    }
+    machine.block_on(0, async move {
+        for task in tasks {
+            task.await;
+        }
+        sleep(Duration::from_secs(2 * u64::from(cores) + 2)).await;
+        assert_eq!(all[0].granted(&1), 0, "every slot went back");
+        for leases in &all {
+            assert_eq!((leases.held(&1), leases.waiting(&1)), (0, 0));
+            leases.close();
+        }
+        for handle in done {
+            handle.await;
+        }
+    });
+}
+
+#[test]
+fn cores_that_share_few_slots_all_use_them() {
+    let stalls = Stalls {
+        per_mille: 50,
+        max: Duration::from_millis(5),
+    };
+    for (cores, slots) in [(2, 1), (3, 2), (4, 1), (4, 5), (8, 3)] {
+        for calls in [1, 4] {
+            check(0..2, |seed| {
+                let calm = Stalls::default();
+                contended(seed, (cores, calls), few(slots, Rate::NONE), calm);
+                contended(seed, (cores, calls), few(slots, Rate::NONE), stalls);
+                contended(seed, (cores, calls), few(slots, Rate::per_second(50)), calm);
+            });
+        }
+    }
+}
+
+#[test]
+fn real_threads_that_share_few_slots_all_use_them() {
+    const USES: u32 = 50;
+    for (cores, slots) in [(2, 1), (4, 2)] {
+        let mesh = Mesh::<Ask<u32>>::new(cores);
+        let busy = Arc::new(AtomicU16::new(cores));
+        let running: Vec<_> = (0..cores)
+            .map(|core| {
+                let ends = mesh.take(core).expect("ends");
+                let busy = Arc::clone(&busy);
+                thread::spawn(move || {
+                    let driver = Rc::new(Native::new().expect("driver"));
+                    Runtime::new(driver).block_on(async move {
+                        let limits = few(slots, Rate::NONE);
+                        let (leases, done) = Leases::start(ends, |_| 0, move |_| Some(limits));
+                        for used in 0..USES {
+                            let taken = leases.take_within(&1, Duration::from_secs(10)).await;
+                            assert!(taken.is_ok(), "core {core} used {used} slots");
+                            sleep(Duration::from_micros(100)).await;
+                            leases.free(&1, 1);
+                        }
+                        busy.fetch_sub(1, Ordering::SeqCst);
+                        let others = async {
+                            while busy.load(Ordering::SeqCst) > 0 {
+                                sleep(Duration::from_millis(1)).await;
+                            }
+                        };
+                        let waited = timeout(Duration::from_secs(60), others).await;
+                        assert!(waited.is_ok(), "another core did not finish");
+                        leases.close();
+                        done.await;
+                    });
+                })
+            })
+            .collect();
+        for core in running {
+            core.join().expect("core");
+        }
+    }
 }
