@@ -798,18 +798,22 @@ impl<K: Ord + Clone + Send + 'static> Leases<K> {
     }
 
     pub fn give_back(&self, key: &K, taken: Taken) {
-        {
+        let first = {
             let mut leases = self.inner.leases.borrow_mut();
             let Some(lease) = leases.get_mut(key) else {
                 return;
             };
-            if let Some(until) = taken.token {
+            taken.token.and_then(|until| {
                 let at = lease.batches.partition_point(|b| b.0 < until);
                 match lease.batches.get_mut(at) {
                     Some(batch) if batch.0 == until => batch.1 += 1,
                     _ => lease.batches.insert(at, (until, 1)),
                 }
-            }
+                lease.waiters.pop_first()
+            })
+        };
+        if let Some((_, wake)) = first {
+            let _ = wake.send(());
         }
         if taken.slot {
             self.free(key, 1);

@@ -81,13 +81,6 @@ pub enum Header<'a> {
 }
 
 impl<'a> Header<'a> {
-    fn signed(self) -> Option<&'a [u8]> {
-        match self {
-            Self::Signed(header) => Some(header),
-            Self::Prepared(prepared) => prepared.header(),
-        }
-    }
-
     async fn sign(self, turn: Turn<'_>) -> Result<Option<&'a [u8]>, Unsigned> {
         match self {
             Self::Signed(header) => Ok(Some(header)),
@@ -226,12 +219,6 @@ enum Place {
 enum Stopped {
     Warming,
     Unsigned(Unsigned),
-}
-
-#[derive(Clone, Copy, Default)]
-struct Tokens {
-    egress: Option<control::Taken>,
-    send: Option<control::Taken>,
 }
 
 impl<D: Dns> Deliver<D> {
@@ -767,7 +754,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         end: Instant,
         key: &Key,
         rule: Option<&Site>,
-    ) -> Result<Option<control::Taken>, Tried> {
+    ) -> Result<Option<control::Taken>, ()> {
         let (Some(leases), Some(rule)) = (&self.leases, rule) else {
             return Ok(None);
         };
@@ -781,22 +768,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         {
             Ok(taken) => Ok(Some(taken)),
             Err(control::Error::Invalid(_)) => Ok(None),
-            Err(_) => {
-                self.mark_crowded(&send);
-                Err(Tried::Busy)
-            }
-        }
-    }
-
-    fn give_back(&self, key: &Key, tokens: Tokens) {
-        let Some(leases) = &self.leases else {
-            return;
-        };
-        if let Some(taken) = tokens.egress {
-            leases.give_back(&Remote::Egress(key.egress), taken);
-        }
-        if let Some(taken) = tokens.send {
-            leases.give_back(&Remote::Send(key.egress, key.site.clone()), taken);
+            Err(_) => Err(()),
         }
     }
 
@@ -808,15 +780,6 @@ impl<D: Dns, L: Local> Deliver<D, L> {
     fn mark_crowded(&self, remote: &Remote) {
         let until = now() + 3 * self.settings.wait;
         self.crowded.mark(remote, until);
-    }
-
-    fn is_crowded(&self, key: &Key, rule: Option<&Site>, remote: &Remote) -> bool {
-        if self.crowded.is_empty() {
-            return false;
-        }
-        let rated = rule.is_some_and(|rule| rule.rate.is_some());
-        let send = || Remote::Send(key.egress, key.site.clone());
-        self.crowded.holds(remote) || rated && self.crowded.holds(&send())
     }
 
     async fn sign<'a>(
@@ -878,38 +841,23 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         if message.envelope.required.requiretls && !link.caps.requiretls {
             return Err(Tried::Next(REQUIRETLS.to_vec()));
         }
-        let mut tokens = Tokens::default();
-        if message.header.signed().is_none() {
-            tokens.send = self.send_token(*end, key, rule).await?;
-        }
-        let started = self.begin(end, key, rule, &mut tokens, (link, message));
-        let started = started.await;
-        if started.is_ok() && !self.is_paused(remote) && (message.begin)() {
-            return started;
-        }
-        self.give_back(key, tokens);
-        started.and(Err(Tried::Busy))
-    }
-
-    async fn begin<'a>(
-        &self,
-        end: &mut Instant,
-        key: &Key,
-        rule: Option<&Site>,
-        tokens: &mut Tokens,
-        (link, message): (&mut Link, &Message<'a>),
-    ) -> Result<(&'a [u8], Transaction), Tried> {
         let started = self.start(end, link, message).await?;
-        let Ok(egress) = self.warm_token(*end, key.egress).await else {
-            return Err(Tried::Warming);
+        let Ok(send) = self.send_token(*end, key, rule).await else {
+            return Err(Tried::Busy);
         };
-        tokens.egress = egress;
-        let ended = |taken: &control::Taken| taken.token.is_some_and(|until| until <= now());
-        if tokens.send.as_ref().is_none_or(ended) {
-            tokens.send = None;
-            tokens.send = self.send_token(*end, key, rule).await?;
+        let egress = self.warm_token(*end, key.egress).await;
+        if egress.is_ok() && !self.is_paused(remote) && (message.begin)() {
+            return Ok(started);
         }
-        Ok(started)
+        if let Some(leases) = &self.leases {
+            if let Some(taken) = send {
+                leases.give_back(&Remote::Send(key.egress, key.site.clone()), taken);
+            }
+            if let Ok(Some(taken)) = egress {
+                leases.give_back(&Remote::Egress(key.egress), taken);
+            }
+        }
+        Err(egress.map_or(Tried::Warming, |_| Tried::Busy))
     }
 
     async fn session(
@@ -923,7 +871,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
     ) -> Tried {
         let away = self.is_paused(remote) || self.is_dead(key.egress, key.remote);
         if slot.is_none() && !away {
-            let first = Turn::First(&|| self.is_crowded(key, rule, remote));
+            let first = Turn::First(&|| self.crowded.holds(remote));
             if let Err(tried) = self.sign(message.header, end, first).await {
                 return tried;
             }

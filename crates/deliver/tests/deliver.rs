@@ -242,6 +242,16 @@ async fn send<L: Local>(
     addresses: &[&str],
     body: &[u8],
 ) -> Vec<Outcome> {
+    send_if(deliver, envelope, destination, (addresses, body), &|| true).await
+}
+
+async fn send_if<L: Local>(
+    deliver: &Deliver<Zone, L>,
+    envelope: &Envelope,
+    destination: &Destination,
+    (addresses, body): (&[&str], &[u8]),
+    begin: &dyn Fn() -> bool,
+) -> Vec<Outcome> {
     let recipients: Vec<(u32, Recipient)> = (1..)
         .step_by(2)
         .zip(addresses)
@@ -261,7 +271,7 @@ async fn send<L: Local>(
         header: Header::Signed(HEADER),
         body: &mut body,
         body_size: 98 - HEADER.len() as u64,
-        begin: &|| true,
+        begin,
         gone: &|| false,
     };
     deliver.deliver(destination, message).await.expect("signed")
@@ -1152,19 +1162,70 @@ fn mail_is_not_signed_for_a_receiver_that_was_paused() {
 }
 
 #[test]
-fn mail_without_a_free_rate_is_not_signed_again() {
+fn mail_without_a_free_rate_is_signed_only_with_a_connection() {
     run(async {
-        let sites = vec![site_rule(Some(60), None, None)];
-        let shared = Shared::with(20, slow_receiver(0), sites, DEADLINE).await;
-        shared.enqueue(LARGE, "a", 1).await;
-        sleep(Duration::from_secs(1)).await;
-        shared.keys.size.set(5 * 1024 * 1024);
-        shared.enqueue(LARGE, "b", 4).await;
-        sleep(Duration::from_secs(55)).await;
-        assert_eq!((shared.sent("a"), shared.sent("b")), (1, 0));
-        assert_eq!(shared.keys.signed(1), 5);
+        let sites = vec![site_rule(Some(1), None, None)];
+        let shared = Shared::with(2, slow_receiver(0), sites, DEADLINE).await;
+        shared.keys.size.set(1024 * 1024);
+        shared.enqueue(LARGE, "a", 40).await;
+        sleep(Duration::from_secs(20)).await;
+        let first = shared.keys.signed(1);
+        sleep(Duration::from_mins(2)).await;
+        let later = shared.keys.signed(1) - first;
+        assert_eq!(shared.sent("a"), 1);
+        assert!(first <= 48 && later <= 52, "{first} and {later}");
         shared.stop().await;
     });
+}
+
+#[test]
+fn a_message_uses_one_token_of_the_rate_when_it_is_sent() {
+    for case in ["slow", "failed", "paused", "suspended"] {
+        run(async move {
+            let mut rule = site_rule(Some(1), None, None);
+            rule.burst = 6;
+            let shared = Shared::with(3, slow_receiver(1_000), vec![rule], DEADLINE).await;
+            shared.keys.work.set(Duration::from_millis(400));
+            shared.keys.down.set(case == "failed");
+            shared.enqueue(LARGE, "large", 12).await;
+            sleep(Duration::from_millis(300)).await;
+            if case == "paused" {
+                shared.pause(true);
+            }
+            if case == "suspended" {
+                let suspended = tenant(1, State::Suspended);
+                shared.node.write(suspended).await.expect("suspend");
+            }
+            sleep(Duration::from_secs(45)).await;
+            let early = if case == "slow" { 6 } else { 0 };
+            assert_eq!(shared.sent("large"), early, "{case}");
+            shared.keys.down.set(false);
+            shared.pause(false);
+            shared.enqueue(SMALL, "small", 12).await;
+            sleep(Duration::from_mins(2)).await;
+            let sent = shared.sent("large") + shared.sent("small");
+            assert_eq!((sent, shared.ended()), (6, 6), "{case}");
+            shared.stop().await;
+        });
+    }
+}
+
+#[test]
+fn slow_signatures_do_not_lower_the_rate() {
+    for (most, work) in [(2, 150), (20, 150), (20, 1_000)] {
+        run(async move {
+            let sites = vec![site_rule(Some(1800), None, None)];
+            let shared = Shared::with(most, slow_receiver(0), sites, DEADLINE).await;
+            shared.keys.work.set(Duration::from_millis(work));
+            shared.enqueue(LARGE, "a", 200).await;
+            sleep(Duration::from_secs(20)).await;
+            let first = shared.sent("a");
+            sleep(Duration::from_mins(5)).await;
+            let sent = shared.sent("a") - first;
+            assert!((148..=151).contains(&sent), "{sent} with {most}, {work}");
+            shared.stop().await;
+        });
+    }
 }
 
 #[test]
@@ -1186,6 +1247,24 @@ fn slow_signatures_do_not_gather_mail_above_the_rate() {
             sent = now;
         }
         assert_eq!((shared.sent("a"), shared.sent("b")), (5, 8));
+        shared.stop().await;
+    });
+}
+
+#[test]
+fn a_delivery_waits_again_when_the_connection_it_gets_is_refused() {
+    run(async {
+        let script = slow_receiver(1_000);
+        script.rset.set("421 4.3.2 closing");
+        let shared = Shared::start(script, Vec::new(), DEADLINE).await;
+        shared.enqueue(LARGE, "a", 2).await;
+        shared.enqueue(SMALL, "b", 1).await;
+        sleep(Duration::from_millis(3500)).await;
+        assert_eq!(
+            (shared.sent("a"), shared.sent("b"), shared.ended()),
+            (2, 1, 3)
+        );
+        assert_eq!(shared.seen.borrow().connections, 3);
         shared.stop().await;
     });
 }
@@ -2922,6 +3001,66 @@ fn without_a_site_rule_behaviour_is_unchanged() {
     });
     assert_eq!(answers(&outcomes), [Answer::Delivered; 2]);
     assert_eq!(connections, 1);
+}
+
+#[test]
+fn mail_that_waits_for_the_rate_uses_no_warm_up_token() {
+    run(async {
+        let zone = one_mx(MX1);
+        zone.set("example.net", Type::Mx, mx(&[(10, "mx.example.net")]));
+        zone.set("mx.example.net", Type::A, a(&[MX1]));
+        drop(serve(MX1, Script::new(&["PIPELINING"])));
+        let mut settings = settings();
+        settings.sites = vec![site_rule(Some(1), None, None)];
+        settings.warmups = vec![Warmup {
+            egress: EGRESS,
+            from: rt::wall_ms() / 86_400_000,
+            caps: vec![48],
+        }];
+        let ends = Mesh::new(1).take(0).expect("ends");
+        let (sites, warmups) = (&settings.sites, &settings.warmups);
+        let (leases, _done) = limits(ends, 100, sites, warmups, [7; 16]);
+        let deliver = limited(zone, settings, Some(leases));
+        let first = simple(&deliver, "example.com").await;
+        assert_eq!(answers(&first), [Answer::Delivered]);
+        let over = simple(&deliver, "example.com").await;
+        assert_eq!(answers(&over), [Answer::Later(5000)]);
+        assert_eq!(deliver.stats().warmup_skips, 0);
+        let other = simple(&deliver, "example.net").await;
+        assert_eq!(answers(&other), [Answer::Delivered]);
+    });
+}
+
+#[test]
+fn mail_that_may_not_start_gives_its_rate_tokens_back() {
+    for warming in [false, true] {
+        run(async move {
+            let seen = serve(MX1, Script::new(&["PIPELINING"]));
+            let mut settings = settings();
+            if warming {
+                settings.warmups = vec![Warmup {
+                    egress: EGRESS,
+                    from: rt::wall_ms() / 86_400_000,
+                    caps: vec![24],
+                }];
+            } else {
+                settings.sites = vec![site_rule(Some(1), None, None)];
+            }
+            let ends = Mesh::new(1).take(0).expect("ends");
+            let (sites, warmups) = (&settings.sites, &settings.warmups);
+            let (leases, _done) = limits(ends, 100, sites, warmups, [7; 16]);
+            let deliver = limited(zone(), settings, Some(leases));
+            let to = destination("example.com");
+            let mail: (&[&str], &[u8]) = (&["a@example.com"], b"hello\r\n");
+            let stopped = send_if(&deliver, &envelope(), &to, mail, &|| false).await;
+            assert_eq!(answers(&stopped), [Answer::Later(5000)]);
+            assert_eq!(seen.borrow().bodies.len(), 0);
+            let sent = simple(&deliver, "example.com").await;
+            assert_eq!(answers(&sent), [Answer::Delivered], "{warming}");
+            let over = simple(&deliver, "example.com").await;
+            assert_eq!(answers(&over), [Answer::Later(5000)], "{warming}");
+        });
+    }
 }
 
 #[test]

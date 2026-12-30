@@ -334,7 +334,7 @@ The engine shares open deliveries and the memory for uploads in the same way, on
 
 Every message is signed before it leaves. When many messages wait for this, the tenants take turns, so a small tenant does not wait behind a large one. The metric `bunzzle_signing_waiting` shows how many messages wait. If it stays high, the server needs more CPU cores.
 
-The tenants also take turns for the connections to a receiver, on each CPU core. So a large tenant with a lot of mail for a slow receiver leaves room for a small one.
+When many messages wait for a connection to the same receiver, the tenants take turns too, on each CPU core. If you limit the new connections to a receiver, an open connection stays with its domain as long as mail for this domain waits.
 
 When several large tenants fill the queue one after another, little room is left for others. To keep room, give a large tenant its own limit of waiting recipients when you create it, for example `tenant create 2 1 queued=50000`.
 

@@ -521,6 +521,20 @@ fn a_last_token_that_comes_back_is_used_again_until_it_ends() {
 }
 
 #[test]
+fn a_token_that_comes_back_goes_to_a_call_that_waits() {
+    with_single(async |leases| {
+        let taken = leases.take_token(&SLOW).await.expect("token");
+        let started = rt::now();
+        let other = leases.clone();
+        let waits = spawn(async move { other.take_token_within(&SLOW, PERIOD).await });
+        sleep(LIFETIME / 2).await;
+        leases.give_back(&SLOW, taken);
+        assert_eq!(waits.await.expect("the same token"), taken);
+        assert!(rt::now().saturating_duration_since(started) < LIFETIME);
+    });
+}
+
+#[test]
 fn tokens_that_come_back_are_used_in_the_order_they_end() {
     with_single(async |leases| {
         let first = leases.take_token(&RATED).await.expect("token");

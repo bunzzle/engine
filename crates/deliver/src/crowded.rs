@@ -26,10 +26,6 @@ impl Crowded {
         marks.get(remote).is_some_and(|until| *until > now())
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.borrow().is_empty()
-    }
-
     pub(crate) fn prune(&self) {
         let now = now();
         self.0.borrow_mut().retain(|_, until| *until > now);
@@ -72,7 +68,7 @@ mod tests {
             assert_eq!(crowded.0.borrow().len(), 2);
             sleep(Duration::from_secs(20)).await;
             crowded.prune();
-            assert!(crowded.is_empty());
+            assert!(crowded.0.borrow().is_empty());
         });
     }
 }
