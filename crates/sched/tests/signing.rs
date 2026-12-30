@@ -342,6 +342,93 @@ fn a_message_to_many_domains_is_signed_once() {
 }
 
 #[test]
+fn connected_mail_and_other_mail_of_a_tenant_take_turns() {
+    run(async {
+        let places = SigningPlaces::new(1);
+        let served = Rc::new(RefCell::new(Vec::new()));
+        let held = places.enter(9).await;
+        let lines = [(1, false, 4), (1, true, 3), (2, false, 3)];
+        for (tenant, connected, count) in lines {
+            for n in 0..count {
+                let (places, served) = (places.clone(), Rc::clone(&served));
+                drop(spawn(async move {
+                    let place = if connected {
+                        places.enter_connected(tenant).await
+                    } else {
+                        places.enter(tenant).await
+                    };
+                    served.borrow_mut().push((tenant, connected, n));
+                    drop(place);
+                }));
+            }
+        }
+        waiting(&places, 10).await;
+        drop(held);
+        all_left(&places).await;
+        while served.borrow().len() < 10 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let expected = [
+            (1, true, 0),
+            (2, false, 0),
+            (1, false, 0),
+            (2, false, 1),
+            (1, true, 1),
+            (2, false, 2),
+            (1, false, 1),
+            (1, true, 2),
+            (1, false, 2),
+            (1, false, 3),
+        ];
+        assert_eq!(*served.borrow(), expected);
+        assert_eq!((places.stats().held, places.stats().waiting), (0, 0));
+    });
+}
+
+#[test]
+fn a_message_that_waits_in_both_lines_is_signed_once() {
+    signing_test(1, (1, 1), JOB, async |signer, nodes| {
+        signer.connected.set(|domain| domain.starts_with("near"));
+        signer.job.set(Duration::from_secs(2));
+        accept_many(&nodes[0], 2, 1).await;
+        let addresses = ["far1", "near1", "far2", "near2"].map(|d| format!("a@{d}.example.net"));
+        let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
+        for _ in 0..3 {
+            accept_signed(&nodes[0], 1, &addresses).await;
+        }
+        while nodes[0].sched().signing_stats().waiting < 6 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        sent(&signer, 13).await;
+        assert_eq!(signer.calls.borrow().len(), 4);
+        let stats = nodes[0].sched().signing_stats();
+        assert_eq!((stats.held, stats.waiting), (0, 0));
+    });
+}
+
+#[test]
+fn mail_that_leaves_the_line_is_signed_only_when_it_is_connected() {
+    signing_test(1, (1, 1), JOB, async |signer, nodes| {
+        signer.job.set(Duration::from_secs(5));
+        let ids = accept_many(&nodes[0], 1, 20).await;
+        while nodes[0].sched().signing_stats().waiting < 19 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!((signer.calls.borrow().len(), signer.left.get()), (1, 0));
+        signer.leave.set(true);
+        signer.job.set(JOB);
+        sent(&signer, 20).await;
+        each_once(&signer, &ids);
+        assert_eq!((signer.calls.borrow().len(), signer.left.get()), (20, 19));
+        let later = accept_many(&nodes[0], 1, 3).await;
+        sent(&signer, 23).await;
+        assert_eq!((signer.calls.borrow().len(), signer.left.get()), (23, 22));
+        assert_eq!(later.len(), 3);
+        assert!(signer.waits.borrow().is_empty());
+    });
+}
+
+#[test]
 fn a_failed_signature_puts_back_every_delivery_of_the_message_at_once() {
     signing_test(1, (4, 4), JOB, async |signer, nodes| {
         signer.down.set(true);

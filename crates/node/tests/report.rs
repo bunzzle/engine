@@ -42,7 +42,7 @@ struct Capture(Rc<Seen>);
 impl Transport for Capture {
     async fn send(&self, attempt: Attempt) -> Vec<Answered> {
         if let Ok(prepared) = attempt.outgoing.prepare().await {
-            let header = String::from_utf8_lossy(prepared.header()).into_owned();
+            let header = String::from_utf8_lossy(prepared.header().expect("signed")).into_owned();
             self.0.sent.borrow_mut().push((
                 prepared.envelope.required.tls_optional(),
                 prepared.envelope.sender.clone(),

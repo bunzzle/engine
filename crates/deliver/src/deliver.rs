@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use control::{KIND_RPT, KIND_STS, Leases, Rate, Signal};
 use dns::{Found, Name, Record, Type};
-use rt::{Ends, Instant, JoinHandle, now, timeout, wall_ms};
+use rt::{Ends, Instant, JoinHandle, now, sleep, timeout, wall_ms};
 use sched::{
     Answer, Answered, Attempt, Body, Bounced, Destination, Envelope, EventBody, EventKind, Kind,
-    OwnStats, Recipient, ReportMail, Reported, Required, Restore, Ret, SiteRow, Transport,
-    TransportStats,
+    OwnStats, Prepared, Recipient, ReportMail, Reported, Required, Restore, Ret, SiteRow,
+    Transport, TransportStats, Turn, Unsigned,
 };
 use smtp::client::{
     self, Answer as Reply, Capabilities, Dots, Mail, Rcpt, Refused, Response, Step, Transaction,
@@ -22,6 +22,7 @@ use tls::{Connector, Observed, Refusal, Tlsa, Verify};
 use crate::address::{Bind, Local, Own, Rule};
 use crate::classify;
 use crate::conn::{Conn, Lost, left};
+use crate::crowded::Crowded;
 use crate::dane::{self, Dane};
 use crate::gzip::gzip;
 use crate::mail::{MAX_JSON, report_mail};
@@ -63,13 +64,29 @@ const TOO_BIG: &[u8] = b"552 5.3.4 Message too big for the receiving server";
 const UNSAFE: &[u8] = b"550 5.1.3 Address cannot be sent";
 
 pub struct Message<'a> {
+    pub tenant: u32,
     pub envelope: &'a Envelope,
     pub recipients: &'a [(u32, Recipient)],
-    pub header: &'a [u8],
+    pub header: Header<'a>,
     pub body: &'a mut Body,
-    pub size: u64,
+    pub body_size: u64,
     pub begin: &'a dyn Fn() -> bool,
     pub gone: &'a dyn Fn() -> bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Header<'a> {
+    Signed(&'a [u8]),
+    Prepared(&'a Prepared),
+}
+
+impl<'a> Header<'a> {
+    async fn sign(self, turn: Turn<'_>) -> Result<Option<&'a [u8]>, Unsigned> {
+        match self {
+            Self::Signed(header) => Ok(Some(header)),
+            Self::Prepared(prepared) => prepared.sign(turn).await,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +116,7 @@ pub struct Deliver<D, L = Bind> {
     last: Cell<Option<IpAddr>>,
     dead: RefCell<BTreeMap<(IpAddr, IpAddr), Instant>>,
     capped: RefCell<BTreeMap<IpAddr, Instant>>,
+    crowded: Crowded,
     ehlo: Vec<u8>,
     helo: Vec<u8>,
     random: Cell<u64>,
@@ -189,7 +207,18 @@ enum Tried {
     Next(Vec<u8>),
     Busy,
     Warming,
+    Unsigned(Unsigned),
     Done(Vec<Outcome>),
+}
+
+enum Place {
+    Link(Link),
+    Slot(Option<Slot>),
+}
+
+enum Stopped {
+    Warming,
+    Unsigned(Unsigned),
 }
 
 impl<D: Dns> Deliver<D> {
@@ -229,6 +258,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
             last: Cell::new(None),
             dead: RefCell::new(BTreeMap::new()),
             capped: RefCell::new(BTreeMap::new()),
+            crowded: Crowded::default(),
             ehlo,
             helo,
             random: Cell::new(seed | 1),
@@ -239,6 +269,10 @@ impl<D: Dns, L: Local> Deliver<D, L> {
 
     pub fn pooled(&self) -> usize {
         self.pool.len()
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.pool.waiting()
     }
 
     pub fn dead_hosts(&self) -> usize {
@@ -353,26 +387,29 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         &self,
         destination: &Destination,
         mut message: Message<'_>,
-    ) -> Vec<Outcome> {
+    ) -> Result<Vec<Outcome>, Unsigned> {
         let deadline = self.settings.deadline;
-        let end = now() + deadline;
+        let mut end = now() + deadline;
         let recipients = message.recipients;
         let every = |answer, reply: &[u8]| all(recipients, answer, reply);
         let mut tries = destination.egress.len() + 1;
         loop {
             let egress = match self.egress(recipients, destination) {
                 Ok(egress) => egress,
-                Err(outcomes) => return outcomes,
+                Err(outcomes) => return Ok(outcomes),
             };
             self.last.set(Some(egress));
             tries = tries.saturating_sub(1);
             match self
-                .attempt(destination, egress, end, deadline, &mut message)
+                .attempt(destination, egress, &mut end, deadline, &mut message)
                 .await
             {
-                Ok(outcomes) => return outcomes,
-                Err(()) if tries > 0 => {}
-                Err(()) => return every(Answer::Later(self.wait()), WARMING),
+                Ok(outcomes) => return Ok(outcomes),
+                Err(Stopped::Unsigned(unsigned)) => return Err(unsigned),
+                Err(Stopped::Warming) if tries > 0 => {}
+                Err(Stopped::Warming) => {
+                    return Ok(every(Answer::Later(self.wait()), WARMING));
+                }
             }
         }
     }
@@ -381,10 +418,10 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         &self,
         destination: &Destination,
         egress: IpAddr,
-        end: Instant,
+        end: &mut Instant,
         deadline: Duration,
         message: &mut Message<'_>,
-    ) -> Result<Vec<Outcome>, ()> {
+    ) -> Result<Vec<Outcome>, Stopped> {
         let recipients = message.recipients;
         let every = |answer, reply: &[u8]| all(recipients, answer, reply);
         let envelope = message.envelope;
@@ -398,7 +435,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         };
         let site = site::name(&destination.domain, &hosts, &self.settings.sites);
         let rule = self.settings.sites.iter().find(|rule| rule.name == site);
-        let enforced = self.enforce(egress, &domain, (&mut hosts, secure), (end, envelope));
+        let enforced = self.enforce(egress, &domain, (&mut hosts, secure), (*end, envelope));
         let (sts, scope) = match enforced.await {
             Ok(enforced) => enforced,
             Err((answer, reply)) => return Ok(every(answer, reply)),
@@ -410,7 +447,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         let (mut tried, mut others, mut refused) = (0, false, 0);
         'hosts: for host in &hosts {
             let found = self
-                .kept(host, egress, end, deadline, &destination.egress)
+                .kept(host, egress, *end, deadline, &destination.egress)
                 .await;
             let (kept, target, dnssec) = match found {
                 Kept::Found {
@@ -435,7 +472,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
                 }
             };
             let dane = secure && dnssec && !kept.is_empty() && !scope.muted;
-            let Some(need) = self.need(end, (egress, host), &target, dane, sts).await else {
+            let Some(need) = self.need(*end, (egress, host), &target, dane, sts).await else {
                 last = TLSA_FAILED.to_vec();
                 others = true;
                 continue;
@@ -446,7 +483,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
                 continue;
             }
             for ip in kept {
-                if tried == ADDRESSES || now() >= end {
+                if tried == ADDRESSES || now() >= *end {
                     break 'hosts;
                 }
                 tried += 1;
@@ -464,7 +501,8 @@ impl<D: Dns, L: Local> Deliver<D, L> {
                 {
                     Tried::Done(outcomes) => return Ok(outcomes),
                     Tried::Busy => return Ok(every(Answer::Later(self.wait()), BUSY)),
-                    Tried::Warming => return Err(()),
+                    Tried::Warming => return Err(Stopped::Warming),
+                    Tried::Unsigned(unsigned) => return Err(Stopped::Unsigned(unsigned)),
                     Tried::Next(reply) => {
                         others |= reply != REQUIRETLS;
                         last = reply;
@@ -477,7 +515,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         Ok(finished(
             recipients,
             envelope.required,
-            end,
+            *end,
             (refused, others, last),
         ))
     }
@@ -667,20 +705,25 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         end: Instant,
         key: &Key,
         (need, scope): (&Need, &Scope),
-        remote: &Remote,
+        (tenant, remote): (u32, &Remote),
         slot: &mut Option<Slot>,
     ) -> Result<Link, Tried> {
         if self.is_dead(key.egress, key.remote) {
             return Err(Tried::Next(DEAD.to_vec()));
         }
-        if self.leases.as_ref().is_some_and(|l| l.blocked(remote)) {
+        if self.is_paused(remote) {
             drop(slot.take());
+            self.mark_crowded(remote);
             return Err(Tried::Busy);
         }
         if slot.is_none() {
-            match self.slot(remote, end).await {
-                Ok(taken) => *slot = taken,
-                Err(()) => return Err(Tried::Busy),
+            match self.place(end, key, remote, tenant).await {
+                Ok(Place::Link(link)) => return Ok(link),
+                Ok(Place::Slot(taken)) => *slot = taken,
+                Err(()) => {
+                    self.mark_crowded(remote);
+                    return Err(Tried::Busy);
+                }
             }
         } else if let Some(leases) = &self.leases {
             match leases
@@ -690,6 +733,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
                 Ok(_) | Err(control::Error::Invalid(_)) => {}
                 Err(_) => {
                     drop(slot.take());
+                    self.mark_crowded(remote);
                     return Err(Tried::Busy);
                 }
             }
@@ -705,104 +749,159 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         }
     }
 
-    async fn held(&self, end: Instant, key: &Key, rule: Option<&Site>) -> bool {
+    async fn send_token(
+        &self,
+        end: Instant,
+        key: &Key,
+        rule: Option<&Site>,
+    ) -> Result<Option<control::Taken>, ()> {
         let (Some(leases), Some(rule)) = (&self.leases, rule) else {
-            return false;
+            return Ok(None);
         };
         if rule.rate.is_none() {
-            return false;
+            return Ok(None);
         }
         let send = Remote::Send(key.egress, key.site.clone());
         match leases
             .take_token_within(&send, left(end, self.settings.wait))
             .await
         {
-            Ok(_) | Err(control::Error::Invalid(_)) => false,
-            Err(_) => true,
+            Ok(taken) => Ok(Some(taken)),
+            Err(control::Error::Invalid(_)) => Ok(None),
+            Err(_) => Err(()),
         }
     }
 
-    async fn allowed(
-        &self,
-        end: Instant,
-        key: &Key,
-        rule: Option<&Site>,
-        link: Link,
-        begin: &dyn Fn() -> bool,
-    ) -> Result<Link, Tried> {
-        let Ok(token) = self.warm_token(end, key.egress).await else {
-            self.pool.park(key.clone(), link).await;
-            return Err(Tried::Warming);
-        };
-        if !self.held(end, key, rule).await && begin() {
-            return Ok(link);
-        }
-        if let (Some(leases), Some(taken)) = (&self.leases, token) {
-            leases.give_back(&Remote::Egress(key.egress), taken);
-        }
-        self.pool.park(key.clone(), link).await;
-        Err(Tried::Busy)
+    fn is_paused(&self, remote: &Remote) -> bool {
+        let leases = self.leases.as_ref();
+        leases.is_some_and(|leases| leases.blocked(remote))
     }
 
-    async fn session(
+    fn mark_crowded(&self, remote: &Remote) {
+        let until = now() + 3 * self.settings.wait;
+        self.crowded.mark(remote, until);
+    }
+
+    async fn sign<'a>(
         &self,
-        end: Instant,
-        key: &Key,
-        (need, scope): (&Need, &Scope),
-        (rule, remote): (Option<&Site>, &Remote),
-        slot: &mut Option<Slot>,
-        message: &mut Message<'_>,
-    ) -> Tried {
-        let paused = self.leases.as_ref().is_some_and(|l| l.blocked(remote));
-        let reused = if paused {
-            None
-        } else {
-            self.reuse(key, end).await
-        };
-        let link = match reused {
-            Some(link) => {
-                drop(slot.take());
-                link
-            }
-            None => match self.fresh(end, key, (need, scope), remote, slot).await {
-                Ok(link) => link,
-                Err(tried) => return tried,
-            },
-        };
-        let caps = link.caps;
-        let envelope = message.envelope;
-        if envelope.required.requiretls && !caps.requiretls {
-            self.pool.park(key.clone(), link).await;
-            return Tried::Next(REQUIRETLS.to_vec());
-        }
+        header: Header<'a>,
+        end: &mut Instant,
+        turn: Turn<'_>,
+    ) -> Result<Option<&'a [u8]>, Tried> {
+        let started = now();
+        let signed = header.sign(turn).await;
+        *end = *end + now().saturating_duration_since(started);
+        signed.map_err(Tried::Unsigned)
+    }
+
+    async fn start<'a>(
+        &self,
+        end: &mut Instant,
+        link: &mut Link,
+        message: &Message<'a>,
+    ) -> Result<(&'a [u8], Transaction), Tried> {
+        let signed = self.sign(message.header, end, Turn::Connected).await?;
+        let header = signed.ok_or(Tried::Busy)?;
+        link.conn.renew(*end);
+        let (caps, envelope) = (link.caps, message.envelope);
+        let size = u64::try_from(header.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(2)
+            .saturating_add(message.body_size);
         let refusal = if envelope.required.smtputf8 && !caps.smtputf8 {
             Some(SMTPUTF8)
         } else if envelope.eight_bit && !caps.eight_bit && self.settings.eight_bit == EightBit::Fail
         {
             Some(EIGHT_BIT)
-        } else if caps.size.is_some_and(|max| max > 0 && message.size > max) {
+        } else if caps.size.is_some_and(|max| max > 0 && size > max) {
             Some(TOO_BIG)
         } else {
             None
         };
         let transaction = match refusal {
             Some(text) => Err(text),
-            None => Transaction::new(&caps, &mail(envelope, message.size), &rcpts(message))
-                .map_err(|_| UNSAFE),
-        };
-        let mut transaction = match transaction {
-            Ok(transaction) => transaction,
-            Err(text) => {
-                self.pool.park(key.clone(), link).await;
-                return Tried::Done(all(message.recipients, Answer::Failed, text));
+            None => {
+                Transaction::new(&caps, &mail(envelope, size), &rcpts(message)).map_err(|_| UNSAFE)
             }
         };
-        let mut link = match self.allowed(end, key, rule, link, message.begin).await {
-            Ok(link) => link,
-            Err(tried) => return tried,
+        match transaction {
+            Ok(transaction) => Ok((header, transaction)),
+            Err(text) => Err(Tried::Done(all(message.recipients, Answer::Failed, text))),
+        }
+    }
+
+    async fn ready<'a>(
+        &self,
+        end: &mut Instant,
+        key: &Key,
+        (rule, remote): (Option<&Site>, &Remote),
+        link: &mut Link,
+        message: &Message<'a>,
+    ) -> Result<(&'a [u8], Transaction), Tried> {
+        if message.envelope.required.requiretls && !link.caps.requiretls {
+            return Err(Tried::Next(REQUIRETLS.to_vec()));
+        }
+        let started = self.start(end, link, message).await?;
+        let Ok(egress) = self.warm_token(*end, key.egress).await else {
+            return Err(Tried::Warming);
+        };
+        let send = self.send_token(*end, key, rule).await;
+        if send.is_ok() && !self.is_paused(remote) && (message.begin)() {
+            return Ok(started);
+        }
+        if let Some(leases) = &self.leases {
+            if let Some(taken) = egress {
+                leases.give_back(&Remote::Egress(key.egress), taken);
+            }
+            if let Ok(Some(taken)) = send {
+                leases.give_back(&Remote::Send(key.egress, key.site.clone()), taken);
+            }
+        }
+        Err(Tried::Busy)
+    }
+
+    async fn session(
+        &self,
+        end: &mut Instant,
+        key: &Key,
+        (need, scope): (&Need, &Scope),
+        (rule, remote): (Option<&Site>, &Remote),
+        slot: &mut Option<Slot>,
+        message: &mut Message<'_>,
+    ) -> Tried {
+        let away = self.is_paused(remote) || self.is_dead(key.egress, key.remote);
+        if slot.is_none() && !away {
+            let first = Turn::First(&|| self.crowded.holds(remote));
+            if let Err(tried) = self.sign(message.header, end, first).await {
+                return tried;
+            }
+        }
+        let reused = if self.is_paused(remote) {
+            None
+        } else {
+            self.reuse(key, *end).await
+        };
+        let mut link = if let Some(link) = reused {
+            drop(slot.take());
+            link
+        } else {
+            let from = (message.tenant, remote);
+            match self.fresh(*end, key, (need, scope), from, slot).await {
+                Ok(link) => link,
+                Err(tried) => return tried,
+            }
+        };
+        let ready = self.ready(end, key, (rule, remote), &mut link, message);
+        let ready = ready.await;
+        let (header, mut transaction) = match ready {
+            Ok(ready) => ready,
+            Err(tried) => {
+                self.pool.park(key.clone(), link).await;
+                return tried;
+            }
         };
         let run = self
-            .transact(&mut link.conn, &mut transaction, message)
+            .transact(&mut link.conn, &mut transaction, header, message)
             .await;
         let finished = run.is_ok();
         let mut throttled = false;
@@ -846,7 +945,11 @@ impl<D: Dns, L: Local> Deliver<D, L> {
             .and_then(|rule| rule.reuse)
             .unwrap_or(self.settings.reuse);
         if finished && transaction.reusable() && !closing && link.used < reuse {
-            self.pool.park(key.clone(), link).await;
+            if rule.is_some_and(|rule| rule.connect_rate.is_some()) {
+                self.pool.park(key.clone(), link).await;
+            } else {
+                self.pool.pass(key.clone(), remote, link).await;
+            }
         } else if finished && !closing {
             link.conn.quit().await;
         }
@@ -855,24 +958,63 @@ impl<D: Dns, L: Local> Deliver<D, L> {
 
     async fn reuse(&self, key: &Key, end: Instant) -> Option<Link> {
         loop {
-            let mut link = self.pool.take(key)?;
-            link.conn.renew(end);
-            let rset = command(&mut link.conn, client::RSET, self.settings.timeouts.rset).await;
-            if rset.is_ok_and(|r| r.code / 100 == 2) {
+            let link = self.pool.take(key)?;
+            if let Some(link) = self.fit(link, end).await {
                 return Some(link);
             }
         }
     }
 
-    async fn slot(&self, remote: &Remote, end: Instant) -> Result<Option<Slot>, ()> {
+    async fn fit(&self, mut link: Link, end: Instant) -> Option<Link> {
+        link.conn.renew(end);
+        let rset = command(&mut link.conn, client::RSET, self.settings.timeouts.rset).await;
+        rset.is_ok_and(|r| r.code / 100 == 2).then_some(link)
+    }
+
+    async fn place(
+        &self,
+        end: Instant,
+        key: &Key,
+        remote: &Remote,
+        tenant: u32,
+    ) -> Result<Place, ()> {
         let Some(leases) = &self.leases else {
-            return Ok(None);
+            return Ok(Place::Slot(None));
         };
-        match leases
-            .take_within(remote, left(end, self.settings.wait))
-            .await
-        {
-            Ok(taken) if taken.slot => Ok(Some(Slot::new(leases.clone(), remote.clone()))),
+        let until = now() + left(end, self.settings.wait);
+        loop {
+            let waiting = self.pool.wait(remote, key, tenant);
+            let link = loop {
+                let left = until.saturating_duration_since(now());
+                let first = waiting.is_first();
+                let slot = async {
+                    if first {
+                        return self.slot(leases, remote, left).await;
+                    }
+                    sleep(left).await;
+                    Err(())
+                };
+                match waiting.or(slot).await {
+                    Ok(Some(link)) => break link,
+                    Ok(None) => {}
+                    Err(slot) => return slot.map(Place::Slot),
+                }
+            };
+            drop(waiting);
+            if let Some(link) = self.fit(link, end).await {
+                return Ok(Place::Link(link));
+            }
+        }
+    }
+
+    async fn slot(
+        &self,
+        leases: &Leases<Remote>,
+        remote: &Remote,
+        wait: Duration,
+    ) -> Result<Option<Slot>, ()> {
+        match leases.take_within(remote, wait).await {
+            Ok(taken) if taken.slot => Ok(Some(self.pool.slot(leases.clone(), remote.clone()))),
             Ok(_) | Err(control::Error::Invalid(_)) => Ok(None),
             Err(_) => Err(()),
         }
@@ -1055,6 +1197,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
         &self,
         conn: &mut Conn,
         transaction: &mut Transaction,
+        header: &[u8],
         message: &mut Message<'_>,
     ) -> Result<Option<Response>, Lost> {
         let t = &self.settings.timeouts;
@@ -1075,7 +1218,7 @@ impl<D: Dns, L: Local> Deliver<D, L> {
                     next
                 }
                 Step::Body => {
-                    body(conn, message, t.body).await?;
+                    body(conn, header, message, t.body).await?;
                     sent = true;
                     Step::Wait
                 }
@@ -1353,6 +1496,7 @@ impl<D: Dns, L: Local> Transport for Deliver<D, L> {
     }
 
     async fn tick(&self) {
+        self.crowded.prune();
         if self.owners.due() {
             let taken = self.results.take();
             if self.settings.tlsrpt {
@@ -1386,7 +1530,7 @@ impl<D: Dns, L: Local> Transport for Deliver<D, L> {
             ..
         } = attempt;
         let body_size = outgoing.stored.clear.body_size;
-        let mut prepared = match outgoing.prepare().await {
+        let mut prepared = match outgoing.open().await {
             Ok(prepared) => prepared,
             Err(fault) => return fault.answers(&claimed),
         };
@@ -1396,21 +1540,20 @@ impl<D: Dns, L: Local> Transport for Deliver<D, L> {
             self.settings.report_tenant,
         );
         let mut body = mem::replace(&mut prepared.body, Body::Inline(Vec::new()));
-        let header = prepared.header();
-        let size = u64::try_from(header.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(2)
-            .saturating_add(body_size);
         let message = Message {
+            tenant,
             envelope: &prepared.envelope,
             recipients: &prepared.recipients,
-            header,
+            header: Header::Prepared(&prepared),
             body: &mut body,
-            size,
+            body_size,
             begin: &|| prepared.begin(),
             gone: &|| prepared.forgotten(),
         };
-        let outcomes = self.deliver(&destination, message).await;
+        let outcomes = match self.deliver(&destination, message).await {
+            Ok(outcomes) => outcomes,
+            Err(unsigned) => return prepared.fault(unsigned).answers(&claimed),
+        };
         let forgotten = prepared.forgotten();
         let time = wall_ms();
         claimed
@@ -1594,10 +1737,15 @@ async fn command(conn: &mut Conn, bytes: &[u8], limit: Duration) -> Result<Respo
     conn.response(limit).await
 }
 
-async fn body(conn: &mut Conn, message: &mut Message<'_>, limit: Duration) -> Result<(), Lost> {
+async fn body(
+    conn: &mut Conn,
+    header: &[u8],
+    message: &mut Message<'_>,
+    limit: Duration,
+) -> Result<(), Lost> {
     let mut dots = Dots::default();
     let mut out = Vec::with_capacity(CHUNK + CHUNK / 8);
-    dots.encode(message.header, &mut out);
+    dots.encode(header, &mut out);
     dots.encode(b"\r\n", &mut out);
     match &mut *message.body {
         Body::Inline(bytes) => {

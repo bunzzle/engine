@@ -31,9 +31,10 @@ use sched::{
     KIND_SUPPRESS, Keyring, Keys, MAX_HOOKS, MAX_REPLY, Made, Meshes, Node, Outcome, Outgoing,
     Parts, ROTATION_MS, ReadError, Reason, Recipient, Refusal, Restore, Ret, Running, SEARCH_VALUE,
     SHAPE, SearchField, SearchQuery, Searched, Sending, Settings, Signed, Suppression, Ticket,
-    Transport, Unsealable, Unwrapped, drop_cursor, encode_slice, event_record, event_sealed,
-    event_sequence, normalize, punycode, read_cursor, retain, retain_event, retain_request,
-    retain_search, retired_events, search_event_key, search_hash, search_key, write_cursor,
+    Transport, Turn, Unsealable, Unsigned, Unwrapped, drop_cursor, encode_slice, event_record,
+    event_sealed, event_sequence, normalize, punycode, read_cursor, retain, retain_event,
+    retain_request, retain_search, retired_events, search_event_key, search_hash, search_key,
+    write_cursor,
 };
 use spool::{Body, Head, HeadClear, Message, MessageId, SLICE, Slice, Stamp};
 use store::{Client, Committer, DataFile, IndexStamp, Options, SLOT_SIZE, Setup, Tiering, boot};
@@ -261,6 +262,9 @@ pub(crate) struct Signer {
     pub(crate) calls: RefCell<Vec<(u32, rt::Instant)>>,
     pub(crate) sent: RefCell<Vec<(MessageId, u32, u32, rt::Instant)>>,
     pub(crate) waits: RefCell<Vec<u64>>,
+    pub(crate) connected: Cell<fn(&str) -> bool>,
+    pub(crate) leave: Cell<bool>,
+    pub(crate) left: Cell<usize>,
     free_at: Cell<Option<rt::Instant>>,
 }
 
@@ -285,6 +289,9 @@ impl Signer {
             calls: RefCell::default(),
             sent: RefCell::default(),
             waits: RefCell::default(),
+            connected: Cell::new(|_| false),
+            leave: Cell::default(),
+            left: Cell::default(),
             free_at: Cell::default(),
         });
         SIGNER.set(Some(Rc::clone(&signer)));
@@ -315,9 +322,31 @@ impl Signer {
         Ok(vec![3; 64])
     }
 
+    async fn signed(&self, outgoing: Outgoing, connected: bool) -> Result<(), Fault> {
+        let prepared = outgoing.open().await?;
+        let leave = || self.leave.get();
+        let first = if connected {
+            Turn::Connected
+        } else {
+            Turn::First(&leave)
+        };
+        let mut signed = prepared.sign(first).await.map(|header| header.is_some());
+        if signed == Ok(false) {
+            self.left.set(self.left.get() + 1);
+            signed = prepared
+                .sign(Turn::Connected)
+                .await
+                .map(|header| header.is_some());
+        }
+        assert!(signed != Ok(true) || prepared.header().is_some());
+        signed
+            .map(drop)
+            .map_err(|unsigned| prepared.fault(unsigned))
+    }
+
     async fn send(&self, attempt: Attempt) -> Vec<Answered> {
-        let prepared = attempt.outgoing.prepare().await;
-        if let Err(fault) = prepared {
+        let connected = self.connected.get()(&attempt.destination.domain);
+        if let Err(fault) = self.signed(attempt.outgoing, connected).await {
             let answers = fault.answers(&attempt.recipients);
             self.waits
                 .borrow_mut()
@@ -2506,6 +2535,22 @@ fn a_prepared_chain_refuses_to_open_for_a_forgotten_tenant() {
         .await;
         keys.forget(1, generation);
         assert!(matches!(next.await, Err(Unsealable::Gone)));
+    });
+}
+
+#[test]
+fn a_signed_message_is_refused_after_its_tenant_is_forgotten() {
+    test_held_keys(None, async |keys, outgoing| {
+        let Ok(prepared) = outgoing.open().await else {
+            panic!("open message");
+        };
+        assert!(prepared.header().is_none());
+        assert!(matches!(prepared.sign(Turn::Connected).await, Ok(Some(_))));
+        assert!(prepared.begin());
+        keys.forget(1, prepared.opener.generation());
+        let again = prepared.sign(Turn::Connected).await;
+        assert_eq!(again.map(|header| header.is_some()), Err(Unsigned::Gone));
+        assert!(!prepared.begin());
     });
 }
 

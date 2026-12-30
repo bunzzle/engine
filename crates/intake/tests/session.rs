@@ -113,7 +113,11 @@ impl Transport for Idle {
                 }
             }
         }
-        let count = verified(prepared.header(), &hash.finish(), &seen.publics.borrow());
+        let count = verified(
+            prepared.header().expect("signed"),
+            &hash.finish(),
+            &seen.publics.borrow(),
+        );
         seen.verified.borrow_mut().insert(attempt.message, count);
         if !seen.deliver.get() {
             return Vec::new();

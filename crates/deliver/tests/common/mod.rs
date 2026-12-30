@@ -101,6 +101,8 @@ pub struct Script {
     pub before_ehlo: Rc<dyn Fn()>,
     pub ehlo_wait: Duration,
     pub stalls: Rc<Cell<u32>>,
+    pub quit_wait: Duration,
+    pub rset: Rc<Cell<&'static str>>,
 }
 
 impl Script {
@@ -125,6 +127,8 @@ impl Script {
             before_ehlo: Rc::new(|| {}),
             ehlo_wait: Duration::ZERO,
             stalls: Rc::default(),
+            quit_wait: Duration::ZERO,
+            rset: Rc::new(Cell::new("250 2.0.0 ok")),
         }
     }
 }
@@ -132,6 +136,8 @@ impl Script {
 #[derive(Default)]
 pub struct Seen {
     pub connections: u32,
+    pub open: u32,
+    pub most_open: u32,
     pub commands: Vec<String>,
     pub bodies: Vec<Vec<u8>>,
     pub sources: Vec<IpAddr>,
@@ -181,14 +187,16 @@ pub fn serve(ip: IpAddr, script: Script) -> Rc<RefCell<Seen>> {
         while let Ok((io, peer)) = listener.accept().await {
             let mut seen = shared.borrow_mut();
             seen.connections += 1;
+            seen.open += 1;
+            seen.most_open = seen.most_open.max(seen.open);
             seen.sources.push(peer.ip());
             drop(seen);
-            drop(spawn(session(
-                io,
-                script.clone(),
-                Rc::clone(&shared),
-                Rc::clone(&acceptor),
-            )));
+            let (script, shared) = (script.clone(), Rc::clone(&shared));
+            let acceptor = Rc::clone(&acceptor);
+            drop(spawn(async move {
+                session(io, script, Rc::clone(&shared), acceptor).await;
+                shared.borrow_mut().open -= 1;
+            }));
         }
     }));
     seen
@@ -349,8 +357,9 @@ async fn session(io: TcpStream, script: Script, seen: Rc<RefCell<Seen>>, accepto
                 pause(script.done_wait).await;
                 io.write(script.done).await;
             }
-            "RSET" => io.write("250 2.0.0 ok").await,
+            "RSET" => io.write(script.rset.get()).await,
             "QUIT" => {
+                pause(script.quit_wait).await;
                 io.write("221 2.0.0 bye").await;
                 return;
             }

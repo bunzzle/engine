@@ -1,11 +1,11 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::rc::Rc;
 use std::time::Duration;
 
 use control::{Table, tenant_keys};
-use crypto::{Ids, Opener as ChunkOpener, Wrap};
+use crypto::{DkimAlg, Ids, Opener as ChunkOpener, Wrap};
 use rt::{Receiver, Sender};
 use spool::{Chunks, Event, MessageId, Opened, Pinned, SLICE, Source, Spool, Stored};
 
@@ -77,26 +77,95 @@ impl Plain {
 pub struct Prepared {
     pub envelope: Envelope,
     pub recipients: Vec<(u32, Recipient)>,
-    header: Vec<u8>,
+    section: Cell<Vec<u8>>,
+    header: OnceCell<Vec<u8>>,
     pub body: Body,
     pub opener: Opener,
-    keys: Rc<dyn Keys>,
+    signing: Rc<Signing>,
     tenant: u32,
+    id: MessageId,
+    day: u32,
     pause: Pause,
     _pins: Pinned,
 }
 
 impl Prepared {
-    pub fn header(&self) -> &[u8] {
-        &self.header
+    pub fn header(&self) -> Option<&[u8]> {
+        self.header.get().map(Vec::as_slice)
+    }
+
+    pub async fn sign(&self, turn: Turn<'_>) -> Result<Option<&[u8]>, Unsigned> {
+        if self.header.get().is_none() {
+            let section = self.section.take();
+            let signed = self.signed(&section, turn).await;
+            match signed {
+                Ok(Some(header)) => self.header.get_or_init(|| header),
+                Ok(None) => {
+                    self.section.set(section);
+                    return Ok(None);
+                }
+                Err(unsigned) => {
+                    if unsigned == Unsigned::Format {
+                        self.signing.count_unsigned();
+                    }
+                    self.section.set(section);
+                    return Err(unsigned);
+                }
+            };
+        }
+        self.allowed()?;
+        Ok(self.header())
+    }
+
+    fn allowed(&self) -> Result<(), Unsigned> {
+        if self.forgotten() {
+            return Err(Unsigned::Gone);
+        }
+        let signatures = &self.envelope.signatures;
+        self.signing.signers(self.tenant, signatures)
+    }
+
+    async fn signed(&self, section: &[u8], turn: Turn<'_>) -> Result<Option<Vec<u8>>, Unsigned> {
+        let signatures = &self.envelope.signatures;
+        let count = signatures.len();
+        let fields = dkim::parse(section).map_err(|_| Unsigned::Format)?;
+        let owner = (self.tenant, self.opener.generation());
+        let wanted = (self.id, owner, signatures.as_slice(), fields.as_slice());
+        let Some(signed) = self.signing.signatures(wanted, turn).await? else {
+            return Ok(None);
+        };
+        let mut header = Vec::with_capacity(section.len() + 512 * count);
+        header.extend_from_slice(fields[0].raw());
+        for field in signed.iter() {
+            header.extend_from_slice(field);
+        }
+        for field in &fields[count + 1..] {
+            header.extend_from_slice(field.raw());
+        }
+        Ok(Some(header))
+    }
+
+    pub fn fault(self, unsigned: Unsigned) -> Fault {
+        match unsigned {
+            Unsigned::Gone => Fault::Unopened {
+                fault: Unsealable::Gone,
+                generation: self.opener.generation(),
+                day: self.day,
+            },
+            Unsigned::Signer => Fault::Signer(self.opener),
+            Unsigned::Format => Fault::Format(self.opener),
+            Unsigned::Keys => Fault::Keys,
+            Unsigned::Busy => Fault::Busy,
+        }
     }
 
     pub fn forgotten(&self) -> bool {
-        self.keys.forgotten(self.tenant, self.opener.generation())
+        let keys = &self.signing.keys;
+        keys.forgotten(self.tenant, self.opener.generation())
     }
 
     pub fn begin(&self) -> bool {
-        !self.forgotten() && self.pause.begin()
+        self.allowed().is_ok() && self.pause.begin()
     }
 }
 
@@ -170,7 +239,7 @@ pub(crate) struct Signing {
     keys: Rc<dyn Keys>,
     table: Rc<RefCell<Table>>,
     places: SigningPlaces,
-    followers: RefCell<BTreeMap<MessageId, Vec<Sender<Told>>>>,
+    followers: RefCell<Followers>,
     cache: RefCell<Cache>,
     unsigned: Cell<u64>,
 }
@@ -193,6 +262,10 @@ impl Signing {
 
     pub(crate) fn unsigned(&self) -> u64 {
         self.unsigned.get()
+    }
+
+    fn count_unsigned(&self) {
+        self.unsigned.set(self.unsigned.get() + 1);
     }
 
     pub(crate) fn cached(&self) -> usize {
@@ -229,11 +302,11 @@ impl Outgoing {
         }
     }
 
-    pub async fn prepare(self) -> Result<Prepared, Fault> {
+    pub async fn open(self) -> Result<Prepared, Fault> {
         let Some(signing) = self.signing else {
             return Err(Fault::Keys);
         };
-        let prepared = prepare(
+        let opened = open(
             &signing,
             &self.stored,
             self.opened,
@@ -241,10 +314,18 @@ impl Outgoing {
             self.pause,
         )
         .await;
-        if matches!(prepared, Err(Fault::Format(_))) {
-            signing.unsigned.set(signing.unsigned.get() + 1);
+        if matches!(opened, Err(Fault::Format(_))) {
+            signing.count_unsigned();
         }
-        prepared
+        opened
+    }
+
+    pub async fn prepare(self) -> Result<Prepared, Fault> {
+        let prepared = self.open().await?;
+        match prepared.sign(Turn::First(&|| false)).await {
+            Ok(_) => Ok(prepared),
+            Err(unsigned) => Err(prepared.fault(unsigned)),
+        }
     }
 }
 
@@ -301,9 +382,10 @@ impl Cache {
 }
 
 type Told = Result<(), Unsigned>;
+type Followers = BTreeMap<(MessageId, bool), Vec<Sender<Told>>>;
 
-#[derive(Clone, Copy)]
-enum Unsigned {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsigned {
     Gone,
     Signer,
     Format,
@@ -311,14 +393,29 @@ enum Unsigned {
     Busy,
 }
 
+#[derive(Clone, Copy)]
+pub enum Turn<'a> {
+    First(&'a dyn Fn() -> bool),
+    Connected,
+}
+
+impl Turn<'_> {
+    fn left(self) -> bool {
+        match self {
+            Self::First(leave) => leave(),
+            Self::Connected => false,
+        }
+    }
+}
+
 struct Leader<'a> {
     signing: &'a Signing,
-    id: MessageId,
+    line: (MessageId, bool),
 }
 
 impl Leader<'_> {
     fn tell(self, told: Told) {
-        let followers = self.signing.followers.borrow_mut().remove(&self.id);
+        let followers = self.signing.followers.borrow_mut().remove(&self.line);
         for follower in followers.unwrap_or_default() {
             let _ = follower.send(told);
         }
@@ -327,16 +424,26 @@ impl Leader<'_> {
 
 impl Drop for Leader<'_> {
     fn drop(&mut self) {
-        self.signing.followers.borrow_mut().remove(&self.id);
+        self.signing.followers.borrow_mut().remove(&self.line);
     }
 }
 
+type Wanted<'a> = (
+    MessageId,
+    (u32, u32),
+    &'a [(u32, DkimAlg)],
+    &'a [dkim::Field<'a>],
+);
+
 impl Signing {
-    fn lead(&self, id: MessageId) -> Result<Leader<'_>, Receiver<Told>> {
-        match self.followers.borrow_mut().entry(id) {
+    fn lead(&self, line: (MessageId, bool)) -> Result<Leader<'_>, Receiver<Told>> {
+        match self.followers.borrow_mut().entry(line) {
             Entry::Vacant(free) => {
                 free.insert(Vec::new());
-                Ok(Leader { signing: self, id })
+                Ok(Leader {
+                    signing: self,
+                    line,
+                })
             }
             Entry::Occupied(mut followers) => {
                 let (tell, told) = rt::channel();
@@ -345,65 +452,88 @@ impl Signing {
             }
         }
     }
-}
 
-async fn signatures(
-    signing: &Signing,
-    stored: &Stored,
-    generation: u32,
-    envelope: &Envelope,
-    fields: &[dkim::Field<'_>],
-) -> Result<Fields, Unsigned> {
-    loop {
-        if let Some(signed) = signing.cache.borrow_mut().get(stored.id) {
-            return Ok(signed);
-        }
-        match signing.lead(stored.id) {
-            Ok(leader) => {
-                let signed = sign_all(signing, stored, generation, envelope, fields).await;
-                if let Ok(signed) = &signed {
-                    let mut cache = signing.cache.borrow_mut();
-                    cache.put(stored.id, Rc::clone(signed));
-                }
-                leader.tell(signed.as_ref().map(|_| ()).map_err(|unsigned| *unsigned));
-                return signed;
-            }
-            Err(mut told) => {
-                if let Some(Err(unsigned)) = told.recv().await {
-                    return Err(unsigned);
-                }
+    fn signers(&self, tenant: u32, signatures: &[(u32, DkimAlg)]) -> Result<(), Unsigned> {
+        for (key, _) in signatures {
+            match signer(&self.table.borrow(), tenant, *key, |_| ()) {
+                Ok(()) => {}
+                Err(Refusal::Signer) => return Err(Unsigned::Signer),
+                Err(_) => return Err(Unsigned::Keys),
             }
         }
+        Ok(())
     }
-}
 
-async fn sign_all(
-    signing: &Signing,
-    stored: &Stored,
-    generation: u32,
-    envelope: &Envelope,
-    fields: &[dkim::Field<'_>],
-) -> Result<Fields, Unsigned> {
-    if let Some(places) = signing.keys.signing_places() {
-        signing.places.resize(places);
+    async fn signatures(
+        &self,
+        wanted: Wanted<'_>,
+        turn: Turn<'_>,
+    ) -> Result<Option<Fields>, Unsigned> {
+        let line = (wanted.0, matches!(turn, Turn::Connected));
+        loop {
+            if let Some(signed) = self.cache.borrow_mut().get(wanted.0) {
+                return Ok(Some(signed));
+            }
+            if turn.left() {
+                return Ok(None);
+            }
+            match self.lead(line) {
+                Ok(leader) => {
+                    let signed = self.sign_all(wanted, turn).await;
+                    match &signed {
+                        Ok(None) => {}
+                        Ok(Some(_)) => leader.tell(Ok(())),
+                        Err(unsigned) => leader.tell(Err(*unsigned)),
+                    }
+                    return signed;
+                }
+                Err(mut told) => {
+                    if let Some(Err(unsigned)) = told.recv().await {
+                        return Err(unsigned);
+                    }
+                }
+            }
+        }
     }
-    let end = rt::now() + SIGNING_WAIT;
-    let entered = rt::timeout(SIGNING_WAIT, signing.places.enter(stored.tenant)).await;
-    if signing.keys.forgotten(stored.tenant, generation) {
-        return Err(Unsigned::Gone);
+
+    async fn sign_all(
+        &self,
+        (id, owner, signatures, fields): Wanted<'_>,
+        turn: Turn<'_>,
+    ) -> Result<Option<Fields>, Unsigned> {
+        if let Some(places) = self.keys.signing_places() {
+            self.places.resize(places);
+        }
+        let end = rt::now() + SIGNING_WAIT;
+        let entered = match turn {
+            Turn::First(_) => rt::timeout(SIGNING_WAIT, self.places.enter(owner.0)).await,
+            Turn::Connected => {
+                rt::timeout(SIGNING_WAIT, self.places.enter_connected(owner.0)).await
+            }
+        };
+        if self.keys.forgotten(owner.0, owner.1) {
+            return Err(Unsigned::Gone);
+        }
+        if let Some(signed) = self.cache.borrow_mut().get(id) {
+            return Ok(Some(signed));
+        }
+        let Ok(place) = entered else {
+            self.places.give_up();
+            return Err(Unsigned::Busy);
+        };
+        if turn.left() {
+            return Ok(None);
+        }
+        let mut signed = Vec::with_capacity(signatures.len());
+        for (at, (key, _)) in (1..).zip(signatures) {
+            let digest = dkim::digest(fields, at).map_err(|_| Unsigned::Format)?;
+            let signature = signature(self, owner, *key, digest, (&place, end)).await?;
+            signed.push(dkim::signed(fields[at].raw(), &signature).map_err(|_| Unsigned::Format)?);
+        }
+        let signed: Fields = signed.into();
+        self.cache.borrow_mut().put(id, Rc::clone(&signed));
+        Ok(Some(signed))
     }
-    let Ok(place) = entered else {
-        signing.places.give_up();
-        return Err(Unsigned::Busy);
-    };
-    let owner = (stored.tenant, generation);
-    let mut signed = Vec::with_capacity(envelope.signatures.len());
-    for (at, (key, _)) in (1..).zip(&envelope.signatures) {
-        let digest = dkim::digest(fields, at).map_err(|_| Unsigned::Format)?;
-        let signature = signature(signing, owner, *key, digest, (&place, end)).await?;
-        signed.push(dkim::signed(fields[at].raw(), &signature).map_err(|_| Unsigned::Format)?);
-    }
-    Ok(signed.into())
 }
 
 async fn signature(
@@ -435,14 +565,14 @@ async fn signature(
     }
 }
 
-async fn prepare(
-    signing: &Signing,
+async fn open(
+    signing: &Rc<Signing>,
     stored: &Stored,
     read: Opened,
     wanted: &[u32],
     pause: Pause,
 ) -> Result<Prepared, Fault> {
-    let (keys, table) = (&*signing.keys, &*signing.table);
+    let keys = &*signing.keys;
     let unopened = |fault, generation| Fault::Unopened {
         fault,
         generation,
@@ -473,7 +603,7 @@ async fn prepare(
     let (envelope, section) = opener
         .head(&read.head)
         .map_err(|fault| unopened(fault, generation))?;
-    let Some((mut envelope, fields)) = check(&envelope, &section) else {
+    let Some(mut envelope) = check(&envelope, &section) else {
         return Err(Fault::Format(opener));
     };
     let recipients = match open_recipients(&opener, &read.slices, stored.clear.recipients, wanted) {
@@ -481,43 +611,27 @@ async fn prepare(
         Err(Some(fault)) => return Err(unopened(fault, generation)),
         Err(None) => return Err(Fault::Recipients(opener)),
     };
-    let count = envelope.signatures.len();
-    let signed = match signatures(signing, stored, generation, &envelope, &fields).await {
-        Ok(signed) => signed,
-        Err(Unsigned::Gone) => return Err(unopened(Unsealable::Gone, generation)),
-        Err(Unsigned::Signer) => return Err(Fault::Signer(opener)),
-        Err(Unsigned::Format) => return Err(Fault::Format(opener)),
-        Err(Unsigned::Keys) => return Err(Fault::Keys),
-        Err(Unsigned::Busy) => return Err(Fault::Busy),
-    };
     let rewritten = rewrite_sender(signing, stored, generation, &mut envelope, &recipients).await;
     check_forgotten()?;
     rewritten?;
-    for (key, _) in &envelope.signatures {
-        match signer(&table.borrow(), stored.tenant, *key, |_| ()) {
-            Ok(()) => {}
-            Err(Refusal::Signer) => return Err(Fault::Signer(opener)),
-            Err(_) => return Err(Fault::Keys),
-        }
-    }
-    let mut header = Vec::with_capacity(section.len() + 512 * count);
-    header.extend_from_slice(fields[0].raw());
-    for field in signed.iter() {
-        header.extend_from_slice(field);
-    }
-    for field in &fields[count + 1..] {
-        header.extend_from_slice(field.raw());
+    match signing.signers(stored.tenant, &envelope.signatures) {
+        Ok(()) => {}
+        Err(Unsigned::Signer) => return Err(Fault::Signer(opener)),
+        Err(_) => return Err(Fault::Keys),
     }
     let body = open_body(&signing.keys, stored.tenant, &opener, read.body)
         .map_err(|fault| unopened(fault, generation))?;
     Ok(Prepared {
         envelope,
         recipients,
-        header,
+        section: Cell::new(section),
+        header: OnceCell::new(),
         body,
         opener,
-        keys: signing.keys.clone(),
+        signing: Rc::clone(signing),
         tenant: stored.tenant,
+        id: stored.id,
+        day: stored.clear.day,
         pause,
         _pins: read.pins,
     })
@@ -667,7 +781,7 @@ pub(crate) fn open_recipients(
         .collect()
 }
 
-fn check<'a>(envelope: &[u8], section: &'a [u8]) -> Option<(Envelope, Vec<dkim::Field<'a>>)> {
+fn check(envelope: &[u8], section: &[u8]) -> Option<Envelope> {
     let envelope = Envelope::decode(envelope)?;
     let fields = dkim::parse(section).ok()?;
     let count = envelope.signatures.len();
@@ -686,7 +800,7 @@ fn check<'a>(envelope: &[u8], section: &'a [u8]) -> Option<(Envelope, Vec<dkim::
             return None;
         }
     }
-    Some((envelope, fields))
+    Some(envelope)
 }
 
 #[cfg(test)]

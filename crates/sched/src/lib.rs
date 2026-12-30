@@ -86,7 +86,9 @@ pub use search::{
     DayKeys, Field as SearchField, Found, KIND_SEARCH, SEARCH_HASH, SEARCH_SHAPE, SEARCH_VALUE,
     event_key as search_event_key, hash as search_hash, key as search_key, retain as retain_search,
 };
-pub use sign::{Body, Fault, KEYS_WAIT, Outgoing, Plain, Prepared, SIGNED_BYTES, SIGNING_WAIT};
+pub use sign::{
+    Body, Fault, KEYS_WAIT, Outgoing, Plain, Prepared, SIGNED_BYTES, SIGNING_WAIT, Turn, Unsigned,
+};
 pub use signing::{SIGNING_PLACES, SigningPlace, SigningPlaces, SigningStats};
 pub use start::{CONTROL_SHARD, Links, Meshes, Node, Parts, Running, Settings};
 pub use status::{CallStats, HookReport, HookStats, HookStatus, StreamReport};

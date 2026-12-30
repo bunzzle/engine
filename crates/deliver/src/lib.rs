@@ -1,11 +1,13 @@
 mod address;
 mod classify;
 mod conn;
+mod crowded;
 mod dane;
 mod deliver;
 mod gzip;
 mod hook;
 mod https;
+mod line;
 mod mail;
 mod mx;
 mod owners;
@@ -20,7 +22,7 @@ mod upload;
 
 pub use address::{Bind, Cidr, Local};
 pub use classify::{answer, gone, kind};
-pub use deliver::{Deliver, Due, Message, Outcome};
+pub use deliver::{Deliver, Due, Header, Message, Outcome};
 pub use gzip::gzip;
 pub use hook::{HookSettings, Hooks, delivery_id, signature};
 pub use mx::Dns;
