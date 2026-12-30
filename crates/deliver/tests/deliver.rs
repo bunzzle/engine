@@ -18,7 +18,9 @@ use deliver::{
 };
 use dns::{Found, Name, Record, Type};
 use rt::sim::{Config, SimDriver};
-use rt::{JoinHandle, Mesh, Receiver, Runtime, Sender, channel, now, sleep, spawn, timeout};
+use rt::{
+    Instant, JoinHandle, Mesh, Receiver, Runtime, Sender, channel, now, sleep, spawn, timeout,
+};
 use sched::{
     Answer, Answered, Attempt, Batched, Body, Bounced, Destination, Done, Envelope, Keys, Kind,
     Made, Node, Recipient, Records as Saving, Reported, Required, Restore, Running, Saved, Signed,
@@ -3003,31 +3005,70 @@ fn without_a_site_rule_behaviour_is_unchanged() {
     assert_eq!(connections, 1);
 }
 
+fn most_within(times: &[Instant], window: Duration) -> usize {
+    let within = |start: usize| {
+        let end = times[start] + window;
+        times[start..].iter().take_while(|t| **t < end).count()
+    };
+    (0..times.len()).map(within).max().unwrap_or(0)
+}
+
 #[test]
-fn mail_that_waits_for_the_rate_uses_no_warm_up_token() {
+fn mail_that_waits_for_the_warm_up_is_not_sent_above_the_rate() {
     run(async {
         let zone = one_mx(MX1);
         zone.set("example.net", Type::Mx, mx(&[(10, "mx.example.net")]));
-        zone.set("mx.example.net", Type::A, a(&[MX1]));
-        drop(serve(MX1, Script::new(&["PIPELINING"])));
+        zone.set("mx.example.net", Type::A, a(&[MX2]));
+        let times: Rc<RefCell<Vec<Instant>>> = Rc::default();
+        let mut script = Script::new(&["PIPELINING"]);
+        let sent = Rc::clone(&times);
+        script.rcpt = Rc::new(move |_| {
+            sent.borrow_mut().push(now());
+            "250 2.1.5 ok".to_owned()
+        });
+        drop(serve(MX1, script));
+        drop(serve(MX2, Script::new(&["PIPELINING"])));
         let mut settings = settings();
-        settings.sites = vec![site_rule(Some(1), None, None)];
+        let mut rule = site_rule(Some(7200), None, None);
+        rule.suffixes = vec!["mx.example.com".to_owned()];
+        settings.sites = vec![rule];
         settings.warmups = vec![Warmup {
             egress: EGRESS,
             from: rt::wall_ms() / 86_400_000,
-            caps: vec![48],
+            caps: vec![864_000],
         }];
         let ends = Mesh::new(1).take(0).expect("ends");
         let (sites, warmups) = (&settings.sites, &settings.warmups);
         let (leases, _done) = limits(ends, 100, sites, warmups, [7; 16]);
-        let deliver = limited(zone, settings, Some(leases));
-        let first = simple(&deliver, "example.com").await;
-        assert_eq!(answers(&first), [Answer::Delivered]);
-        let over = simple(&deliver, "example.com").await;
-        assert_eq!(answers(&over), [Answer::Later(5000)]);
-        assert_eq!(deliver.stats().warmup_skips, 0);
-        let other = simple(&deliver, "example.net").await;
-        assert_eq!(answers(&other), [Answer::Delivered]);
+        let egress = Remote::Egress(EGRESS);
+        let soon = Duration::from_millis(20);
+        while leases.take_token_within(&egress, soon).await.is_ok() {}
+        let deliver = Rc::new(limited(zone, settings, Some(leases)));
+        let stopped = Rc::new(Cell::new(false));
+        for sender in 0..65 {
+            let (deliver, stopped) = (Rc::clone(&deliver), Rc::clone(&stopped));
+            let (to, wait) = match sender {
+                0..45 => ("example.net", Duration::from_secs(1)),
+                _ => ("example.com", Duration::from_secs(5)),
+            };
+            drop(spawn(async move {
+                sleep(Duration::from_millis(20 * sender)).await;
+                while to == "example.com" || !stopped.get() {
+                    if answers(&simple(&deliver, to).await) != [Answer::Delivered] {
+                        sleep(wait).await;
+                    }
+                }
+            }));
+        }
+        sleep(Duration::from_mins(1)).await;
+        stopped.set(true);
+        sleep(Duration::from_secs(30)).await;
+        let times = times.borrow();
+        for (seconds, most) in [(1, 3), (5, 11), (30, 61)] {
+            let sent = most_within(&times, Duration::from_secs(seconds));
+            assert!(sent <= most, "{sent} in {seconds} s");
+        }
+        assert!(times.len() >= 175, "{} in 90 s", times.len());
     });
 }
 

@@ -842,22 +842,22 @@ impl<D: Dns, L: Local> Deliver<D, L> {
             return Err(Tried::Next(REQUIRETLS.to_vec()));
         }
         let started = self.start(end, link, message).await?;
-        let Ok(send) = self.send_token(*end, key, rule).await else {
-            return Err(Tried::Busy);
+        let Ok(egress) = self.warm_token(*end, key.egress).await else {
+            return Err(Tried::Warming);
         };
-        let egress = self.warm_token(*end, key.egress).await;
-        if egress.is_ok() && !self.is_paused(remote) && (message.begin)() {
+        let send = self.send_token(*end, key, rule).await;
+        if send.is_ok() && !self.is_paused(remote) && (message.begin)() {
             return Ok(started);
         }
         if let Some(leases) = &self.leases {
-            if let Some(taken) = send {
-                leases.give_back(&Remote::Send(key.egress, key.site.clone()), taken);
-            }
-            if let Ok(Some(taken)) = egress {
+            if let Some(taken) = egress {
                 leases.give_back(&Remote::Egress(key.egress), taken);
             }
+            if let Ok(Some(taken)) = send {
+                leases.give_back(&Remote::Send(key.egress, key.site.clone()), taken);
+            }
         }
-        Err(egress.map_or(Tried::Warming, |_| Tried::Busy))
+        Err(Tried::Busy)
     }
 
     async fn session(
