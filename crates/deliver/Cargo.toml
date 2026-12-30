@@ -18,7 +18,7 @@ sys = { path = "../sys" }
 tls = { path = "../tls" }
 
 [dev-dependencies]
-aws-lc-rs = "=1.19.0"
+aws-lc-rs = "=1.20.0"
 keys = { path = "../keys" }
 spool = { path = "../spool" }
 store = { path = "../store" }
